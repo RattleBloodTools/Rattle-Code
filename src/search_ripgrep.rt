@@ -1,0 +1,116 @@
+use crate::file_glob as glob;
+use std::path::Path;
+use std::sync::atomic::{AtomicBool,Ordering};
+/// `anchorGlob`: ripgrep globs without a leading `**` or `/` match at any depth, VS Code globs only at the root.
+pub fn anchor_glob(glob: &str) -> String {
+    if glob.starts_with("**") || glob.starts_with('/') { glob.to_string() } else { format!("/{glob}") }
+}
+
+/// `getExcludeExceptionGlobs`: the globs of a run that lists only what `!` exceptions re-include, since ripgrep does
+/// not descend into excluded folders.
+pub fn exclude_exception_globs(exclude_exceptions: &[String], ignore_case: bool) -> Vec<String> {
+    let exceptions: Vec<String> = exclude_exceptions.iter().flat_map(|exception| perform_brace_expansion_for_ripgrep(exception)).collect();
+    let mut globs: Vec<String> = Vec::new();
+    let mut add = |glob: String| {
+        if !globs.contains(&glob) {
+            globs.push(glob);
+        }
+    };
+    // Unless an exception can match at any depth, only the folders that lead to the exceptions are walked.
+    if !exceptions.iter().any(|exception| exception.starts_with("**")) {
+        add("!*".to_string());
+        for exception in &exceptions {
+            let segments = glob::split_glob_aware(exception, '/');
+            for end in 1..segments.len() {
+                add(format!("{}/", anchor_glob(&segments[..end].join("/"))));
+            }
+        }
+    }
+    for exception in &exceptions {
+        add(anchor_glob(exception));
+        add(anchor_glob(&format!("{exception}/**")));
+    }
+    for folder in glob::get_folders_skipped_by_exclude_exceptions(exclude_exceptions, ignore_case) {
+        add(format!("!**/{folder}"));
+    }
+    globs
+}
+
+/// `performBraceExpansionForRipgrep`: ripgrep rejects nested braces, so one level of `{a,b}` becomes separate globs.
+pub fn perform_brace_expansion_for_ripgrep(pattern: &str) -> Vec<String> {
+    let Split { fixed_start, in_braces, fixed_end } = escape_aware_split(pattern);
+    let (Some(fixed_start), Some(fixed_end)) = (fixed_start, fixed_end) else { return vec![in_braces] };
+    let mut alternatives = glob::split_glob_aware(&in_braces, ',');
+    if alternatives.is_empty() {
+        alternatives.push(String::new());
+    }
+    let ends = perform_brace_expansion_for_ripgrep(&fixed_end);
+    let mut expanded = Vec::new();
+    for alternative in &alternatives {
+        for end in &ends {
+            expanded.push(format!("{fixed_start}{alternative}{end}"));
+        }
+    }
+    expanded
+}
+
+struct Split {
+    fixed_start: Option<String>,
+    in_braces: String,
+    fixed_end: Option<String>,
+}
+
+/// `getEscapeAwareSplitStringForRipgrep`: splits at the first unescaped `{...}`; a second `{` before the `}` is a
+/// nesting ripgrep rejects, so the pattern stays whole.
+fn escape_aware_split(pattern: &str) -> Split {
+    let mut in_braces = false;
+    let mut escaped = false;
+    let mut fixed_start = String::new();
+    let mut braces = String::new();
+    for (index, char) in pattern.char_indices() {
+        let target = if in_braces { &mut braces } else { &mut fixed_start };
+        match char {
+            '\\' if escaped => {
+                target.push_str("\\\\");
+                escaped = false;
+            }
+            '\\' => escaped = true,
+            '{' | '}' if escaped => {
+                target.push(char);
+                escaped = false;
+            }
+            '{' if in_braces => return Split { fixed_start: None, in_braces: format!("{fixed_start}{{{braces}{{{}", &pattern[index + 1..]), fixed_end: None },
+            '{' => in_braces = true,
+            '}' if in_braces => return Split { fixed_start: Some(fixed_start), in_braces: braces, fixed_end: Some(pattern[index + 1..].to_string()) },
+            _ => {
+                if escaped {
+                    target.push('\\');
+                }
+                target.push(char);
+                escaped = false;
+            }
+        }
+    }
+    let rest = if in_braces { format!("{{{braces}") } else { String::new() };
+    Split { fixed_start: None, in_braces: format!("{fixed_start}{rest}"), fixed_end: None }
+}
+
+
+/// Cancellation shared between the streaming host and native search coordinator.
+#[derive(Default)]
+pub struct Cancellation { cancelled: AtomicBool }
+impl Cancellation {
+    pub fn cancel(&self){ self.cancelled.store(true,Ordering::SeqCst); }
+    pub fn is_cancelled(&self)->bool{ self.cancelled.load(Ordering::SeqCst) }
+}
+/// Result of an actual host process stream. The host owns process startup, cancellation and bounded stderr.
+#[derive(Default)]
+pub struct Finished {
+    pub stderr:String,
+    pub too_many_symlink_loops:bool,
+    pub success:bool,
+    pub got_data:bool,
+}
+pub trait Runner {
+    fn run(&self, args:&[String], cwd:&Path, cancellation:&Cancellation, count_symlink_loops:bool, on_line:&mut dyn FnMut(&str)->bool)->Result<Finished,String>;
+}
