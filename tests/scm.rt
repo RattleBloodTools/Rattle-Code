@@ -1,0 +1,42 @@
+use super::*;
+
+
+fn raw(handle: u64, path: &str) -> Value {
+    crate::json_value::Value::Array(vec![crate::json_value::Value::from((handle).clone()), crate::json_value::Value::Object(vec![("scheme".to_owned(), crate::json_value::Value::from(("file").clone())), ("path".to_owned(), crate::json_value::Value::from((path).clone()))].into_iter().collect()), crate::json_value::Value::Array(vec![crate::json_value::Value::Object(vec![("id".to_owned(), crate::json_value::Value::from(("diff-modified").clone()))].into_iter().collect()), crate::json_value::Value::Null]), crate::json_value::Value::from(("Modified").clone()), crate::json_value::Value::from((false).clone()), crate::json_value::Value::from((false).clone()), crate::json_value::Value::from(("").clone()), crate::json_value::Value::Null, crate::json_value::Value::Null, crate::json_value::Value::Null])
+}
+
+fn groups_and_splices_build_the_resource_lists() {
+    let mut scm = Scm::default();
+    assert_eq!(scm.apply("$registerSourceControl", &[crate::json_value::Value::from((0).clone()), crate::json_value::Value::Null, crate::json_value::Value::from(("git").clone()), crate::json_value::Value::from(("Git").clone()), crate::json_value::Value::Object(vec![("scheme".to_owned(), crate::json_value::Value::from(("file").clone())), ("path".to_owned(), crate::json_value::Value::from(("/r").clone()))].into_iter().collect())]), ScmChange::Registered(0));
+    scm.apply("$registerGroups", &[crate::json_value::Value::from((0).clone()), crate::json_value::Value::Array(vec![crate::json_value::Value::Array(vec![crate::json_value::Value::from((1).clone()), crate::json_value::Value::from(("index").clone()), crate::json_value::Value::from(("Staged Changes").clone()), crate::json_value::Value::Object(vec![("hideWhenEmpty".to_owned(), crate::json_value::Value::from((true).clone()))].into_iter().collect()), crate::json_value::Value::from((false).clone())]), crate::json_value::Value::Array(vec![crate::json_value::Value::from((2).clone()), crate::json_value::Value::from(("workingTree").clone()), crate::json_value::Value::from(("Changes").clone()), crate::json_value::Value::Object(crate::json_value::Map::new()), crate::json_value::Value::from((false).clone())])]), crate::json_value::Value::Array(vec![crate::json_value::Value::Array(vec![crate::json_value::Value::from((2).clone()), crate::json_value::Value::Array(vec![crate::json_value::Value::Array(vec![crate::json_value::Value::from((0).clone()), crate::json_value::Value::from((0).clone()), crate::json_value::Value::Array(vec![crate::json_value::Value::from((raw(1, "/r/a")).clone()), crate::json_value::Value::from((raw(2, "/r/c")).clone())])])])])])]);
+    // Two splices of one group: applied from the last, so both indices refer to the old list.
+    scm.apply("$spliceResourceStates", &[crate::json_value::Value::from((0).clone()), crate::json_value::Value::Array(vec![crate::json_value::Value::Array(vec![crate::json_value::Value::from((2).clone()), crate::json_value::Value::Array(vec![crate::json_value::Value::Array(vec![crate::json_value::Value::from((1).clone()), crate::json_value::Value::from((0).clone()), crate::json_value::Value::Array(vec![crate::json_value::Value::from((raw(3, "/r/b")).clone())])]), crate::json_value::Value::Array(vec![crate::json_value::Value::from((2).clone()), crate::json_value::Value::from((0).clone()), crate::json_value::Value::Array(vec![crate::json_value::Value::from((raw(4, "/r/d")).clone())])])])])])]);
+    let provider = scm.provider(0).unwrap();
+    let paths: Vec<&str> = provider.groups[1].resources.iter().map(|resource| resource.uri["path"].as_str().unwrap()).collect();
+    assert_eq!(paths, ["/r/a", "/r/b", "/r/c", "/r/d"]);
+    assert!(provider.groups[0].hide_when_empty);
+    assert_eq!(provider.count(), 4);
+    scm.apply("$updateSourceControl", &[crate::json_value::Value::from((0).clone()), crate::json_value::Value::Object(vec![("count".to_owned(), crate::json_value::Value::from((7).clone())), ("statusBarCommands".to_owned(), crate::json_value::Value::Array(vec![crate::json_value::Value::Object(vec![("id".to_owned(), crate::json_value::Value::from(("git.checkout").clone())), ("title".to_owned(), crate::json_value::Value::from(("$(git-branch) main").clone()))].into_iter().collect())]))].into_iter().collect())]);
+    assert_eq!(scm.provider(0).unwrap().count(), 7);
+    assert_eq!(scm.provider(0).unwrap().status_bar_commands.len(), 1);
+    scm.apply("$spliceResourceStates", &[crate::json_value::Value::from((0).clone()), crate::json_value::Value::Array(vec![crate::json_value::Value::Array(vec![crate::json_value::Value::from((2).clone()), crate::json_value::Value::Array(vec![crate::json_value::Value::Array(vec![crate::json_value::Value::from((0).clone()), crate::json_value::Value::from((4).clone()), crate::json_value::Value::Array(vec![])])])])])]);
+    assert!(scm.provider(0).unwrap().groups[1].resources.is_empty());
+    scm.apply("$unregisterSourceControl", &[crate::json_value::Value::from((0).clone())]);
+    assert!(scm.providers.is_empty());
+}
+
+fn short_calls_do_not_panic_after_a_provider_is_registered() {
+    // Once a provider is registered, the match arms index args[1]/args[2]. A buggy or hostile extension can send
+    // any of these with just the handle; a missing argument must read as null, not abort the window (#816).
+    let mut scm = Scm::default();
+    scm.apply("$registerSourceControl", &[crate::json_value::Value::from((0).clone()), crate::json_value::Value::Null, crate::json_value::Value::from(("git").clone()), crate::json_value::Value::from(("Git").clone()), crate::json_value::Value::Object(vec![("scheme".to_owned(), crate::json_value::Value::from(("file").clone())), ("path".to_owned(), crate::json_value::Value::from(("/r").clone()))].into_iter().collect())]);
+    for method in ["$updateSourceControl", "$registerGroups", "$updateGroup", "$updateGroupLabel", "$unregisterGroup", "$spliceResourceStates", "$setInputBoxValue", "$setInputBoxEnablement", "$showValidationMessage"] {
+        scm.apply(method, &[crate::json_value::Value::from((0).clone())]);
+    }
+    assert!(scm.provider(0).is_some());
+}
+
+pub fn run() {
+    groups_and_splices_build_the_resource_lists();
+    short_calls_do_not_panic_after_a_provider_is_registered();
+}
