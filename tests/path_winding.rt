@@ -1,0 +1,10 @@
+use super::*;
+fn line(a:Point<f32>,b:Point<f32>)->PathCurve{let (p0,p1,sign)=if a.y<=b.y{(a,b,1.)}else{(b,a,-1.)};PathCurve{p0,p1,a:point(0.,0.),b:point(p1.x-p0.x,p1.y-p0.y),sign,pad:0}}
+fn square(l:f32,t:f32,r:f32,b:f32)->Vec<PathCurve>{let p=[point(l,t),point(r,t),point(r,b),point(l,b)];(0..4).map(|i|line(p[i],p[(i+1)%4])).collect()}
+pub fn run(){
+ let path=square(100.,40.,900.,600.);assert_eq!(bin(&path,false,1.25).tiles().len(),9);
+ let path=square(-20000.,-20000.,20000.,20000.);let mut tiles=bin(&path,false,1.5);assert!(tiles.tiles().len()<10000);tiles.retain_visible(Bounds{origin:point(ScaledPixels(450.),ScaledPixels(300.)),size:Size{width:ScaledPixels(180.),height:ScaledPixels(135.)}});assert!(tiles.tiles().len()>0&&tiles.tiles().len()<20);
+ let radius=f32::MAX/4.;let path=square(-radius,-radius,radius,radius);assert!(!bin(&path,false,1.).tiles().is_empty());assert!(bin(&path,false,4.).tiles().is_empty());let radius=f32::MAX*0.75;assert!(bin(&square(-radius,-radius,radius,radius),false,1.).tiles().is_empty());
+ let mut binner=Binner::default();let p=square(20.,40.,90.,120.);let a=binner.bin(&p,false,1.);let b=binner.bin(&p,false,1.);assert_eq!(a.tiles(),b.tiles());assert_eq!(a.curves(),b.curves());
+ let translated=a.translated(point(3.,5.));assert_eq!(translated.bounds().origin.x,a.bounds().origin.x+ScaledPixels(3.));assert_eq!(translated.bounds().origin.y,a.bounds().origin.y+ScaledPixels(5.));
+}

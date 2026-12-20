@@ -1,0 +1,1009 @@
+//! Native foreground profiling state machine. Platform event integration is external.
+use std::collections::{HashMap,VecDeque};
+use std::time::{Duration,Instant};
+pub type WindowId=u64;
+#[derive(Debug,Copy,Clone)] pub struct SpawnTime(pub Instant);
+#[derive(Debug,Copy,Clone)] pub struct YieldTime(pub Instant);
+#[derive(Debug,Copy,Clone)] pub struct TaskTiming{pub location:&'static str,pub spawned:SpawnTime,pub start:Instant,pub end:YieldTime}
+impl TaskTiming{pub fn poll_duration(&self)->Duration{self.end.0.duration_since(self.start)}}
+#[derive(Debug, Copy, Clone)]
+pub struct FrameTiming {
+    /// The window that was drawn.
+    pub window_id: WindowId,
+    /// When the frame first became dirty (its first invalidation). `None` if
+    /// profiler tracing was not yet enabled when the invalidation occurred.
+    pub dirty_at: Option<Instant>,
+    /// Number of invalidations coalesced into this frame.
+    pub invalidations: u64,
+    /// When `Window::draw` started.
+    pub draw_start: Instant,
+    /// When `Window::draw` finished.
+    pub draw_end: Instant,
+    /// The refresh interval of the window's display when the frame was drawn,
+    /// or `None` when the platform doesn't report it.
+    pub refresh_interval: Option<Duration>,
+    /// When the platform's frame signal for this frame fired, or `None` when
+    /// the platform doesn't report it. Coalesced signals report the first.
+    pub signal_at: Option<Instant>,
+    /// How long each phase of the draw took.
+    pub phases: DrawPhases,
+}
+
+/// How long each phase of a window draw took.
+
+#[derive(Debug, Copy, Clone, Default, PartialEq, Eq)]
+pub struct DrawPhases {
+    /// Rendering views into elements and requesting their layout.
+    pub request_layout: Duration,
+    /// Computing layout and prepainting elements, including deferred draws,
+    /// prompts, drags, and tooltips.
+    pub prepaint: Duration,
+    /// Painting elements into the scene.
+    pub paint: Duration,
+}
+
+/// A phase of drawing a view.
+
+#[derive(Debug, Copy, Clone, PartialEq, Eq)]
+pub enum ViewPhase {
+    /// Rendering the view and requesting its layout.
+    RequestLayout,
+    /// Prepainting the view's elements. Views whose cached elements are
+    /// stale also render and lay out here.
+    Prepaint,
+    /// Painting the view's elements.
+    Paint,
+}
+
+
+impl ViewPhase {
+    /// The phase's name, e.g. `"prepaint"`.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::RequestLayout => "request_layout",
+            Self::Prepaint => "prepaint",
+            Self::Paint => "paint",
+        }
+    }
+}
+
+/// Views whose own work in one draw phase takes less than this aren't
+/// recorded, keeping the journal's per-frame cost bounded while still naming
+/// the views that make a frame late.
+
+pub const VIEW_TIMING_FLOOR: Duration = Duration::from_micros(500);
+
+/// One phase of drawing one view, recorded when its own work took at least
+/// [`VIEW_TIMING_FLOOR`].
+
+#[derive(Debug, Copy, Clone)]
+pub struct ViewTiming {
+    /// The view's type name.
+    pub name: &'static str,
+    /// The draw phase.
+    pub phase: ViewPhase,
+    /// When the view's phase began.
+    pub start: Instant,
+    /// When the view's phase ended.
+    pub end: Instant,
+    /// The phase's duration excluding views nested inside it, so a parent
+    /// view isn't blamed for its children's work.
+    pub self_duration: Duration,
+}
+
+#[derive(Debug, Copy, Clone)]
+pub struct PresentTiming {
+    /// The window whose frame was submitted.
+    pub window_id: WindowId,
+    /// When the platform submission began.
+    pub present_start: Instant,
+    /// When the platform submission completed.
+    pub present_end: Instant,
+    /// The interval since the previous animation frame was submitted, when
+    /// both belong to an active animation. Animation frames are newly drawn
+    /// frames and presents that only advance GPU scene animations.
+    pub animation_interval: Option<Duration>,
+}
+
+
+impl PresentTiming {
+    /// Time spent submitting the frame to the platform.
+    pub fn present_duration(&self) -> Duration {
+        self.present_end.duration_since(self.present_start)
+    }
+}
+
+#[derive(Debug,Copy,Clone)]
+pub struct ActionTiming {
+    pub name: &'static str,
+    pub start: Instant,
+    pub end: Instant,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WindowVisibility {
+    /// At least part of the window is being presented; frames drawn for it
+    /// will be shown.
+    Visible,
+    /// No part of the window is being presented. The platform will not
+    /// request frames for it until it becomes visible again.
+    Hidden,
+}
+
+impl WindowVisibility {
+    /// Whether frames drawn for the window will be shown.
+    pub fn is_visible(self) -> bool {
+        self == Self::Visible
+    }
+}
+
+#[derive(Debug, Copy, Clone, Eq, PartialEq, Default)]
+pub enum FrameRequestSource {
+    /// An OS callback or compositor-paced frame request.
+    #[default]
+    NativeCallback,
+    /// A refresh timer, retry, queued wakeup, or fallback sleep paced by the app.
+    LocalSchedule,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PowerState {
+    Awake,
+    Suspended,
+}
+
+/// Task polls shorter than this are folded into a [`PollSummary`] instead of
+/// being recorded individually. This keeps the stream bounded by the number
+/// of *slow* polls while preserving their exact count and total duration.
+pub const TASK_POLL_FLOOR: Duration = Duration::from_micros(100);
+
+/// A dirty frame that has not been presented by this deadline stops blocking
+/// foreground-idle boundaries, so a window that never presents (hidden or
+/// occluded windows receive no frame callbacks) cannot suppress boundaries
+/// indefinitely. Expiry only unblocks: the open interval still seals at a
+/// presentation, completed frame skip, or idle boundary, keeping a starving
+/// hang and the callback it starved in one interval.
+pub const FRAME_DEADLINE: Duration = Duration::from_secs(1);
+
+/// Growth in [`system_suspended_time`] below this is attributed to reading
+/// its two clocks separately (on Windows both advance only on the system
+/// tick, up to 15.6 ms), not to a suspend. A real suspend, including freezing
+/// and thawing processes around it, takes far longer.
+const MIN_DETECTED_SUSPEND: Duration = Duration::from_millis(50);
+
+// Backstop against pathological event storms within a single interval. At the
+// 100us floor, a fully hung second can produce at most ~10k recordable polls,
+// so this bound is only reachable when something is already deeply wrong.
+const MAX_INTERVAL_EVENTS: usize = 16 * 1024;
+
+/// One entry in the foreground stream.
+///
+/// Events are recorded in completion order (ordered by their end time). An
+/// event that was in progress across a frame boundary (e.g. the task poll
+/// enclosing a draw) is recorded when it *ends*, with timestamps that may
+/// precede events recorded before it.
+#[derive(Debug, Copy, Clone)]
+pub enum ForegroundEvent {
+    /// A foreground task poll at least [`TASK_POLL_FLOOR`] long.
+    TaskPoll(TaskTiming),
+    /// A completed action handler.
+    Action(ActionTiming),
+    /// A dispatched platform input event.
+    Input(InputTiming),
+    /// A completed window draw.
+    Draw(FrameTiming),
+    /// One phase of drawing a view, recorded during the draw that contains it.
+    View(ViewTiming),
+    /// Work spent submitting a frame to the platform.
+    Present(PresentTiming),
+    /// Aggregate of task polls below [`TASK_POLL_FLOOR`], flushed before the
+    /// next individually retained event or interval boundary.
+    SmallPolls(SmallPollFlush),
+}
+
+impl ForegroundEvent {
+    /// When the work described by this event began. For draws this is the
+    /// start of the draw itself, not the frame's first invalidation.
+    pub fn start_time(&self) -> Instant {
+        match self {
+            Self::TaskPoll(timing) => timing.start,
+            Self::Action(timing) => timing.start,
+            Self::Input(timing) => timing.start,
+            Self::Draw(timing) => timing.draw_start,
+            Self::View(timing) => timing.start,
+            Self::Present(timing) => timing.present_start,
+            Self::SmallPolls(flush) => flush.since,
+        }
+    }
+
+    /// When the work described by this event ended.
+    pub fn end_time(&self) -> Instant {
+        match self {
+            Self::TaskPoll(timing) => timing.end.0,
+            Self::Action(timing) => timing.end,
+            Self::Input(timing) => timing.end,
+            Self::Draw(timing) => timing.draw_end,
+            Self::View(timing) => timing.end,
+            Self::Present(timing) => timing.present_end,
+            Self::SmallPolls(flush) => flush.until,
+        }
+    }
+
+    /// How long the work described by this event took. For
+    /// [`Self::SmallPolls`] this is the span the summary covers, not time
+    /// spent polling; use the summary's `total` for occupancy.
+    pub fn duration(&self) -> Duration {
+        self.end_time().duration_since(self.start_time())
+    }
+}
+
+/// Timing of one platform input dispatch on a window.
+#[derive(Debug, Copy, Clone)]
+pub struct InputTiming {
+    /// The platform input variant dispatched (see
+    /// [`crate::PlatformInput::kind_name`]).
+    pub kind: &'static str,
+    /// When the input dispatch started.
+    pub start: Instant,
+    /// When the input dispatch finished.
+    pub end: Instant,
+    /// Whether handling the input invalidated a window.
+    pub caused_invalidation: bool,
+}
+
+/// A frame callback entering the foreground, without implying foreground work.
+#[derive(Debug, Copy, Clone)]
+pub struct PlatformSignal {
+    /// The window receiving the callback.
+    pub window_id: WindowId,
+    /// When the platform requested the callback, if its clock is supported.
+    pub signal_at: Option<Instant>,
+    /// When foreground handling began.
+    pub handled_at: Instant,
+    /// Whether the callback came from the platform or local scheduling.
+    pub source: FrameRequestSource,
+}
+
+/// Why a completed frame request did not draw a new frame.
+#[derive(Debug, Copy, Clone, PartialEq, Eq)]
+pub enum FrameSkipReason {
+    /// The callback completed without needing a new render.
+    NoRenderNeeded,
+    /// An inactive window deferred drawing.
+    InactiveFrameRateLimit,
+    /// Thermal throttling deferred drawing.
+    ThermalFrameRateLimit,
+    /// Low power mode deferred drawing.
+    LowPowerFrameRateLimit,
+    /// A scene animation's frame rate cap deferred presenting.
+    AnimationFrameRateLimit,
+}
+
+/// A completed frame request that returned without drawing a new frame.
+#[derive(Debug, Copy, Clone)]
+pub struct FrameSkipped {
+    /// The window whose callback returned.
+    pub window_id: WindowId,
+    /// When the foreground completed this callback.
+    pub at: Instant,
+    /// Why no new frame was drawn.
+    pub reason: FrameSkipReason,
+}
+
+/// Exact count and total duration of task polls below [`TASK_POLL_FLOOR`].
+#[derive(Debug, Copy, Clone, Default, PartialEq, Eq)]
+pub struct PollSummary {
+    /// Number of polls below the floor.
+    pub count: u64,
+    /// Total duration of polls below the floor.
+    pub total: Duration,
+}
+
+impl PollSummary {
+    fn add(&mut self, other: Self) {
+        self.count += other.count;
+        self.total += other.total;
+    }
+}
+
+/// A flushed [`PollSummary`] and the tightest span containing its folded polls.
+#[derive(Debug, Copy, Clone)]
+pub struct SmallPollFlush {
+    /// The folded polls.
+    pub summary: PollSummary,
+    /// When the first folded poll began.
+    pub since: Instant,
+    /// When the last folded poll ended.
+    pub until: Instant,
+}
+
+/// A newly drawn frame and the platform submission that completed its interval.
+#[derive(Debug, Copy, Clone)]
+pub struct PresentedFrame {
+    /// The draw whose rendered scene was submitted.
+    pub frame: FrameTiming,
+    /// Work spent submitting that scene to the platform.
+    pub presentation: PresentTiming,
+}
+
+impl PresentedFrame {
+    /// Time from the frame's first invalidation through platform submission.
+    pub fn dirty_to_present_duration(&self) -> Option<Duration> {
+        self.frame
+            .dirty_at
+            .map(|dirty_at| self.presentation.present_end.duration_since(dirty_at))
+    }
+}
+
+/// The semantic event that completed a foreground activity interval.
+#[derive(Debug, Copy, Clone)]
+pub enum IntervalBoundary {
+    /// A newly drawn frame was submitted to the platform.
+    Presented(PresentedFrame),
+    /// A callback completed without drawing, excluding reentrant callbacks.
+    FrameSkipped(FrameSkipped),
+    /// The foreground returned to an idle platform loop with no unexpired
+    /// frame pending.
+    Idle {
+        /// When the foreground went idle.
+        ended_at: Instant,
+    },
+    /// A system suspend interrupted the measurement interval, observed either
+    /// through a power notification or through the suspend clock.
+    PowerTransition {
+        /// When the foreground noticed the suspend, through a notification or
+        /// the suspend clock.
+        ended_at: Instant,
+    },
+}
+
+impl IntervalBoundary {
+    /// When the interval ended.
+    pub fn end_time(&self) -> Instant {
+        match self {
+            Self::Presented(presented) => presented.presentation.present_end,
+            Self::FrameSkipped(skipped) => skipped.at,
+            Self::Idle { ended_at } | Self::PowerTransition { ended_at } => *ended_at,
+        }
+    }
+
+    /// The first invalidation of the frame satisfied by this boundary, if any.
+    pub fn dirty_at(&self) -> Option<Instant> {
+        match self {
+            Self::Presented(presented) => presented.frame.dirty_at,
+            Self::FrameSkipped(_) | Self::Idle { .. } | Self::PowerTransition { .. } => None,
+        }
+    }
+}
+
+/// A control-plane change to one window's pending-frame state.
+#[derive(Debug, Copy, Clone)]
+pub enum FrameStateChange {
+    /// The window has a frame waiting to be presented.
+    Pending {
+        /// The window waiting for presentation.
+        window_id: WindowId,
+        /// When this frame generation first became dirty.
+        dirty_at: Instant,
+    },
+    /// The window closed, so any pending frame no longer blocks idle
+    /// boundaries.
+    Closed {
+        /// The window that closed.
+        window_id: WindowId,
+        /// When the window closed.
+        at: Instant,
+    },
+}
+
+/// One item retained in the foreground journal.
+#[derive(Debug, Copy, Clone)]
+pub enum ForegroundJournalEntry {
+    /// A completed piece of foreground work.
+    Event(ForegroundEvent),
+    /// A semantic interval boundary.
+    Boundary(IntervalBoundary),
+    /// A change to pending-frame state. This is metadata, not foreground work.
+    FrameState(FrameStateChange),
+    /// A callback entering the foreground; not work or an interval boundary.
+    PlatformSignal(PlatformSignal),
+    /// A nested frame request deferred while an enclosing draw was still running.
+    ReentrantFrameSkipped {
+        /// The window whose nested frame request was deferred.
+        window_id: WindowId,
+        /// When the nested frame request was deferred.
+        at: Instant,
+    },
+    /// One or more logical entries were unavailable at this point in the
+    /// stream. Consumers must not infer interval boundaries across this gap.
+    Discontinuity {
+        /// Number of unavailable logical entries.
+        lost: u64,
+    },
+}
+
+/// An immutable view of one sealed foreground interval, produced by
+/// [`IntervalSealer`].
+#[derive(Debug, Clone)]
+pub struct FrameSnapshot {
+    /// When the interval started (the previous seal, or the end of the idle
+    /// stretch preceding the interval's first event).
+    pub interval_start: Instant,
+    /// The semantic event that completed the interval, including its metadata.
+    pub boundary: IntervalBoundary,
+    /// Foreground work recorded during the interval, in completion order.
+    /// [`ForegroundEvent::SmallPolls`] entries are collected into
+    /// `small_polls` instead of appearing here.
+    pub events: Vec<ForegroundEvent>,
+    /// Span-tagged aggregates of task polls below [`TASK_POLL_FLOOR`]. Spans
+    /// are retained so occupancy can apportion folded poll time to reporting
+    /// windows narrower than the interval.
+    pub small_polls: Vec<SmallPollFlush>,
+    /// Events lost to the interval's event cap, plus ring losses reported
+    /// via [`IntervalSealer::note_lost`].
+    pub dropped_events: u64,
+    /// Whether the journal had an unobserved gap during this interval.
+    pub journal_discontinuous: bool,
+}
+
+impl FrameSnapshot {
+    /// When the interval ended.
+    pub fn interval_end(&self) -> Instant {
+        self.boundary.end_time()
+    }
+
+    /// The combined count and total of all folded sub-floor polls in the
+    /// interval.
+    pub fn small_poll_summary(&self) -> PollSummary {
+        let mut summary = PollSummary::default();
+        for flush in &self.small_polls {
+            summary.add(flush.summary);
+        }
+        summary
+    }
+
+    /// Total foreground time occupied within the interval: the union of the
+    /// recorded events' spans (clamped to the interval, so nested work like an
+    /// action inside an input dispatch is not double counted) plus the folded
+    /// small polls. Folded polls cannot be unioned with nested individually
+    /// timed work, so this remains a close approximation.
+    pub fn occupancy(&self) -> Duration {
+        self.occupancy_within(self.interval_start, self.interval_end())
+    }
+
+    /// Like [`Self::occupancy`], but measured against an arbitrary window
+    /// (e.g. a reporting window anchored at a frame's first invalidation).
+    /// Event spans are clamped to the window. Folded polls carry no
+    /// individual timestamps, so each flush's total is apportioned by how
+    /// much of its span overlaps the window — assuming the folded time is
+    /// spread uniformly across the span.
+    pub fn occupancy_within(&self, window_start: Instant, window_end: Instant) -> Duration {
+        let mut spans: Vec<(Instant, Instant)> = self
+            .events
+            .iter()
+            .map(|event| {
+                let start = event.start_time().max(window_start);
+                let end = event.end_time().min(window_end).max(start);
+                (start, end)
+            })
+            .collect();
+        spans.sort_by_key(|(start, _)| *start);
+
+        let mut occupied = Duration::ZERO;
+        let mut merged_until: Option<Instant> = None;
+        for (start, end) in spans {
+            let start = match merged_until {
+                Some(merged_until) => start.max(merged_until),
+                None => start,
+            };
+            occupied += end.duration_since(start);
+            merged_until = Some(match merged_until {
+                Some(merged_until) => merged_until.max(end),
+                None => end,
+            });
+        }
+
+        let apportioned_small_polls: Duration = self
+            .small_polls
+            .iter()
+            .map(|flush| {
+                let span = flush.until.duration_since(flush.since);
+                if span.is_zero() {
+                    // A point-like flush lies either inside or outside the
+                    // window.
+                    if flush.since >= window_start && flush.since <= window_end {
+                        flush.summary.total
+                    } else {
+                        Duration::ZERO
+                    }
+                } else {
+                    let overlap_start = flush.since.max(window_start);
+                    let overlap_end = flush.until.min(window_end).max(overlap_start);
+                    let overlap = overlap_end.duration_since(overlap_start);
+                    flush.summary.total.mul_f64(overlap.div_duration_f64(span))
+                }
+            })
+            .sum();
+        occupied + apportioned_small_polls
+    }
+
+    /// The fraction of the interval the foreground spent working, in `0.0..=1.0`.
+    pub fn busy_fraction(&self) -> f64 {
+        let interval = self.interval_end().duration_since(self.interval_start);
+        if interval.is_zero() {
+            return 1.0;
+        }
+        (self.occupancy().div_duration_f64(interval)).min(1.0)
+    }
+}
+
+/// Bounded sequential journal storage. Each reader owns its cursor and reports overwritten entries.
+/// Concurrent publication/collection requires a future transport adapter.
+#[derive(Debug)]
+pub struct JournalPublisher {
+    ring: VecDeque<ForegroundJournalEntry>,
+    capacity:usize,
+    offered:u64,
+}
+impl JournalPublisher {
+    pub fn new(capacity:usize)->Self {Self{ring:VecDeque::new(),capacity:capacity.max(1),offered:0}}
+    pub fn publish(&mut self, entries:impl IntoIterator<Item=ForegroundJournalEntry>){
+        for entry in entries {
+            if self.ring.len()==self.capacity {self.ring.pop_front();}
+            self.ring.push_back(entry);
+            self.offered+=1;
+        }
+    }
+    pub fn collector(&self)->ForegroundJournalCollector {ForegroundJournalCollector{cursor:self.offered}}
+    fn capacity(&self)->usize {self.capacity}
+    fn read(&self,sequence:u64)->Option<ForegroundJournalEntry>{
+        let start=self.offered-self.ring.len() as u64;
+        if sequence<start{return None;}
+        self.ring.get((sequence-start) as usize).copied()
+    }
+}
+/// Entries returned by one [`ForegroundJournalCollector::collect_unseen`] call.
+#[derive(Debug, Default)]
+pub struct DrainedEntries {
+    /// Journal entries recorded since the previous drain, in recording order,
+    /// including synthetic [`ForegroundJournalEntry::Discontinuity`] markers at
+    /// unavailable logical positions.
+    pub entries: Vec<ForegroundJournalEntry>,
+    /// Entries unavailable to this collector because they were overwritten or
+    /// could not be published after the fixed pending queue filled. This is the
+    /// aggregate of the discontinuity markers in `entries`.
+    pub lost: u64,
+}
+
+/// Reads the foreground stream, tracking a cursor so each call to
+/// [`Self::collect_unseen`] returns only entries recorded since the previous
+/// call. Independent collectors do not affect each other.
+pub struct ForegroundJournalCollector {
+    cursor: u64,
+}
+
+impl ForegroundJournalCollector {
+    /// Returns entries recorded since the previous call (or since the
+    /// collector was created), reporting how many were unavailable before this
+    /// drain observed them.
+    pub fn collect_unseen(&mut self,ring:&JournalPublisher) -> DrainedEntries {
+        let end = ring.offered;
+        if self.cursor >= end {
+            return DrainedEntries::default();
+        }
+        let retained_start = end.saturating_sub(ring.capacity() as u64);
+        let mut lost = retained_start.saturating_sub(self.cursor);
+        self.cursor = self.cursor.max(retained_start);
+        let mut entries = Vec::with_capacity((end - self.cursor) as usize + usize::from(lost > 0));
+        if lost > 0 {
+            entries.push(ForegroundJournalEntry::Discontinuity { lost });
+        }
+
+        while self.cursor < end {
+            if let Some(entry) = ring.read(self.cursor) {
+                entries.push(entry);
+            } else {
+                lost += 1;
+                match entries.last_mut() {
+                    Some(ForegroundJournalEntry::Discontinuity { lost }) => *lost += 1,
+                    _ => entries.push(ForegroundJournalEntry::Discontinuity { lost: 1 }),
+                }
+            }
+            self.cursor += 1;
+        }
+
+        DrainedEntries { entries, lost }
+    }
+}
+
+// Visibility and power changes clear `dirty_at`; `Window::refresh_visibility`
+// re-records the frame from the window's actual dirty state afterwards.
+struct WindowFrameState {
+    visibility: WindowVisibility,
+    dirty_at: Option<Instant>,
+    visibility_changed_at: Option<Instant>,
+}
+
+impl WindowFrameState {
+    fn new(visibility: WindowVisibility) -> Self {
+        Self {
+            visibility,
+            dirty_at: None,
+            visibility_changed_at: None,
+        }
+    }
+}
+
+pub struct ForegroundJournalWriter {
+    foreground_runnables: usize,
+    pub publisher: JournalPublisher,
+    turn_depth: usize,
+    windows: HashMap<WindowId, WindowFrameState>,
+    power: PowerState,
+    power_changed_at: Option<Instant>,
+    read_suspended_time: fn() -> Option<Duration>,
+    suspended_time: Option<Duration>,
+    retained_since_boundary: bool,
+    small_polls: Option<SmallPollFlush>,
+}
+
+impl ForegroundJournalWriter {
+    pub fn new(capacity:usize,read_suspended_time:fn()->Option<Duration>)->Self {
+        Self{foreground_runnables:0,publisher:JournalPublisher::new(capacity),turn_depth:0,windows:HashMap::new(),power:PowerState::Awake,power_changed_at:None,read_suspended_time,suspended_time:read_suspended_time(),retained_since_boundary:false,small_polls:None}
+    }
+    pub fn queued(&mut self){self.foreground_runnables+=1;}
+    pub fn finished(&mut self){self.foreground_runnables=self.foreground_runnables.saturating_sub(1);}
+    pub fn record_poll(&mut self,timing:TaskTiming){
+        self.detect_suspend(timing.end.0);
+        if self.power_interrupted_since(timing.start){return;}
+        if timing.poll_duration()<TASK_POLL_FLOOR{self.fold_small_poll(timing);}else{self.record_event(ForegroundEvent::TaskPoll(timing));}
+    }
+    pub fn begin_turn(&mut self) {
+        self.turn_depth += 1;
+    }
+
+    // Idle boundaries require a retained event since the last boundary, not
+    // merely folded sub-floor polls. Sporadic wake-ups (timers, file
+    // watchers) leave the foreground idle after every tiny poll; a boundary
+    // for each would re-admit to the ring the very polls the fold keeps out
+    // of it, wrapping the ring within seconds. Folded-only work is discarded
+    // at true idle so unrelated wake-ups cannot accumulate toward a later
+    // frame budget. Polls remain folded while a frame or runnable is pending.
+    pub fn end_turn(&mut self, ended_at: Instant) {
+        let Some(turn_depth) = self.turn_depth.checked_sub(1) else {
+            debug_assert!(false, "foreground turn must be begun before it ends");
+            return;
+        };
+        self.turn_depth = turn_depth;
+        if self.turn_depth > 0
+            || self.foreground_runnables > 0
+            || self.has_unexpired_pending_frame(ended_at)
+        {
+            return;
+        }
+        if !self.retained_since_boundary {
+            self.small_polls = None;
+            return;
+        }
+
+        self.record_entry(ForegroundJournalEntry::Boundary(IntervalBoundary::Idle {
+            ended_at,
+        }));
+    }
+
+    fn has_unexpired_pending_frame(&mut self, now: Instant) -> bool {
+        for window in self.windows.values_mut() {
+            if window
+                .dirty_at
+                .is_some_and(|at| now.saturating_duration_since(at) >= FRAME_DEADLINE)
+            {
+                window.dirty_at = None;
+            }
+        }
+        self.power == PowerState::Awake
+            && self
+                .windows
+                .values()
+                .any(|window| window.dirty_at.is_some())
+    }
+
+    pub fn power_transition(&mut self, power: PowerState, at: Instant) {
+        if self.power == power {
+            return;
+        }
+        self.power = power;
+        // A suspend that was notified after it happened must not be reported
+        // again by the suspend clock. A notification that precedes its
+        // suspend (macOS posts will-sleep up to 30 s early) leaves the clock
+        // to fire once more after wake, which only seals an empty interval.
+        self.suspended_time = (self.read_suspended_time)();
+        self.interrupt_measurements(at);
+    }
+
+    /// Interrupts measurements, as a power notification would, if the system
+    /// suspended since the previous check. Measurements that end call this
+    /// before deciding whether to keep themselves, so a suspend during them
+    /// is detected even if its notification hasn't been handled yet.
+    //
+    // Power notifications arrive on the foreground thread, so work that was
+    // running when the system suspended finishes before its notification is
+    // handled (and on Windows the notification may never arrive).
+    pub fn detect_suspend(&mut self, at: Instant) {
+        let Some(suspended_time) = (self.read_suspended_time)() else {
+            return;
+        };
+        let previous = self.suspended_time.replace(suspended_time);
+        if previous
+            .is_some_and(|previous| suspended_time.saturating_sub(previous) >= MIN_DETECTED_SUSPEND)
+        {
+            self.interrupt_measurements(at);
+        }
+    }
+
+    /// Seals the open interval and invalidates all measurements in progress
+    /// at `at`, since they may span a suspend.
+    fn interrupt_measurements(&mut self, at: Instant) {
+        self.record_entry(ForegroundJournalEntry::Boundary(
+            IntervalBoundary::PowerTransition { ended_at: at },
+        ));
+        self.power_changed_at = Some(at);
+        for window in self.windows.values_mut() {
+            window.dirty_at = None;
+        }
+    }
+
+    /// Whether work that started at `start` spans a sleep or a wake, and so
+    /// must not be measured as uninterrupted foreground work.
+    fn power_interrupted_since(&self, start: Instant) -> bool {
+        self.power == PowerState::Suspended || self.power_changed_at.is_some_and(|at| start <= at)
+    }
+
+    pub fn set_visibility(&mut self, id: WindowId, visibility: WindowVisibility, at: Instant) {
+        let window = self
+            .windows
+            .entry(id)
+            .or_insert_with(|| WindowFrameState::new(visibility));
+        if window.visibility != visibility {
+            window.visibility = visibility;
+            window.visibility_changed_at = Some(at);
+            window.dirty_at = None;
+        }
+    }
+
+    fn fold_small_poll(&mut self, timing: TaskTiming) {
+        let flush = self.small_polls.get_or_insert(SmallPollFlush {
+            summary: PollSummary::default(),
+            since: timing.start,
+            until: timing.end.0,
+        });
+        flush.summary.count += 1;
+        flush.summary.total += timing.poll_duration();
+        flush.since = flush.since.min(timing.start);
+        flush.until = flush.until.max(timing.end.0);
+    }
+
+    fn take_small_polls(&mut self) -> Option<SmallPollFlush> {
+        self.small_polls.take()
+    }
+
+    pub fn record_event(&mut self, event: ForegroundEvent) {
+        self.retained_since_boundary = true;
+        self.record_entry(ForegroundJournalEntry::Event(event));
+    }
+
+    fn record_entry(&mut self, entry: ForegroundJournalEntry) {
+        let small_polls = self
+            .take_small_polls()
+            .map(ForegroundEvent::SmallPolls)
+            .map(ForegroundJournalEntry::Event);
+        self.publisher
+            .publish([small_polls, Some(entry)].into_iter().flatten());
+        if matches!(entry, ForegroundJournalEntry::Boundary(_)) {
+            self.retained_since_boundary = false;
+        }
+    }
+
+    /// Publishes a point record that is neither work nor a boundary. Folded
+    /// polls stay folded: publishing them here would let them reach the
+    /// sealer even when [`Self::end_turn`] later discards folded-only work.
+    fn record_marker(&mut self, entry: ForegroundJournalEntry) {
+        self.publisher.publish([entry]);
+    }
+
+    fn record_frame_state(&mut self, change: FrameStateChange) {
+        self.record_entry(ForegroundJournalEntry::FrameState(change));
+    }
+
+    pub fn record_platform_signal(&mut self, signal: PlatformSignal) {
+        self.record_marker(ForegroundJournalEntry::PlatformSignal(signal));
+    }
+
+    /// Seals retained work at a frame request that didn't draw. Like idle
+    /// boundaries, skips require a retained event since the last boundary:
+    /// platforms that request a frame every refresh would otherwise seal an
+    /// empty interval, and flush folded polls, on every idle refresh.
+    pub fn record_frame_skipped(&mut self, skipped: FrameSkipped) {
+        if !self.retained_since_boundary {
+            return;
+        }
+        // Even a no-render callback can schedule or invalidate the next frame.
+        // Skipping does not establish that the window's pending demand is met.
+        self.record_entry(ForegroundJournalEntry::Boundary(
+            IntervalBoundary::FrameSkipped(skipped),
+        ));
+    }
+
+    pub fn record_frame_pending(&mut self, window_id: WindowId, dirty_at: Instant) {
+        let window = self
+            .windows
+            .entry(window_id)
+            .or_insert_with(|| WindowFrameState::new(WindowVisibility::Visible));
+        if self.power == PowerState::Suspended
+            || !window.visibility.is_visible()
+            || window
+                .dirty_at
+                .is_some_and(|at| dirty_at.saturating_duration_since(at) < FRAME_DEADLINE)
+        {
+            return;
+        }
+
+        window.dirty_at = Some(dirty_at);
+        self.record_frame_state(FrameStateChange::Pending {
+            window_id,
+            dirty_at,
+        });
+    }
+
+    pub fn record_window_closed(&mut self, window_id: WindowId, at: Instant) {
+        self.windows.remove(&window_id);
+        self.record_frame_state(FrameStateChange::Closed { window_id, at });
+    }
+
+    pub fn record_present(&mut self, timing: PresentTiming, frame: Option<FrameTiming>) {
+        if let Some(window) = self.windows.get_mut(&timing.window_id) {
+            window.dirty_at = None;
+        }
+        if self.power_interrupted_since(timing.present_start) {
+            return;
+        }
+        match frame {
+            Some(frame) => {
+                self.record_entry(ForegroundJournalEntry::Boundary(
+                    IntervalBoundary::Presented(PresentedFrame {
+                        frame,
+                        presentation: timing,
+                    }),
+                ));
+            }
+            None => {
+                self.record_event(ForegroundEvent::Present(timing));
+            }
+        }
+    }
+}
+
+/// A pure state machine that groups foreground journal entries into
+/// [`FrameSnapshot`]s.
+///
+/// Feed it drained entries in recording order. Work is carried across calls
+/// until an explicit [`IntervalBoundary`] arrives. Idle time before an
+/// interval's first event is excluded without relying on an elapsed-time
+/// heuristic.
+#[derive(Debug)]
+pub struct IntervalSealer {
+    interval_start: Instant,
+    events: Vec<ForegroundEvent>,
+    small_polls: Vec<SmallPollFlush>,
+    dropped_events: u64,
+    journal_discontinuous: bool,
+}
+
+impl IntervalSealer {
+    /// Creates a sealer whose first interval starts at `start` (typically
+    /// the moment the consumer's collector was created).
+    pub fn new(start: Instant) -> Self {
+        Self {
+            interval_start: start,
+            events: Vec::new(),
+            small_polls: Vec::new(),
+            dropped_events: 0,
+            journal_discontinuous: false,
+        }
+    }
+
+    /// Accounts for a loss supplied outside a collector drain. Collector losses
+    /// are already represented by ordered discontinuity entries.
+    pub fn note_lost(&mut self, lost: u64) {
+        self.dropped_events += lost;
+        self.journal_discontinuous |= lost > 0;
+    }
+
+    /// Processes a batch of drained entries, returning the snapshots completed
+    /// by explicit boundaries. Work without a following boundary is carried
+    /// over to subsequent calls.
+    pub fn push_entries(
+        &mut self,
+        entries: impl IntoIterator<Item = ForegroundJournalEntry>,
+    ) -> Vec<FrameSnapshot> {
+        let mut snapshots = Vec::new();
+        for entry in entries {
+            match entry {
+                ForegroundJournalEntry::Event(event) => {
+                    if self.is_empty() {
+                        self.interval_start = self.interval_start.max(event.start_time());
+                    }
+                    match event {
+                        ForegroundEvent::SmallPolls(flush) => self.push_small_polls(flush),
+                        event => self.push_event(event),
+                    }
+                }
+                ForegroundJournalEntry::Boundary(boundary) => {
+                    if let IntervalBoundary::Presented(presented) = boundary {
+                        if self.is_empty() {
+                            self.interval_start = self
+                                .interval_start
+                                .max(presented.presentation.present_start);
+                        }
+                        self.push_event(ForegroundEvent::Present(presented.presentation));
+                    }
+                    if self.is_empty() {
+                        self.interval_start = self.interval_start.max(boundary.end_time());
+                    } else {
+                        snapshots.push(self.seal(boundary));
+                    }
+                }
+                // Pending-frame state gates boundaries on the writer side;
+                // the entries remain in the stream for consumers that want
+                // dirty timing, but the sealer has no use for them.
+                ForegroundJournalEntry::FrameState(_)
+                | ForegroundJournalEntry::PlatformSignal(_)
+                | ForegroundJournalEntry::ReentrantFrameSkipped { .. } => {}
+                ForegroundJournalEntry::Discontinuity { lost } => self.note_lost(lost),
+            }
+        }
+        snapshots
+    }
+
+    fn is_empty(&self) -> bool {
+        self.events.is_empty()
+            && self.small_polls.is_empty()
+            && self.dropped_events == 0
+            && !self.journal_discontinuous
+    }
+
+    fn push_event(&mut self, event: ForegroundEvent) {
+        if self.events.len() >= MAX_INTERVAL_EVENTS {
+            self.dropped_events += 1;
+        } else {
+            self.events.push(event);
+        }
+    }
+
+    fn push_small_polls(&mut self, flush: SmallPollFlush) {
+        if self.small_polls.len() >= MAX_INTERVAL_EVENTS {
+            let last=self.small_polls.last_mut().unwrap();
+            // Degrade gracefully at the cap: widen the last flush's span
+            // instead of dropping poll time, at the cost of coarser
+            // apportioning.
+            last.summary.add(flush.summary);
+            last.since = last.since.min(flush.since);
+            last.until = last.until.max(flush.until);
+        } else {
+            self.small_polls.push(flush);
+        }
+    }
+
+    fn seal(&mut self, boundary: IntervalBoundary) -> FrameSnapshot {
+        let ended = boundary.end_time();
+        let snapshot = FrameSnapshot {
+            interval_start: self.interval_start,
+            boundary,
+            events: std::mem::take(&mut self.events),
+            small_polls: std::mem::take(&mut self.small_polls),
+            dropped_events: std::mem::take(&mut self.dropped_events),
+            journal_discontinuous: std::mem::take(&mut self.journal_discontinuous),
+        };
+        self.interval_start = ended;
+        snapshot
+    }
+}

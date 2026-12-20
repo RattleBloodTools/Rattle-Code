@@ -1,0 +1,18 @@
+use super::*;
+fn parsed(s:&str)->Keystroke {Keystroke::parse_with_os(s,OperatingSystem::Linux).unwrap()}
+pub fn run(){
+ assert_eq!(parsed("ctrl-shift-A").unparse(OperatingSystem::Linux),"ctrl-shift-a");
+ assert_eq!(parsed("secondary-x").unparse(OperatingSystem::Linux),"ctrl-x");
+ assert_eq!(Keystroke::parse_with_os("secondary-x",OperatingSystem::Mac).unwrap().unparse(OperatingSystem::Mac),"cmd-x");
+ assert_eq!(parsed("alt-ç->$").key_char,Some("$".to_owned()));
+ assert!(parsed("alt-ç->$").should_match(&KeybindingKeystroke::from_keystroke(parsed("$"))));
+ assert_eq!(parsed("shift").key,"shift"); assert!(parsed("shift").is_modifier_key());
+ assert_eq!(parsed("space").with_simulated_ime().key_char,Some(" ".to_owned()));
+ assert_eq!(parsed("shift-a").with_simulated_ime().key_char,Some("A".to_owned()));
+ assert!(parsed("a").is_ime_in_progress()); assert!(!parsed("ctrl-a").is_ime_in_progress());
+ assert!(Keystroke::parse_with_os("a-b",OperatingSystem::Linux).is_err());
+ assert_eq!(parsed("ctrl--").key,"-");
+ assert_eq!(format!("{}",parsed("ctrl-a").display(OperatingSystem::Linux)),"ctrl-A");
+ assert_eq!(format!("{}",parsed("cmd-left").display(OperatingSystem::Mac)),"⌘←");
+ for a in 0u8..32 {for b in 0u8..32 {let m=|bits:u8|Modifiers{control:bits&1!=0,alt:bits&2!=0,shift:bits&4!=0,platform:bits&8!=0,function:bits&16!=0};let x=m(a);let y=m(b);assert_eq!(x|y,m(a|b));assert_eq!(x&y,m(a&b));assert_eq!(x^y,m(a^b));assert_eq!(x.is_subset_of(&y),a&b==a);}}
+}

@@ -1,0 +1,12 @@
+use super::*;
+fn width(_:FontId,_:Pixels,_:char)->Pixels{px(1.)}
+fn test_graphemes(s:&str)->Vec<usize>{let mut starts=Vec::new();for (i,c) in s.char_indices(){if c!='\u{301}'{starts.push(i);}}starts.push(s.len());starts}
+fn test_breaks(s:&str)->Vec<usize>{let mut starts=vec![0];let mut was_space=false;for (i,c) in s.char_indices(){if was_space&&c!=' '&&i>0{starts.push(i);}was_space=c==' ';}if !s.is_empty(){starts.push(s.len());}starts}
+fn wrapper()->LineWrapper{LineWrapper::new(FontId(0),px(16.),width,test_graphemes,test_breaks,CharWidthCache::default())}
+pub fn run(){
+ let mut w=wrapper();let boundaries=w.wrap_line(&[LineFragment::text("xe\u{301}y")],px(1.),IndentAdjustment::NoIndent).collect::<Vec<_>>();assert_eq!(boundaries,vec![Boundary::new(1,0),Boundary::new(4,0)]);
+ for (text,cap) in [("one two three",5.),("xe\u{301}y",2.),("  ab cd ef",4.)]{let all=w.wrap_line(&[LineFragment::text(text)],px(cap),IndentAdjustment::NoIndent).collect::<Vec<_>>();let split=text.char_indices().map(|(i,c)|LineFragment::text(&text[i..i+c.len_utf8()])).collect::<Vec<_>>();let parts=w.wrap_line(&split,px(cap),IndentAdjustment::NoIndent).collect::<Vec<_>>();assert_eq!(all,parts);for b in all{assert!(test_graphemes(text).contains(&b.ix));}}
+ let line="abcdefghij";let runs=vec![TextRun{len:line.len(),..TextRun::default()}];for from in [TruncateFrom::Start,TruncateFrom::End,TruncateFrom::Middle]{let (s,rs)=w.truncate_line(line.to_owned(),px(5.),"…",&runs,from);assert!(s.chars().count()<=5);assert_eq!(rs.iter().map(|r|r.len).sum::<usize>(),s.len());assert!(s.contains('…'));}
+ let text="one two three four five";let runs=vec![TextRun{len:text.len(),..TextRun::default()}];let (short,rs)=w.truncate_wrapped_line(text.to_owned(),px(7.),2,"…",&runs,TruncateFrom::End);assert!(short.ends_with('…'));assert_eq!(rs.iter().map(|r|r.len).sum::<usize>(),short.len());
+ let tiny_runs=[TextRun{len:4,..TextRun::default()}];let (short,rs)=w.truncate_line("tiny".to_owned(),px(8.),"…",&tiny_runs,TruncateFrom::End);assert_eq!(short,"tiny");assert_eq!(rs[0].len,4);
+}

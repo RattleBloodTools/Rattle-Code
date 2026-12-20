@@ -1,0 +1,97 @@
+use super::*;
+    fn input_entry(start: Instant, end: Instant) -> ForegroundJournalEntry {
+        ForegroundJournalEntry::Event(ForegroundEvent::Input(InputTiming {
+            kind: "test",
+            start,
+            end,
+            caused_invalidation: false,
+        }))
+    }
+
+    
+    fn note_lost_is_reported_on_the_next_snapshot_only() {
+        let start = Instant::now();
+        let mut sealer = IntervalSealer::new(start);
+        sealer.note_lost(7);
+
+        let snapshots = sealer.push_entries([
+            input_entry(start, start + Duration::from_millis(1)),
+            ForegroundJournalEntry::Boundary(IntervalBoundary::Idle {
+                ended_at: start + Duration::from_millis(1),
+            }),
+            input_entry(
+                start + Duration::from_millis(2),
+                start + Duration::from_millis(3),
+            ),
+            ForegroundJournalEntry::Boundary(IntervalBoundary::Idle {
+                ended_at: start + Duration::from_millis(3),
+            }),
+        ]);
+
+        assert_eq!(snapshots.len(), 2);
+        assert_eq!(snapshots[0].dropped_events, 7);
+        assert_eq!(snapshots[1].dropped_events, 0);
+    }
+
+    /// Ring losses must be able to surface even when every retained entry was
+    /// among the losses: a loss-only interval still seals at the next
+    /// boundary rather than sliding away as empty.
+    
+    fn losses_alone_seal_a_snapshot_at_the_next_boundary() {
+        let start = Instant::now();
+        let mut sealer = IntervalSealer::new(start);
+        sealer.note_lost(3);
+
+        let snapshots =
+            sealer.push_entries([ForegroundJournalEntry::Boundary(IntervalBoundary::Idle {
+                ended_at: start + Duration::from_millis(1),
+            })]);
+
+        assert_eq!(snapshots.len(), 1);
+        assert_eq!(snapshots[0].dropped_events, 3);
+        assert!(snapshots[0].events.is_empty());
+    }
+
+    
+    fn interval_event_cap_counts_overflowing_events() {
+        let start = Instant::now();
+        let mut sealer = IntervalSealer::new(start);
+        let overflow = 5;
+        let mut entries: Vec<ForegroundJournalEntry> = (0..(MAX_INTERVAL_EVENTS + overflow) as u64)
+            .map(|i| {
+                input_entry(
+                    start + Duration::from_micros(i),
+                    start + Duration::from_micros(i + 1),
+                )
+            })
+            .collect();
+        entries.push(ForegroundJournalEntry::Boundary(IntervalBoundary::Idle {
+            ended_at: start + Duration::from_micros((MAX_INTERVAL_EVENTS + overflow) as u64 + 1),
+        }));
+
+        let snapshots = sealer.push_entries(entries);
+
+        assert_eq!(snapshots.len(), 1);
+        assert_eq!(snapshots[0].events.len(), MAX_INTERVAL_EVENTS);
+        assert_eq!(snapshots[0].dropped_events, overflow as u64);
+    }
+
+
+
+fn bounded_transport_and_independent_cursors(){
+ let mut writer=JournalPublisher::new(3);let mut a=writer.collector();let mut b=writer.collector();let start=Instant::now();
+ for i in 0..5 {writer.publish([input_entry(start+Duration::from_micros(i),start+Duration::from_micros(i+1))]);}
+ let aa=a.collect_unseen(&writer);assert_eq!(aa.lost,2);assert_eq!(aa.entries.len(),4);assert!(matches!(aa.entries[0],ForegroundJournalEntry::Discontinuity{lost:2}));
+ assert_eq!(b.collect_unseen(&writer).lost,2);assert!(a.collect_unseen(&writer).entries.is_empty());
+}
+
+fn writer_idle_pending_and_small_polls(){
+ let mut w=ForegroundJournalWriter::new(32,||None);let mut reader=w.publisher.collector();let start=Instant::now();
+ w.begin_turn();w.record_poll(TaskTiming{location:"test",spawned:SpawnTime(start),start,end:YieldTime(start+Duration::from_micros(10))});w.end_turn(start+Duration::from_micros(20));assert!(reader.collect_unseen(&w.publisher).entries.is_empty());
+ w.begin_turn();w.record_frame_pending(1,start);w.record_event(ForegroundEvent::Input(InputTiming{kind:"test",start,end:start+Duration::from_millis(2),caused_invalidation:true}));w.end_turn(start+Duration::from_millis(3));let entries=reader.collect_unseen(&w.publisher);let mut sealer=IntervalSealer::new(start);assert!(sealer.push_entries(entries.entries).is_empty());
+ w.begin_turn();w.record_window_closed(1,start+Duration::from_millis(4));w.end_turn(start+Duration::from_millis(5));let snapshot=sealer.push_entries(reader.collect_unseen(&w.publisher).entries);assert_eq!(snapshot.len(),1);assert_eq!(snapshot[0].occupancy(),Duration::from_millis(2));
+}
+
+fn overlapping_events_not_double_counted(){let start=Instant::now();let mut s=IntervalSealer::new(start);let snapshots=s.push_entries([input_entry(start,start+Duration::from_millis(5)),input_entry(start+Duration::from_millis(1),start+Duration::from_millis(7)),ForegroundJournalEntry::Boundary(IntervalBoundary::Idle{ended_at:start+Duration::from_millis(10)})]);assert_eq!(snapshots[0].occupancy(),Duration::from_millis(7));}
+
+pub fn run(){note_lost_is_reported_on_the_next_snapshot_only();losses_alone_seal_a_snapshot_at_the_next_boundary();interval_event_cap_counts_overflowing_events();bounded_transport_and_independent_cursors();writer_idle_pending_and_small_polls();overlapping_events_not_double_counted();}

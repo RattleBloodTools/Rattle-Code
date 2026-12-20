@@ -1,0 +1,69 @@
+use super::*;
+fn view(h:f64)->Viewport{Viewport::new(200.,h,0.,0.).unwrap()}
+fn ready(list:&mut ListState,i:usize,h:f32){list.accept_measurement(Measurement{index:i,generation:list.generation(),width:200.,height:h,ready:true}).unwrap();}
+fn measured_list(n:usize,h:f32,viewport:f64)->ListState{
+    let mut l=ListState::new(n,ListAlignment::Top,10.,h).unwrap();l.set_viewport(view(viewport)).unwrap();
+    for i in 0..n{ready(&mut l,i,h);}l
+}
+fn visibility_and_scroll(){
+    let mut l=measured_list(20,10.,35.);assert_eq!(l.visible_rows().visible,0..4);assert_eq!(l.visible_rows().overdraw,0..5);
+    assert_eq!(l.max_scroll_offset(),165.);assert!(l.scroll_by(22.));assert_eq!(l.logical_scroll_top(),ListOffset{item_ix:2,offset_in_item:2.});
+    assert_eq!(l.visible_rows().visible,2..6);assert_eq!(l.bounds_for_item(3).unwrap().top,8.);
+    assert!(l.scroll_to_reveal_item(8).unwrap());assert_eq!(l.scroll_top(),55.);
+    assert!(!l.scroll_to_reveal_item(8).unwrap());assert!(l.scroll_to_reveal_item(0).unwrap());assert_eq!(l.scroll_top(),0.);
+    l.scroll_to_end();assert_eq!(l.scroll_top(),165.);assert_eq!(l.is_scrolled_to_end(),Some(true));
+    assert_eq!(l.visible_rows().visible,16..20);assert_eq!(l.scroll_event().count,4);
+    l.set_focused(Some(2)).unwrap();assert_eq!(l.visible_rows().focused_outside,Some(2));
+}
+fn anchors_and_splice(){
+    let mut l=measured_list(10,20.,40.);l.scroll_to_pixel(65.);assert_eq!(l.logical_scroll_top(),ListOffset{item_ix:3,offset_in_item:5.});
+    ready(&mut l,0,40.);assert_eq!(l.scroll_top(),85.);assert_eq!(l.logical_scroll_top().item_ix,3);
+    l.set_focused(Some(5)).unwrap();l.splice(1..2,3).unwrap();assert_eq!(l.item_count(),12);assert_eq!(l.logical_scroll_top(),ListOffset{item_ix:5,offset_in_item:5.});
+    assert_eq!(l.focused,Some(7));l.splice(5..6,1).unwrap();assert_eq!(l.logical_scroll_top(),ListOffset{item_ix:5,offset_in_item:0.});
+    assert_eq!(l.measured_count(),8);
+    assert_eq!(l.splice(0..100,0),Err(ListError::InvalidRange));
+}
+fn tail_and_drag(){
+    let mut l=measured_list(8,10.,25.);l.set_follow_mode(FollowMode::Tail);assert_eq!(l.scroll_top(),55.);
+    l.splice(8..8,2).unwrap();assert_eq!(l.scroll_top(),75.);ready(&mut l,9,20.);assert_eq!(l.scroll_top(),85.);
+    assert!(l.scroll_by(-15.));assert!(!l.is_following_tail());let pos=l.scroll_top();ready(&mut l,9,30.);assert_eq!(l.scroll_top(),pos);
+    l.scroll_to_end();assert!(l.is_following_tail());l.start_scrollbar_drag();let max=l.max_offset_for_scrollbar();ready(&mut l,9,50.);
+    assert_eq!(l.max_offset_for_scrollbar(),max);l.end_scrollbar_drag();assert_eq!(l.max_offset_for_scrollbar(),l.max_scroll_offset());
+}
+fn reflow_and_budget(){
+    let mut l=measured_list(100,10.,30.);l.set_measuring_behavior(MeasuringBehavior::All);l.scroll_to_pixel(105.);
+    let old=l.generation();assert!(l.set_viewport(Viewport::new(100.,30.,0.,0.).unwrap()).unwrap());
+    assert_eq!(l.measured_count(),0);assert_eq!(l.item_height(10),Some(10.));
+    assert_eq!(l.accept_measurement(Measurement{index:10,generation:old,width:100.,height:20.,ready:true}),Err(ListError::StaleMeasurement));
+    let batch=l.measurement_batch(3);assert_eq!(batch.len(),3);assert!(batch[0]>=9&&batch[0]<=10);
+    ready(&mut l,10,20.);assert_eq!(l.logical_scroll_top(),ListOffset{item_ix:10,offset_in_item:10.});
+    assert!(!l.scroll_to_reveal_item(90).unwrap());assert_eq!(l.measurement_batch(1),[90]);ready(&mut l,90,10.);assert!(l.visible_rows().visible.contains(&90));
+    for i in 0..100{ready(&mut l,i,10.);}assert_eq!(l.measured_count(),100);assert_eq!(l.measurement_batch(5),[]);
+    l.remeasure_items(2..4).unwrap();assert_eq!(l.measured_count(),98);assert_eq!(l.measurement_batch(5),[2,3]);
+    l.reset(2,Some(15.)).unwrap();assert!(!l.scroll_by(20.));l.set_viewport(view(10.)).unwrap();assert_eq!(l.total_height(),30.);
+}
+fn differential_index(){
+    let mut l=measured_list(513,1.,80.);let mut oracle=vec![1f32;513];let mut seed=7u64;
+    for _ in 0..2048{
+        seed=seed.wrapping_mul(6364136223846793005).wrapping_add(1);let i=(seed%513) as usize;let h=((seed>>16)%120) as f32*0.25;
+        oracle[i]=h;ready(&mut l,i,h);
+        seed=seed.wrapping_mul(6364136223846793005).wrapping_add(1);let y=(seed%40000) as f64*0.25;
+        let expected=oracle.iter().scan(0.,|sum,h|{*sum+=*h as f64;Some(*sum)}).position(|end|end>y).unwrap_or(oracle.len());
+        assert_eq!(l.row_at(y),Some(expected));assert_eq!(l.row_top(i),Some(oracle[..i].iter().map(|h|*h as f64).sum()));
+        assert_eq!(l.total_height(),oracle.iter().map(|h|*h as f64).sum::<f64>());
+    }
+}
+fn invalid_and_zero(){
+    assert!(ListState::new(1,ListAlignment::Top,0.,-1.).is_err());let mut l=measured_list(3,0.,20.);assert_eq!(l.visible_rows().visible,3..3);
+    ready(&mut l,2,10.);assert_eq!(l.row_at(0.),Some(2));assert_eq!(l.visible_rows().visible,2..3);
+    let old=l.total_height();assert_eq!(l.accept_measurement(Measurement{index:2,generation:l.generation(),width:0.,height:f32::NAN,ready:true}),Err(ListError::InvalidHeight));assert_eq!(l.total_height(),old);
+}
+fn padding_anchor_and_stale(){
+    let mut l=measured_list(10,10.,30.);l.set_viewport(Viewport::new(200.,30.,12.,5.).unwrap()).unwrap();
+    l.scroll_to_pixel(5.);assert_eq!(l.scroll_top(),5.);ready(&mut l,0,20.);assert_eq!(l.scroll_top(),5.);
+    let old=l.generation();l.remeasure_items(0..1).unwrap();assert_eq!(l.accept_measurement(Measurement{index:0,generation:old,width:200.,height:5.,ready:true}),Err(ListError::StaleMeasurement));
+    ready(&mut l,0,30.);assert_eq!(l.scroll_top(),5.);
+    l.set_viewport(Viewport::new(200.,30.,12.,80.).unwrap()).unwrap();
+    let end=l.total_height()+12.;assert!(l.scroll_to_pixel(end+10.));assert_eq!(l.scroll_top(),end+10.);
+}
+pub fn run(){padding_anchor_and_stale();visibility_and_scroll();anchors_and_splice();tail_and_drag();reflow_and_budget();differential_index();invalid_and_zero();}

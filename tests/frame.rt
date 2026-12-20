@@ -1,0 +1,32 @@
+
+    use super::*;
+
+    pub fn round_trips_split_frames() {
+        let frame = Frame { kind: FrameType::Regular, id: 7, ack: 3, data: b"hello".to_vec() };
+        let mut bytes = Vec::new();
+        encode_frame(&frame, &mut bytes);
+        encode_frame(&Frame { kind: FrameType::KeepAlive, id: 0, ack: 0, data: vec![] }, &mut bytes);
+        let mut reader = FrameReader::default();
+        reader.push(&bytes[..5]);
+        assert_eq!(reader.next_frame().unwrap(), None);
+        reader.push(&bytes[5..]);
+        assert_eq!(reader.next_frame().unwrap(), Some(frame));
+        assert_eq!(reader.next_frame().unwrap().unwrap().kind, FrameType::KeepAlive);
+        assert_eq!(reader.next_frame().unwrap(), None);
+    }
+
+    pub fn an_unknown_frame_type_does_not_wedge_the_reader() {
+        // A full 13-byte header whose type byte is 4, the one value below ten that is no frame type, with no data.
+        let mut bytes = vec![4, 0, 0, 0, 1, 0, 0, 0, 2, 0, 0, 0, 0];
+        encode_frame(&Frame { kind: FrameType::Regular, id: 9, ack: 0, data: b"ok".to_vec() }, &mut bytes);
+        let mut reader = FrameReader::default();
+        reader.push(&bytes);
+        assert!(reader.next_frame().is_err());
+        // The reader resyncs to the frame after the one it rejected rather than failing on the same bytes forever.
+        assert_eq!(reader.next_frame().unwrap().unwrap().data, b"ok");
+    }
+
+pub fn run() {
+    round_trips_split_frames();
+    an_unknown_frame_type_does_not_wedge_the_reader();
+}

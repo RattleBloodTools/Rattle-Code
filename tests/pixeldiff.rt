@@ -1,0 +1,51 @@
+
+    use super::*;
+
+    fn flat(width: u32, height: u32, color: [u8; 4]) -> RgbaImage {
+        RgbaImage::from_pixel(width, height, color)
+    }
+
+    
+    fn identical_images_have_no_difference() {
+        let image = flat(8, 8, [30, 30, 30, 255]);
+        let result = diff(&image, &image, 0.1).unwrap();
+        assert_eq!((result.different, result.anti_aliased), (0, 0));
+    }
+
+    
+    fn a_solid_block_change_counts_as_different() {
+        let a = flat(10, 10, [0, 0, 0, 255]);
+        let mut b = a.clone();
+        for x in 3..6 {
+            for y in 3..6 {
+                b.put_pixel(x, y, [255, 255, 255, 255]);
+            }
+        }
+        let result = diff(&a, &b, 0.1).unwrap();
+        assert_eq!(result.different, 9);
+    }
+
+    
+    fn an_edge_pixel_between_flat_regions_is_anti_aliasing() {
+        // Left half black, right half white; the column between them is gray in one image and black in the other.
+        let mut a = flat(9, 9, [255, 255, 255, 255]);
+        for x in 0..4 {
+            for y in 0..9 {
+                a.put_pixel(x, y, [0, 0, 0, 255]);
+            }
+        }
+        let mut b = a.clone();
+        for y in 0..9 {
+            a.put_pixel(4, y, [128, 128, 128, 255]);
+            b.put_pixel(4, y, [0, 0, 0, 255]);
+        }
+        let result = diff(&a, &b, 0.1).unwrap();
+        assert_eq!(result.different, 0);
+        assert_eq!(result.anti_aliased, 9);
+    }
+
+pub fn run() {
+    identical_images_have_no_difference();
+    a_solid_block_change_counts_as_different();
+    an_edge_pixel_between_flat_regions_is_anti_aliasing();
+}

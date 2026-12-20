@@ -1,0 +1,617 @@
+use crate::gpui_keymap::{Action,KeyBinding,Keymap};
+use crate::gpui_key_context::KeyContext;
+use crate::gpui_keystroke::Keystroke;
+use std::{collections::HashMap,cell::RefCell,rc::Rc,ops::Range};
+pub type FocusId=u64;pub type EntityId=u64;
+/// Listeners are stable host registration IDs; the window owns callbacks.
+/// ID of a node within `DispatchTree`. Note that these are **not** stable between frames, and so a
+/// `DispatchNodeId` should only be used with the `DispatchTree` that provided it.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Hash)]
+pub struct DispatchNodeId(pub usize);
+
+pub struct DispatchTree {
+    pub node_stack: Vec<DispatchNodeId>,
+    pub context_stack: Vec<KeyContext>,
+    pub view_stack: Vec<EntityId>,
+    pub nodes: Vec<DispatchNode>,
+    pub focusable_node_ids: HashMap<FocusId, DispatchNodeId>,
+    pub view_node_ids: HashMap<EntityId, DispatchNodeId>,
+    keymap: Rc<RefCell<Keymap>>,
+}
+
+#[derive(Default)]
+pub struct DispatchNode {
+    pub key_listeners: Vec<KeyListener>,
+    pub action_listeners: Vec<DispatchActionListener>,
+    pub modifiers_changed_listeners: Vec<ModifiersChangedListener>,
+    pub context: Option<KeyContext>,
+    pub focus_id: Option<FocusId>,
+    pub view_id: Option<EntityId>,
+    pub parent: Option<DispatchNodeId>,
+}
+
+pub struct ReusedSubtree {
+    old_range: Range<usize>,
+    new_range: Range<usize>,
+    contains_focus: bool,
+}
+
+impl ReusedSubtree {
+    pub fn refresh_node_id(&self, node_id: DispatchNodeId) -> DispatchNodeId {
+        debug_assert!(
+            self.old_range.contains(&node_id.0),
+            "node {} was not part of the reused subtree {:?}",
+            node_id.0,
+            self.old_range
+        );
+        DispatchNodeId((node_id.0 - self.old_range.start) + self.new_range.start)
+    }
+
+    pub fn contains_focus(&self) -> bool {
+        self.contains_focus
+    }
+}
+
+#[derive(Default, Debug)]
+pub struct Replay {
+    pub keystroke: Keystroke,
+    pub bindings: Vec<KeyBinding>,
+}
+
+#[derive(Default, Debug)]
+pub struct DispatchResult {
+    pub pending: Vec<Keystroke>,
+    pub pending_has_binding: bool,
+    pub bindings: Vec<KeyBinding>,
+    pub to_replay: Vec<Replay>,
+    pub context_stack: Vec<KeyContext>,
+}
+
+pub type KeyListener=u64;
+pub type ModifiersChangedListener=u64;
+
+#[derive(Clone)]
+pub struct DispatchActionListener {
+    pub action_type: Action,
+    pub listener:u64,
+}
+
+impl DispatchTree {
+    pub fn new(keymap: Rc<RefCell<Keymap>>) -> Self {
+        Self {
+            node_stack: Vec::new(),
+            context_stack: Vec::new(),
+            view_stack: Vec::new(),
+            nodes: Vec::new(),
+            focusable_node_ids: HashMap::default(),
+            view_node_ids: HashMap::default(),
+            keymap,
+        }
+    }
+
+    pub fn clear(&mut self) {
+        self.node_stack.clear();
+        self.context_stack.clear();
+        self.view_stack.clear();
+        self.nodes.clear();
+        self.focusable_node_ids.clear();
+        self.view_node_ids.clear();
+    }
+
+    pub fn len(&self) -> usize {
+        self.nodes.len()
+    }
+
+    pub fn push_node(&mut self) -> DispatchNodeId {
+        let parent = self.node_stack.last().copied();
+        let node_id = DispatchNodeId(self.nodes.len());
+
+        self.nodes.push(DispatchNode {
+            parent,
+            ..Default::default()
+        });
+        self.node_stack.push(node_id);
+        node_id
+    }
+
+    pub fn set_active_node(&mut self, node_id: DispatchNodeId) {
+        let next_node_parent = self.nodes[node_id.0].parent;
+        while self.node_stack.last().copied() != next_node_parent && !self.node_stack.is_empty() {
+            self.pop_node();
+        }
+
+        if self.node_stack.last().copied() == next_node_parent {
+            self.node_stack.push(node_id);
+            let active_node = &self.nodes[node_id.0];
+            if let Some(view_id) = active_node.view_id {
+                self.view_stack.push(view_id)
+            }
+            if let Some(context) = active_node.context.clone() {
+                self.context_stack.push(context);
+            }
+        } else {
+            debug_assert_eq!(self.node_stack.len(), 0);
+
+            let mut current_node_id = Some(node_id);
+            while let Some(node_id) = current_node_id {
+                let node = &self.nodes[node_id.0];
+                if let Some(context) = node.context.clone() {
+                    self.context_stack.push(context);
+                }
+                if let Some(view_id) = node.view_id {
+                    self.view_stack.push(view_id);
+                }
+                self.node_stack.push(node_id);
+                current_node_id = node.parent;
+            }
+
+            self.context_stack.reverse();
+            self.view_stack.reverse();
+            self.node_stack.reverse();
+        }
+    }
+
+    pub fn set_key_context(&mut self, context: KeyContext) {
+        self.active_node().context = Some(context.clone());
+        self.context_stack.push(context);
+    }
+
+    pub fn set_focus_id(&mut self, focus_id: FocusId) {
+        let node_id = *self.node_stack.last().unwrap();
+        self.nodes[node_id.0].focus_id = Some(focus_id);
+        self.focusable_node_ids.insert(focus_id, node_id);
+    }
+
+    pub fn set_view_id(&mut self, view_id: EntityId) {
+        if self.view_stack.last().copied() != Some(view_id) {
+            let node_id = *self.node_stack.last().unwrap();
+            self.nodes[node_id.0].view_id = Some(view_id);
+            self.view_node_ids.insert(view_id, node_id);
+            self.view_stack.push(view_id);
+        }
+    }
+
+    pub fn pop_node(&mut self) {
+        let node = &self.nodes[self.active_node_id().unwrap().0];
+        if node.context.is_some() {
+            self.context_stack.pop();
+        }
+        if node.view_id.is_some() {
+            self.view_stack.pop();
+        }
+        self.node_stack.pop();
+    }
+
+    pub fn reuse_subtree(
+        &mut self,
+        old_range: Range<usize>,
+        source: &mut Self,
+        focus: Option<FocusId>,
+    ) -> ReusedSubtree {
+        let new_range = self.nodes.len()..self.nodes.len() + old_range.len();
+
+        let contains_focus =
+            copy_nodes(self, source, old_range.clone(), None, focus);
+
+        ReusedSubtree {
+            old_range,
+            new_range,
+            contains_focus,
+        }
+    }
+
+    pub fn truncate(&mut self, index: usize) {
+        for node in &self.nodes[index..] {
+            if let Some(focus_id) = node.focus_id {
+                self.focusable_node_ids.remove(&focus_id);
+            }
+
+            if let Some(view_id) = node.view_id {
+                self.view_node_ids.remove(&view_id);
+            }
+        }
+        self.nodes.truncate(index);
+    }
+
+    pub fn on_key_event(&mut self, listener: KeyListener) {
+        self.active_node().key_listeners.push(listener);
+    }
+
+    pub fn on_modifiers_changed(&mut self, listener: ModifiersChangedListener) {
+        self.active_node()
+            .modifiers_changed_listeners
+            .push(listener);
+    }
+
+    pub fn on_action(
+        &mut self,
+        action_type: Action,
+        listener:u64,
+    ) {
+        self.active_node()
+            .action_listeners
+            .push(DispatchActionListener {
+                action_type,
+                listener,
+            });
+    }
+
+    pub fn focus_contains(&self, parent: FocusId, child: FocusId) -> bool {
+        if parent == child {
+            return true;
+        }
+
+        if let Some(parent_node_id) = self.focusable_node_ids.get(&parent) {
+            let mut current_node_id = self.focusable_node_ids.get(&child).copied();
+            while let Some(node_id) = current_node_id {
+                if node_id == *parent_node_id {
+                    return true;
+                }
+                current_node_id = self.nodes[node_id.0].parent;
+            }
+        }
+        false
+    }
+
+    /// Command identities registered along the route, excluding duplicate registrations.
+    /// Actual instantiation and dispatch are performed by the host command registry.
+    pub fn available_actions(&self,target:DispatchNodeId)->Vec<Action>{
+        let mut actions=Vec::new();
+        for node_id in self.dispatch_path(target){for listener in &self.nodes[node_id.0].action_listeners{
+            if !actions.contains(&listener.action_type){actions.push(listener.action_type.clone());}
+        }}
+        actions
+    }
+    pub fn is_action_available(&self,action:&Action,target:DispatchNodeId)->bool{
+        self.dispatch_path(target).iter().any(|id|self.node(*id).action_listeners.iter().any(|listener|listener.action_type==*action))
+    }
+    /// Returns key bindings that invoke an action on the currently focused element. Bindings are
+    /// returned in the order they were added. For display, the last binding should take precedence.
+    ///
+    /// Bindings are only included if they are the highest precedence match for their keystrokes, so
+    /// shadowed bindings are not included.
+    pub fn bindings_for_action(
+        &self,
+        action: &Action,
+        context_stack: &[KeyContext],
+    ) -> Vec<KeyBinding> {
+        // Ideally this would return a `DoubleEndedIterator` to avoid `highest_precedence_*`
+        // methods, but this can't be done very cleanly since keymap must be borrowed.
+        let keymap = self.keymap.borrow();
+        keymap
+            .bindings_for_action(action)
+            .filter(|binding| {
+                Self::binding_matches_predicate_and_not_shadowed(&keymap, binding, context_stack)
+            })
+            .cloned()
+            .collect()
+    }
+
+    /// Returns the highest precedence binding for the given action and context stack. This is the
+    /// same as the last result of `bindings_for_action`, but more efficient than getting all bindings.
+    pub fn highest_precedence_binding_for_action(
+        &self,
+        action: &Action,
+        context_stack: &[KeyContext],
+    ) -> Option<KeyBinding> {
+        let keymap = self.keymap.borrow();
+        keymap
+            .bindings_for_action(action)
+            .rev()
+            .find(|binding| {
+                Self::binding_matches_predicate_and_not_shadowed(&keymap, binding, context_stack)
+            })
+            .cloned()
+    }
+
+    fn binding_matches_predicate_and_not_shadowed(
+        keymap: &Keymap,
+        binding: &KeyBinding,
+        context_stack: &[KeyContext],
+    ) -> bool {
+        let (bindings, _) = keymap.bindings_for_input(&binding.keystrokes, context_stack);
+        if let Some(found) = bindings.iter().next() {
+            found.action.partial_eq(&binding.action)
+        } else {
+            false
+        }
+    }
+
+    pub fn bindings_for_input(
+        &self,
+        input: &[Keystroke],
+        dispatch_path: &Vec<DispatchNodeId>,
+    ) -> (Vec<KeyBinding>, bool, Vec<KeyContext>) {
+        let context_stack: Vec<KeyContext> = dispatch_path
+            .iter()
+            .filter_map(|node_id| self.node(*node_id).context.clone())
+            .collect();
+
+        let (bindings, partial) = self
+            .keymap
+            .borrow()
+            .bindings_for_input(input, &context_stack);
+        (bindings, partial, context_stack)
+    }
+
+    /// Find the bindings that can follow the current input sequence.
+    pub fn possible_next_bindings_for_input(
+        &self,
+        input: &[Keystroke],
+        context_stack: &[KeyContext],
+    ) -> Vec<KeyBinding> {
+        self.keymap
+            .borrow()
+            .possible_next_bindings_for_input(input, context_stack)
+    }
+
+    /// dispatch_key processes the keystroke
+    /// input should be set to the value of `pending` from the previous call to dispatch_key.
+    /// This returns three instructions to the input handler:
+    /// - bindings: any bindings to execute before processing this keystroke
+    /// - pending: the new set of pending keystrokes to store
+    /// - to_replay: any keystroke that had been pushed to pending, but are no-longer matched,
+    ///   these should be replayed first.
+    pub fn dispatch_key(
+        &mut self,
+        mut input: Vec<Keystroke>,
+        keystroke: Keystroke,
+        dispatch_path: &Vec<DispatchNodeId>,
+    ) -> DispatchResult {
+        input.push(keystroke.clone());
+        let (bindings, pending, context_stack) = self.bindings_for_input(&input, dispatch_path);
+
+        if pending {
+            return DispatchResult {
+                pending: input,
+                pending_has_binding: !bindings.is_empty(),
+                context_stack,
+                ..Default::default()
+            };
+        } else if !bindings.is_empty() {
+            return DispatchResult {
+                bindings,
+                context_stack,
+                ..Default::default()
+            };
+        } else if input.len() == 1 {
+            return DispatchResult {
+                context_stack,
+                ..Default::default()
+            };
+        }
+        input.pop();
+
+        let (suffix, mut to_replay) = self.replay_prefix(input, dispatch_path);
+
+        let mut result = self.dispatch_key(suffix, keystroke, dispatch_path);
+        to_replay.extend(result.to_replay);
+        result.to_replay = to_replay;
+        result
+    }
+
+    /// If the user types a matching prefix of a binding and then waits for a timeout
+    /// flush_dispatch() converts any previously pending input to replay events.
+    pub fn flush_dispatch(
+        &mut self,
+        input: Vec<Keystroke>,
+        dispatch_path: &Vec<DispatchNodeId>,
+    ) -> Vec<Replay> {
+        if input.is_empty(){return Vec::new();}
+        let (suffix, mut to_replay) = self.replay_prefix(input, dispatch_path);
+
+        if !suffix.is_empty() {
+            to_replay.extend(self.flush_dispatch(suffix, dispatch_path))
+        }
+
+        to_replay
+    }
+
+    /// Converts the longest prefix of input to a replay event and returns the rest.
+    fn replay_prefix(
+        &self,
+        mut input: Vec<Keystroke>,
+        dispatch_path: &Vec<DispatchNodeId>,
+    ) -> (Vec<Keystroke>, Vec<Replay>) {
+        let mut to_replay: Vec<Replay> = Default::default();
+        for last in (0..input.len()).rev() {
+            let (bindings, _, _) = self.bindings_for_input(&input[0..=last], dispatch_path);
+            if !bindings.is_empty() {
+                to_replay.push(Replay {
+                    keystroke: input.drain(0..=last).next_back().unwrap(),
+                    bindings,
+                });
+                break;
+            }
+        }
+        if to_replay.is_empty() {
+            to_replay.push(Replay {
+                keystroke: input.remove(0),
+                ..Default::default()
+            });
+        }
+        (input, to_replay)
+    }
+
+    pub fn dispatch_path(&self, target: DispatchNodeId) -> Vec<DispatchNodeId> {
+        let mut dispatch_path: Vec<DispatchNodeId> = Vec::new();
+        let mut current_node_id = Some(target);
+        while let Some(node_id) = current_node_id {
+            dispatch_path.push(node_id);
+            current_node_id = self.nodes.get(node_id.0).and_then(|node| node.parent);
+        }
+        dispatch_path.reverse(); // Reverse the path so it goes from the root to the focused node.
+        dispatch_path
+    }
+
+    pub fn focus_path(&self, focus_id: FocusId) -> Vec<FocusId> {
+        let mut focus_path: Vec<FocusId> = Vec::new();
+        let mut current_node_id = self.focusable_node_ids.get(&focus_id).copied();
+        while let Some(node_id) = current_node_id {
+            let node = self.node(node_id);
+            if let Some(focus_id) = node.focus_id {
+                focus_path.push(focus_id);
+            }
+            current_node_id = node.parent;
+        }
+        focus_path.reverse(); // Reverse the path so it goes from the root to the focused node.
+        focus_path
+    }
+
+    pub fn view_path_reversed(&self, view_id: EntityId) -> impl Iterator<Item = EntityId> {
+        let current_node_id = self.view_node_ids.get(&view_id).copied();
+
+        std::iter::successors(
+            current_node_id.map(|node_id| self.node(node_id)),
+            |node_id| Some(self.node(node_id.parent?)),
+        )
+        .filter_map(|node| node.view_id)
+    }
+
+    pub fn node(&self, node_id: DispatchNodeId) -> &DispatchNode {
+        &self.nodes[node_id.0]
+    }
+
+    fn active_node(&mut self) -> &mut DispatchNode {
+        let active_node_id = self.active_node_id().unwrap();
+        &mut self.nodes[active_node_id.0]
+    }
+
+    pub fn focusable_node_id(&self, target: FocusId) -> Option<DispatchNodeId> {
+        self.focusable_node_ids.get(&target).copied()
+    }
+
+    pub fn root_node_id(&self) -> DispatchNodeId {
+        debug_assert!(!self.nodes.is_empty());
+        DispatchNodeId(0)
+    }
+
+    pub fn active_node_id(&self) -> Option<DispatchNodeId> {
+        self.node_stack.last().copied()
+    }
+}
+
+
+use std::mem;
+/// Copies `source`'s nodes `range` into `target`, as pushing each of them in
+/// turn would have, returning whether one of them holds `focus`.
+///
+/// `open` holds `source`'s nodes copied before, innermost last, that are
+/// still open on `target`'s node stack, each above the one before it. With
+/// `open`, the copy is left open too: the nodes it closed are popped from
+/// `target` and from `open`, and the ones it leaves open pushed onto both.
+/// Without it, `target`'s stacks are left as they were, as though every node
+/// copied had been popped again.
+pub fn copy_nodes(
+    target: &mut DispatchTree,
+    source: &mut DispatchTree,
+    range: Range<usize>,
+    mut open: Option<&mut Vec<DispatchNodeId>>,
+    focus: Option<FocusId>,
+) -> bool {
+    let start = target.nodes.len();
+    let open_len = open.as_ref().map_or(0, |open| open.len());
+    // The nodes of `target` that `open` stands for, and the one below them.
+    let base = target.node_stack.len() - open_len;
+    let base_parent = base.checked_sub(1).map(|ix| target.node_stack[ix]);
+    // How many of `open` are still open: a node that hangs off one of them
+    // closes the ones above it, and one that hangs off none closes them all.
+    let mut still_open = open_len;
+
+    let mut contains_focus = false;
+    target.nodes.reserve(range.len());
+    for index in range.clone() {
+        let node = &mut source.nodes[index];
+        let parent = match node.parent {
+            Some(parent) if range.contains(&parent.0) => {
+                Some(DispatchNodeId(parent.0 - range.start + start))
+            }
+            parent => {
+                let found = parent.and_then(|parent| {
+                    open.as_deref()?[..still_open]
+                        .iter()
+                        .rposition(|&node| node == parent)
+                });
+                match found {
+                    Some(position) => {
+                        still_open = position + 1;
+                        Some(target.node_stack[base + position])
+                    }
+                    None => {
+                        still_open = 0;
+                        base_parent
+                    }
+                }
+            }
+        };
+
+        let id = DispatchNodeId(target.nodes.len());
+        if node.focus_id.is_some() && node.focus_id == focus {
+            contains_focus = true;
+        }
+        if let Some(focus_id) = node.focus_id {
+            target.focusable_node_ids.insert(focus_id, id);
+        }
+        // `DispatchTree::set_view_id` only marks a node whose view is not
+        // already the innermost one around it.
+        let view_id = node
+            .view_id
+            .filter(|&view_id| innermost_view(target, parent) != Some(view_id));
+        if let Some(view_id) = view_id {
+            target.view_node_ids.insert(view_id, id);
+        }
+        target.nodes.push(DispatchNode {
+            key_listeners: mem::take(&mut node.key_listeners),
+            action_listeners: mem::take(&mut node.action_listeners),
+            modifiers_changed_listeners: mem::take(&mut node.modifiers_changed_listeners),
+            context: node.context.clone(),
+            focus_id: node.focus_id,
+            view_id,
+            parent,
+        });
+    }
+
+    let Some(open) = open.as_mut() else {
+        return contains_focus;
+    };
+    // Close what the copy closed, then open the last node copied and those
+    // of its ancestors that were copied with it.
+    for _ in still_open..open_len {
+        open.pop();
+        target.pop_node();
+    }
+    let end = target.nodes.len();
+    if end > start {
+        let mut chain = Vec::new();
+        let mut node = Some(DispatchNodeId(end - 1));
+        while let Some(id) = node.filter(|id| id.0 >= start) {
+            chain.push(id);
+            node = target.nodes[id.0].parent;
+        }
+        for &id in chain.iter().rev() {
+            open.push(DispatchNodeId(id.0 - start + range.start));
+            target.node_stack.push(id);
+            let node = &target.nodes[id.0];
+            if let Some(context) = node.context.clone() {
+                target.context_stack.push(context);
+            }
+            if let Some(view_id) = node.view_id {
+                target.view_stack.push(view_id);
+            }
+        }
+    }
+    contains_focus
+}
+
+/// The view of the innermost node from `node` outwards that has one: what
+/// `target`'s view stack would end with, were `node` the active node.
+fn innermost_view(target: &DispatchTree, mut node: Option<DispatchNodeId>) -> Option<EntityId> {
+    while let Some(id) = node {
+        let node_ref = &target.nodes[id.0];
+        if node_ref.view_id.is_some() {
+            return node_ref.view_id;
+        }
+        node = node_ref.parent;
+    }
+    None
+}

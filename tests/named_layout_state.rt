@@ -1,0 +1,16 @@
+use super::*;
+fn v(s:&str)->Value{crate::json_value::parse_strict(s).unwrap()}
+fn state(s:&str)->LayoutState{v(s).as_object().unwrap().clone()}
+pub fn run(){
+ let good=v(r#"{"orientation":0,"groups":[{"size":0.4},{"size":0.6}]}"#);
+ assert!(is_editor_group_layout(&good)); assert!(!is_editor_group_layout(&v(r#"{"orientation":2,"groups":[{}]}"#)));
+ assert!(!is_editor_group_layout(&v(r#"{"orientation":0,"groups":[{"size":-1}]}"#)));
+ assert!(same_editor_group_layout(&good,Some(&v(r#"{"orientation":0,"groups":[{"size":0.405},{"size":0.595}]}"#))));
+ assert_eq!(editor_groups_from_json(&good).unwrap().0,Orientation::Horizontal);
+ let f=fractions(&[SerializedNode::Leaf{group:1,size:1.},SerializedNode::Leaf{group:2,size:3.}]);assert_eq!(f,vec![v(r#"{"size":0.25}"#),v(r#"{"size":0.75}"#)]);
+ let a=state(r#"{"sideBar":{"visible":true,"size":100}}"#);let b=state(r#"{"sideBar":{"visible":false,"size":100}}"#);
+ let delta=changes(&a,&b);assert_eq!(delta,state(r#"{"sideBar":{"visible":true}}"#));assert_eq!(with_changes(&b,&delta,&b),a);assert_eq!(changed_parts(&a,&b),a);
+ let stored=v(r#"[{"id":"a","pinned":true},{"id":"b","pinned":false},{"id":"c","pinned":true}]"#);let base=v(r#"[{"id":"a","pinned":true},{"id":"b","pinned":true}]"#);let now=v(r#"[{"id":"a","pinned":false},{"id":"b","pinned":true}]"#);
+ let merged=merge_pinned_view_containers(stored.as_array(),base.as_array(),now.as_array().unwrap());assert_eq!(merged,*v(r#"[{"id":"a","pinned":false},{"id":"b","pinned":false},{"id":"c","pinned":true}]"#).as_array().unwrap());
+ let checked=valid_layout_state(|key|if key=="editorGroups"{Some(good.clone())}else{None});assert_eq!(checked.len(),1);
+}

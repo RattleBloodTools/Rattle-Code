@@ -1,0 +1,137 @@
+
+    use super::WorkBudget;
+
+    
+    fn broad_repaints_below_the_changed_frame_threshold_exhaust_the_budget() {
+        let mut budget = WorkBudget::default();
+        budget.note(0, 5.);
+        for frame in 1..=32 {
+            budget.note(frame, if frame % 4 == 0 { 5. } else { 0.2 });
+        }
+        assert!(budget.over_budget());
+    }
+
+    
+    fn sparse_but_large_repaints_exhaust_the_budget() {
+        let mut budget = WorkBudget::default();
+        budget.note(0, 25.);
+        for frame in 1..=32 {
+            budget.note(frame, if frame % 16 == 0 { 25. } else { 0. });
+        }
+        assert!(budget.over_budget());
+    }
+
+    
+    fn sparse_repaints_and_small_scroll_extensions_keep_the_layer() {
+        let mut budget = WorkBudget::default();
+        budget.note(0, 5.);
+        for frame in 1..=10_000 {
+            budget.note(frame, if frame % 16 == 0 { 5. } else { 0.2 });
+            assert!(!budget.over_budget());
+        }
+        assert_eq!(budget.len, 32);
+    }
+
+    
+    fn a_sparse_broad_refresh_is_rejected_without_waiting_for_the_average() {
+        let mut budget = WorkBudget::default();
+        budget.note(0, 5.);
+        budget.note(1, 0.);
+        budget.note_refresh(1, 5.);
+        budget.note_refresh(1, 5.);
+        assert!(
+            !budget.over_budget(),
+            "one refresh, even if input rebuilds it twice"
+        );
+        budget.note_refresh(17, 5.);
+        assert!(budget.over_budget());
+    }
+
+    
+    fn broad_refreshes_far_apart_keep_the_layer() {
+        let mut budget = WorkBudget::default();
+        budget.note(0, 5.);
+        for frame in 1..=1000 {
+            let refresh = frame % 200 == 0;
+            let work = if refresh { 5. } else { 0. };
+            budget.note(frame, work);
+            budget.note_refresh(frame, work);
+            assert!(!budget.over_budget(), "frame {frame}");
+        }
+        budget.note(1001, 0.);
+        budget.note_refresh(1100, 5.);
+        assert!(budget.over_budget(), "two within the spike window");
+    }
+
+    
+    fn a_small_refresh_can_still_be_amortized() {
+        let mut budget = WorkBudget::default();
+        budget.note(0, 5.);
+        for frame in 1..=32 {
+            let work = if frame % 8 == 0 { 1.5 } else { 0. };
+            budget.note(frame, work);
+            budget.note_refresh(frame, work);
+        }
+        assert!(!budget.over_budget());
+    }
+
+    
+    fn input_rebuilds_in_the_same_frame_are_not_free() {
+        let mut budget = WorkBudget::default();
+        budget.note(0, 5.);
+        for frame in 1..=32 {
+            budget.note(frame, 0.);
+            budget.note(frame, 1.);
+        }
+        assert!(budget.over_budget());
+    }
+
+    
+    fn frames_each_rebuilding_a_viewport_fall_back_within_a_few_frames() {
+        let mut budget = WorkBudget::default();
+        budget.note(0, 5.);
+        for frame in 1..super::RECENT as u64 {
+            budget.note(frame, 1.);
+            assert!(!budget.over_budget(), "frame {frame}");
+        }
+        budget.note(super::RECENT as u64, 1.);
+        assert!(budget.over_budget());
+    }
+
+    
+    fn content_refreshed_every_other_frame_falls_back_within_a_few_frames() {
+        let mut budget = WorkBudget::default();
+        budget.note(0, 5.);
+        for frame in 1..super::RECENT as u64 {
+            budget.note(frame, if frame % 2 == 0 { 2. } else { 1. });
+            assert!(!budget.over_budget(), "frame {frame}");
+        }
+        budget.note(super::RECENT as u64, 2.);
+        assert!(budget.over_budget());
+    }
+
+    
+    fn one_broad_frame_among_cheap_ones_keeps_the_layer() {
+        let mut budget = WorkBudget::default();
+        budget.note(0, 5.);
+        for frame in 1..=64 {
+            budget.note(frame, if frame % 6 == 0 { 3. } else { 0.1 });
+            assert!(!budget.over_budget(), "frame {frame}");
+        }
+    }
+
+    
+    fn old_work_does_not_accumulate_forever() {
+        let mut budget = WorkBudget::default();
+        budget.note(0, 5.);
+        for frame in 1..=32 {
+            budget.note(frame, 5.);
+        }
+        assert!(budget.over_budget());
+        for frame in 33..=64 {
+            budget.note(frame, 0.);
+        }
+        assert!(!budget.over_budget());
+    }
+
+pub fn run(){broad_repaints_below_the_changed_frame_threshold_exhaust_the_budget();sparse_but_large_repaints_exhaust_the_budget();sparse_repaints_and_small_scroll_extensions_keep_the_layer();a_sparse_broad_refresh_is_rejected_without_waiting_for_the_average();broad_refreshes_far_apart_keep_the_layer();a_small_refresh_can_still_be_amortized();input_rebuilds_in_the_same_frame_are_not_free();frames_each_rebuilding_a_viewport_fall_back_within_a_few_frames();content_refreshed_every_other_frame_falls_back_within_a_few_frames();one_broad_frame_among_cheap_ones_keeps_the_layer();old_work_does_not_accumulate_forever();}

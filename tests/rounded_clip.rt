@@ -1,0 +1,16 @@
+use super::*;
+pub fn run(){
+ let radius=size(ScaledPixels(10.),ScaledPixels(10.));
+ let shape=Shape{bounds:Bounds{origin:point(ScaledPixels(0.),ScaledPixels(0.)),size:size(ScaledPixels(50.),ScaledPixels(50.))},radii:Corners{top_left:radius,top_right:radius,bottom_left:radius,bottom_right:radius}};
+ assert!(!shape.contains(point(ScaledPixels(0.),ScaledPixels(0.))));
+ assert!(shape.contains(point(ScaledPixels(10.),ScaledPixels(10.))));
+ let op=ClipOperation::Begin(shape).translated(point(ScaledPixels(20.),ScaledPixels(20.)));
+ let ClipOperation::Begin(inner)=op else {panic!("begin")};
+ let mut clips=SceneClips::default();
+ clips.record(0,ClipOperation::Begin(shape)).unwrap(); clips.record(2,ClipOperation::Begin(inner)).unwrap();
+ clips.record(4,ClipOperation::End).unwrap(); clips.record(6,ClipOperation::End).unwrap();
+ assert_eq!(clips.scopes[1].parent,Some(0)); assert!(clips.is_balanced());
+ assert!(clips.contains_at(1,point(ScaledPixels(10.),ScaledPixels(10.)))); assert!(!clips.contains_at(3,point(ScaledPixels(10.),ScaledPixels(10.))));
+ assert!(clips.contains_at(3,point(ScaledPixels(30.),ScaledPixels(30.)))); assert!(clips.record(6,ClipOperation::End).is_err());
+ clips.clear(); assert!(clips.scopes.is_empty());
+}
