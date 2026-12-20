@@ -1,0 +1,356 @@
+//! configurationVariables.test.ts and configurationResolverService.test.ts (`Configuration Resolver Service`
+//! without the interactive cases, which the workbench tests, and `ConfigurationResolverExpression`).
+
+use super::*;
+
+
+fn has(values: &[&str]) -> Vec<bool> {
+    values.iter().map(|value| has_configuration_variable(value)).collect()
+}
+
+fn recognizes_complete_variables_including_empty_expressions() {
+    let values = ["${name}", "${env:PATH}", "${}", "${:}", "${input:}", "${command:name:argument}", "before ${name} after", "${one}${two}", "$${name}", "\\${name}"];
+    assert_eq!(has(&values), vec![true; values.len()]);
+}
+
+fn recognizes_nested_ordinary_braces_and_variables() {
+    let values = ["${{}}", "${{{name}}}", "${command:name{argument}tail}", "${outer:${inner}}", "${outer:{${inner:{argument}}}}"];
+    assert_eq!(has(&values), vec![true; values.len()]);
+}
+
+fn leaves_incomplete_markers_and_ordinary_braces_literal() {
+    let values = ["", "literal", "$", "{name}", "$ {name}", "${", "${name", "${name{}", "${{name}", "${{{}}", "${outer:{inner}{tail}", "}${", "}${{name}"];
+    assert_eq!(has(&values), vec![false; values.len()]);
+}
+
+fn finds_complete_inner_variables_after_incomplete_outer_expressions() {
+    let values = ["${outer ${inner}", "${outer:{${inner}", "${${}", "${${name{}}", "${outer ${incomplete ${env:PATH} trailing ${"];
+    assert_eq!(has(&values), vec![true; values.len()]);
+}
+
+fn ignores_unmatched_braces_outside_complete_variables() {
+    let values = ["}${name}", "${name}{", "${name}}", "{${name}{", "${name} trailing ${"];
+    assert_eq!(has(&values), vec![true; values.len()]);
+}
+
+fn agrees_with_the_parser_on_all_short_brace_expressions() {
+    fn check(value: String, remaining: usize, mismatches: &mut Vec<String>) {
+        let expected = (0..value.len()).any(|offset| parse_configuration_variable(&value, offset).is_some());
+        if has_configuration_variable(&value) != expected {
+            mismatches.push(value.clone());
+        }
+        if remaining > 0 {
+            for character in ['$', '{', '}', 'a', ':'] {
+                check(format!("{value}{character}"), remaining - 1, mismatches);
+            }
+        }
+    }
+    let mut mismatches = Vec::new();
+    check(String::new(), 6, &mut mismatches);
+    assert_eq!(mismatches, Vec::<String>::new());
+}
+
+const WORKSPACE: &str = "/VSCode/workspaceLocation";
+
+/// The suite's context: one folder `workspaceLocation`, an editor on `<folder>/file` with line 10 selected,
+/// `key1` and `key2` in the environment.
+fn context(config: Value) -> Context {
+    Context {
+        folders: vec![("workspaceLocation".into(), WORKSPACE.into())],
+        config: Box::new(move |_, section| section.split('.').try_fold(&config, |value, key| value.get(key)).cloned()),
+        extension_location: Box::new(|id| (id == "publisher.extId").then(|| "/some/path".to_string())),
+        file_path: Some(format!("{WORKSPACE}/file")),
+        workspace_folder_for_file: Some(WORKSPACE.into()),
+        selected_text: None,
+        line_number: Some("10".into()),
+        column_number: Some("1".into()),
+        exec_path: None,
+        app_root: None,
+        env: HashMap::from([("key1".into(), "Value for key1".into()), ("key2".into(), "Value for key2".into())]),
+        user_home: Some("/users/username".into()),
+        cwd: "/cwd".into(),
+    }
+}
+
+fn resolve_text(folder: Option<&str>, text: &str, context: &Context) -> Result<String, VariableError> {
+    resolve(folder, &crate::json_value::Value::from((text).clone()), context).map(|value| value.as_str().unwrap().to_string())
+}
+
+fn substitutes_workspace_and_file_variables() {
+    let context = context(crate::json_value::Value::Object(crate::json_value::Map::new()));
+    let workspace = Some(WORKSPACE);
+    assert_eq!(resolve_text(workspace, "abc ${workspaceFolder} xyz", &context).unwrap(), "abc /VSCode/workspaceLocation xyz");
+    assert_eq!(resolve_text(workspace, "abc ${workspaceFolder:workspaceLocation} xyz", &context).unwrap(), "abc /VSCode/workspaceLocation xyz");
+    assert!(resolve_text(workspace, "abc ${workspaceFolder:invalidLocation} xyz", &context).is_err());
+    assert!(resolve_text(None, "abc ${workspaceFolder} xyz", &context).is_err());
+    assert_eq!(resolve_text(None, "abc ${workspaceFolder:workspaceLocation} xyz", &context).unwrap(), "abc /VSCode/workspaceLocation xyz");
+    assert!(resolve_text(None, "abc ${workspaceFolder:invalidLocation} xyz", &context).is_err());
+    assert_eq!(resolve_text(workspace, "abc ${workspaceRootFolderName} xyz", &context).unwrap(), "abc workspaceLocation xyz");
+    assert_eq!(resolve_text(workspace, "abc ${lineNumber} xyz", &context).unwrap(), "abc 10 xyz");
+    assert_eq!(resolve_text(workspace, "abc ${relativeFile} xyz", &context).unwrap(), "abc file xyz");
+    assert_eq!(resolve_text(workspace, "abc ${relativeFile:workspaceLocation} xyz", &context).unwrap(), "abc file xyz");
+    assert!(resolve_text(workspace, "abc ${relativeFile:invalidLocation} xyz", &context).is_err());
+    assert_eq!(resolve_text(None, "abc ${relativeFile} xyz", &context).unwrap(), "abc /VSCode/workspaceLocation/file xyz");
+    assert_eq!(resolve_text(None, "abc ${relativeFile:workspaceLocation} xyz", &context).unwrap(), "abc file xyz");
+    assert!(resolve_text(None, "abc ${relativeFile:invalidLocation} xyz", &context).is_err());
+    assert_eq!(resolve_text(workspace, "${workspaceFolder} - ${workspaceFolder}", &context).unwrap(), "/VSCode/workspaceLocation - /VSCode/workspaceLocation");
+    assert_eq!(resolve_text(workspace, "${extensionInstallFolder:publisher.extId}", &context).unwrap(), "/some/path");
+}
+
+fn file_variables_follow_node_path_rules() {
+    let mut context = context(crate::json_value::Value::Object(crate::json_value::Map::new()));
+    context.file_path = Some(format!("{WORKSPACE}/src/main.test.rs"));
+    let workspace = Some(WORKSPACE);
+    assert_eq!(resolve_text(workspace, "${relativeFileDirname}", &context).unwrap(), "src");
+    assert_eq!(resolve_text(workspace, "${fileDirname}", &context).unwrap(), "/VSCode/workspaceLocation/src");
+    assert_eq!(resolve_text(workspace, "${fileExtname}", &context).unwrap(), ".rs");
+    assert_eq!(resolve_text(workspace, "${fileBasename}", &context).unwrap(), "main.test.rs");
+    assert_eq!(resolve_text(workspace, "${fileBasenameNoExtension}", &context).unwrap(), "main.test");
+    assert_eq!(resolve_text(workspace, "${fileDirnameBasename}", &context).unwrap(), "src");
+    assert_eq!(resolve_text(workspace, "${fileWorkspaceFolderBasename}", &context).unwrap(), "workspaceLocation");
+    assert_eq!(resolve_text(workspace, "${pathSeparator}${/}${cwd}${userHome}", &context).unwrap(), format!("{PATH_SEPARATOR}{PATH_SEPARATOR}/VSCode/workspaceLocation/users/username"));
+    assert_eq!(resolve_text(None, "${cwd} ${execPath}", &context).unwrap(), "/cwd ${execPath}");
+    context.file_path = Some(format!("{WORKSPACE}/file"));
+    assert_eq!(resolve_text(workspace, "${relativeFileDirname}", &context).unwrap(), ".");
+    assert!(resolve_text(workspace, "${selectedText}", &context).is_err());
+}
+
+fn substitutes_env_variables() {
+    let context = context(crate::json_value::Value::Object(crate::json_value::Map::new()));
+    let workspace = Some(WORKSPACE);
+    assert_eq!(resolve_text(workspace, "abc ${workspaceFolder} ${env:key1} xyz", &context).unwrap(), "abc /VSCode/workspaceLocation Value for key1 xyz");
+    assert_eq!(
+        resolve_text(workspace, "${workspaceFolder} - ${workspaceFolder} ${env:key1} - ${env:key2}", &context).unwrap(),
+        "/VSCode/workspaceLocation - /VSCode/workspaceLocation Value for key1 - Value for key2"
+    );
+    // disallows nested keys (#77289)
+    assert_eq!(resolve_text(workspace, "${env:key1} ${env:key1${env:key2}}", &context).unwrap(), "Value for key1 ");
+    // platform case sensitivity
+    assert_eq!(resolve_text(workspace, "${env:key1} - ${env:Key1}", &context).unwrap(), "Value for key1 - ");
+}
+
+fn substitutes_configuration_variables() {
+    let context = context(crate::json_value::Value::Object(vec![("editor".to_owned(), crate::json_value::Value::Object(vec![("fontFamily".to_owned(), crate::json_value::Value::from(("foo").clone())), ("lineNumbers".to_owned(), crate::json_value::Value::from((123).clone())), ("insertSpaces".to_owned(), crate::json_value::Value::from((false).clone())), ("list".to_owned(), crate::json_value::Value::Array(vec![crate::json_value::Value::from(("foo").clone()), crate::json_value::Value::from(("bar").clone())]))].into_iter().collect())), ("terminal".to_owned(), crate::json_value::Value::Object(vec![("integrated".to_owned(), crate::json_value::Value::Object(vec![("fontFamily".to_owned(), crate::json_value::Value::from(("bar").clone()))].into_iter().collect()))].into_iter().collect())), ("key1".to_owned(), crate::json_value::Value::from(("key1=${config:key2}").clone())), ("key2".to_owned(), crate::json_value::Value::from(("key2=${config:key3}").clone())), ("key3".to_owned(), crate::json_value::Value::from(("we did it!").clone()))].into_iter().collect()));
+    let workspace = Some(WORKSPACE);
+    assert_eq!(resolve_text(workspace, "abc ${config:editor.fontFamily} xyz", &context).unwrap(), "abc foo xyz");
+    // inlines an array (#245718)
+    assert_eq!(resolve_text(workspace, "abc ${config:editor.list} xyz", &context).unwrap(), "abc foo,bar xyz");
+    assert_eq!(resolve_text(None, "abc ${config:editor.fontFamily} xyz", &context).unwrap(), "abc foo xyz");
+    assert_eq!(resolve_text(workspace, "abc ${config:editor.fontFamily} ${config:terminal.integrated.fontFamily} xyz", &context).unwrap(), "abc foo bar xyz");
+    assert_eq!(
+        resolve_text(workspace, "abc ${config:editor.fontFamily} ${workspaceFolder} ${env:key1} xyz", &context).unwrap(),
+        "abc foo /VSCode/workspaceLocation Value for key1 xyz"
+    );
+    assert_eq!(resolve_text(workspace, "${config:key1}", &context).unwrap(), "key1=key2=we did it!");
+    assert_eq!(resolve_text(workspace, "abc ${config:editor.fontFamily} ${config:editor.lineNumbers} ${config:editor.insertSpaces} xyz", &context).unwrap(), "abc foo 123 false xyz");
+    // uses original variable as fallback
+    assert_eq!(resolve_text(workspace, "abc ${unknownVariable} xyz", &context).unwrap(), "abc ${unknownVariable} xyz");
+    assert_eq!(resolve_text(workspace, "abc ${env:unknownVariable} xyz", &context).unwrap(), "abc  xyz");
+}
+
+fn configuration_numbers_resolve_like_javascript() {
+    let context = context(crate::json_value::Value::Object(vec![("editor".to_owned(), crate::json_value::Value::Object(vec![("fontSize".to_owned(), crate::json_value::Value::from((2.0).clone())), ("lineHeight".to_owned(), crate::json_value::Value::from((1.5).clone())), ("tabSize".to_owned(), crate::json_value::Value::from((4).clone()))].into_iter().collect()))].into_iter().collect()));
+    let workspace = Some(WORKSPACE);
+    // `String(2.0)` is "2" upstream, so a whole number written with a fraction resolves without it.
+    assert_eq!(resolve_text(workspace, "${config:editor.fontSize} ${config:editor.lineHeight} ${config:editor.tabSize}", &context).unwrap(), "2 1.5 4");
+}
+
+fn configuration_numbers_use_javascript_exponents_and_zero() {
+    let context = context(crate::json_value::Value::Object(vec![("a".to_owned(), crate::json_value::Value::from((-0.0).clone())), ("b".to_owned(), crate::json_value::Value::from((1e21).clone())), ("c".to_owned(), crate::json_value::Value::from((1.5e-7).clone()))].into_iter().collect()));
+    assert_eq!(resolve_text(Some(WORKSPACE), "${config:a} ${config:b} ${config:c}", &context).unwrap(), "0 1e+21 1.5e-7");
+}
+
+fn configuration_variables_with_invalid_accessor() {
+    let context = context(crate::json_value::Value::Object(vec![("editor".to_owned(), crate::json_value::Value::Object(vec![("fontFamily".to_owned(), crate::json_value::Value::from(("foo").clone()))].into_iter().collect()))].into_iter().collect()));
+    for text in ["abc ${env} xyz", "abc ${env:} xyz", "abc ${config} xyz", "abc ${config:} xyz", "abc ${config:editor} xyz", "abc ${config:editor..fontFamily} xyz", "abc ${config:editor.none.none2} xyz"] {
+        assert!(resolve_text(Some(WORKSPACE), text, &context).is_err(), "{text}");
+    }
+}
+
+fn platform_specific_config() {
+    let context = context(crate::json_value::Value::Object(crate::json_value::Map::new()));
+    let config = resolve(Some(WORKSPACE), &crate::json_value::Value::Object(vec![("program".to_owned(), crate::json_value::Value::from(("osx.sh").clone())), ("windows".to_owned(), crate::json_value::Value::Object(vec![("program".to_owned(), crate::json_value::Value::from(("windows.exe").clone()))].into_iter().collect())), ("linux".to_owned(), crate::json_value::Value::Object(vec![("program".to_owned(), crate::json_value::Value::from(("linux.sh").clone()))].into_iter().collect()))].into_iter().collect()), &context).unwrap();
+    assert_eq!(config, crate::json_value::Value::Object(vec![("program".to_owned(), crate::json_value::Value::from(("osx.sh").clone()))].into_iter().collect()));
+    let original = crate::json_value::Value::Object(vec![("windows".to_owned(), crate::json_value::Value::Object(vec![("program".to_owned(), crate::json_value::Value::from(("windows.exe").clone()))].into_iter().collect())), ("osx".to_owned(), crate::json_value::Value::Object(vec![("program".to_owned(), crate::json_value::Value::from(("osx.sh").clone()))].into_iter().collect())), ("linux".to_owned(), crate::json_value::Value::Object(vec![("program".to_owned(), crate::json_value::Value::from(("linux.sh").clone()))].into_iter().collect()))].into_iter().collect());
+    let config = resolve(Some(WORKSPACE), &original, &context).unwrap();
+    assert_eq!(config, crate::json_value::Value::Object(vec![("program".to_owned(), crate::json_value::Value::from(("osx.sh").clone()))].into_iter().collect()));
+    assert_eq!(original["osx"]["program"], "osx.sh");
+}
+
+fn resolve_with_environment_uses_the_given_environment() {
+    let context = context(crate::json_value::Value::Object(crate::json_value::Map::new()));
+    let env = HashMap::from([("VAR_1".into(), "VAL_1".into()), ("VAR_2".into(), "VAL_2".into())]);
+    assert_eq!(resolve_with_environment(&env, None, "echo ${env:VAR_1}${env:VAR_2}", &context).unwrap(), "echo VAL_1VAL_2");
+    assert!(resolve_with_environment(&env, None, "${userHome}", &context).is_err());
+}
+
+fn substitution_in_object_key() {
+    let context = context(crate::json_value::Value::Object(crate::json_value::Map::new()));
+    let config = crate::json_value::Value::Object(vec![("name".to_owned(), crate::json_value::Value::from(("Test").clone())), ("mappings".to_owned(), crate::json_value::Value::Object(vec![("pos1".to_owned(), crate::json_value::Value::from(("value1").clone())), ("${workspaceFolder}/test1".to_owned(), crate::json_value::Value::from(("${workspaceFolder}/test2").clone())), ("pos3".to_owned(), crate::json_value::Value::from(("value3").clone()))].into_iter().collect()))].into_iter().collect());
+    assert_eq!(
+        resolve(Some(WORKSPACE), &config, &context).unwrap(),
+        crate::json_value::Value::Object(vec![("name".to_owned(), crate::json_value::Value::from(("Test").clone())), ("mappings".to_owned(), crate::json_value::Value::Object(vec![("pos1".to_owned(), crate::json_value::Value::from(("value1").clone())), ("/VSCode/workspaceLocation/test1".to_owned(), crate::json_value::Value::from(("/VSCode/workspaceLocation/test2").clone())), ("pos3".to_owned(), crate::json_value::Value::from(("value3").clone()))].into_iter().collect()))].into_iter().collect())
+    );
+}
+
+fn variable(id: &str) -> Variable {
+    parse_configuration_variable(id, 0).unwrap().0
+}
+
+fn expression_parses_variables() {
+    let expression = Expression::parse(&crate::json_value::Value::Object(crate::json_value::Map::new()));
+    assert!(expression.unresolved().is_empty());
+    assert_eq!(expression.to_object(), crate::json_value::Value::Object(crate::json_value::Map::new()));
+
+    let unresolved = Expression::parse(&crate::json_value::Value::Object(vec![("value".to_owned(), crate::json_value::Value::from(("${env:HOME}").clone()))].into_iter().collect())).unresolved();
+    assert_eq!((unresolved.len(), unresolved[0].name.as_str(), unresolved[0].arg.as_deref()), (1, "env", Some("HOME")));
+
+    let unresolved = Expression::parse(&crate::json_value::Value::Object(vec![("value".to_owned(), crate::json_value::Value::from(("${config:path:to:value}").clone()))].into_iter().collect())).unresolved();
+    assert_eq!((unresolved.len(), unresolved[0].name.as_str(), unresolved[0].arg.as_deref()), (1, "config", Some("path:to:value")));
+
+    let expression = Expression::parse(&crate::json_value::Value::Object(vec![("name".to_owned(), crate::json_value::Value::from(("${env:USERNAME}").clone())), ("path".to_owned(), crate::json_value::Value::from(("${env:HOME}/folder").clone())), ("settings".to_owned(), crate::json_value::Value::Object(vec![("value".to_owned(), crate::json_value::Value::from(("${config:path}").clone()))].into_iter().collect())), ("array".to_owned(), crate::json_value::Value::Array(vec![crate::json_value::Value::from(("${env:TERM}").clone()), crate::json_value::Value::Object(vec![("key".to_owned(), crate::json_value::Value::from(("${env:KEY}").clone()))].into_iter().collect())]))].into_iter().collect()));
+    let mut names: Vec<String> = expression.unresolved().into_iter().map(|variable| variable.name).collect();
+    names.sort();
+    assert_eq!(names, ["config", "env", "env", "env", "env"]);
+
+    let unresolved = Expression::parse(&crate::json_value::Value::from(("abc ${env:HOME${env:USER}} xyz").clone())).unresolved();
+    assert_eq!((unresolved.len(), unresolved[0].arg.as_deref()), (1, Some("HOME${env:USER}")));
+}
+
+fn expression_resolves_and_keeps_unresolved_variables() {
+    let mut expression = Expression::parse(&crate::json_value::Value::Object(vec![("name".to_owned(), crate::json_value::Value::from(("${env:USERNAME}").clone())), ("path".to_owned(), crate::json_value::Value::from(("${env:HOME}/folder").clone()))].into_iter().collect()));
+    assert_eq!(expression.to_object(), crate::json_value::Value::Object(vec![("name".to_owned(), crate::json_value::Value::from(("${env:USERNAME}").clone())), ("path".to_owned(), crate::json_value::Value::from(("${env:HOME}/folder").clone()))].into_iter().collect()));
+    expression.resolve(&variable("${env:USERNAME}"), "testuser".to_string());
+    expression.resolve(&variable("${env:HOME}"), "/home/testuser".to_string());
+    assert_eq!(expression.to_object(), crate::json_value::Value::Object(vec![("name".to_owned(), crate::json_value::Value::from(("testuser").clone())), ("path".to_owned(), crate::json_value::Value::from(("/home/testuser/folder").clone()))].into_iter().collect()));
+
+    let mut expression = Expression::parse(&crate::json_value::Value::Object(vec![("first".to_owned(), crate::json_value::Value::from(("${env:HOME}").clone())), ("second".to_owned(), crate::json_value::Value::from(("${env:HOME}").clone()))].into_iter().collect()));
+    let unresolved = expression.unresolved();
+    assert_eq!(unresolved.len(), 1);
+    expression.resolve(&unresolved[0], "/home/user".to_string());
+    assert_eq!(expression.to_object(), crate::json_value::Value::Object(vec![("first".to_owned(), crate::json_value::Value::from(("/home/user").clone())), ("second".to_owned(), crate::json_value::Value::from(("/home/user").clone()))].into_iter().collect()));
+
+    let mut expression = Expression::parse(&crate::json_value::Value::from(("abc ${env:HOME} xyz").clone()));
+    expression.resolve(&variable("${env:HOME}"), "/home/user".to_string());
+    assert_eq!(expression.to_object(), crate::json_value::Value::from(("abc /home/user xyz").clone()));
+
+    let mut expression = Expression::parse(&crate::json_value::Value::from(("${env:HOME}/folder${env:SHELL}").clone()));
+    assert_eq!(expression.unresolved().len(), 2);
+    expression.resolve(&variable("${env:HOME}"), "/home/user".to_string());
+    expression.resolve(&variable("${env:SHELL}"), "/bin/bash".to_string());
+    assert_eq!(expression.to_object(), crate::json_value::Value::from(("/home/user/folder/bin/bash").clone()));
+}
+
+/// The `for (const r of expr.unresolved())` loop: variables a resolved value brings in are visited too.
+fn resolve_each(expression: &mut Expression, mut value_of: impl FnMut(&Variable) -> Option<String>) {
+    let mut seen = HashSet::new();
+    while let Some(variable) = expression.unresolved().into_iter().find(|variable| seen.insert(variable.id.clone())) {
+        if let Some(value) = value_of(&variable) {
+            expression.resolve(&variable, value);
+        }
+    }
+}
+
+fn expression_resolves_nested_values() {
+    let mut expression = Expression::parse(&crate::json_value::Value::Object(vec![("name".to_owned(), crate::json_value::Value::from(("${env:REDIRECTED}").clone())), ("key that is ${env:REDIRECTED}".to_owned(), crate::json_value::Value::from(("cool!").clone()))].into_iter().collect()));
+    resolve_each(&mut expression, |variable| match variable.arg.as_deref() {
+        Some("REDIRECTED") => Some("username: ${env:USERNAME}".into()),
+        Some("USERNAME") => Some("testuser".into()),
+        _ => None,
+    });
+    assert_eq!(expression.to_object(), crate::json_value::Value::Object(vec![("name".to_owned(), crate::json_value::Value::from(("username: testuser").clone())), ("key that is username: testuser".to_owned(), crate::json_value::Value::from(("cool!").clone()))].into_iter().collect()));
+
+    // #245798
+    let mut expression = Expression::parse(&crate::json_value::Value::Object(vec![("env".to_owned(), crate::json_value::Value::Object(vec![("SITE".to_owned(), crate::json_value::Value::from(("${input:site}").clone())), ("TLD".to_owned(), crate::json_value::Value::from(("${input:tld}").clone())), ("HOST".to_owned(), crate::json_value::Value::from(("${input:host}").clone()))].into_iter().collect()))].into_iter().collect()));
+    resolve_each(&mut expression, |variable| match variable.arg.as_deref() {
+        Some("site") => Some("example".into()),
+        Some("tld") => Some("com".into()),
+        Some("host") => Some("local.${input:site}.${input:tld}".into()),
+        _ => None,
+    });
+    assert_eq!(expression.to_object(), crate::json_value::Value::Object(vec![("env".to_owned(), crate::json_value::Value::Object(vec![("SITE".to_owned(), crate::json_value::Value::from(("example").clone())), ("TLD".to_owned(), crate::json_value::Value::from(("com").clone())), ("HOST".to_owned(), crate::json_value::Value::from(("local.example.com").clone()))].into_iter().collect()))].into_iter().collect()));
+}
+
+fn expression_out_of_order_key_resolution() {
+    // #248550
+    let mut expression = Expression::parse(&crate::json_value::Value::Object(vec![("${input:key}".to_owned(), crate::json_value::Value::from(("${input:value}").clone()))].into_iter().collect()));
+    resolve_each(&mut expression, |variable| (variable.arg.as_deref() == Some("key")).then(|| "the-key".into()));
+    resolve_each(&mut expression, |variable| (variable.arg.as_deref() == Some("value")).then(|| "the-value".into()));
+    assert_eq!(expression.to_object(), crate::json_value::Value::Object(vec![("the-key".to_owned(), crate::json_value::Value::from(("the-value").clone()))].into_iter().collect()));
+}
+
+fn expression_keeps_a_variable_inside_its_own_value() {
+    let mut expression = Expression::parse(&crate::json_value::Value::from(("${env:A}").clone()));
+    resolve_each(&mut expression, |_| Some("a ${env:A}".into()));
+    assert_eq!(expression.to_object(), crate::json_value::Value::from(("a ${env:A}").clone()));
+}
+
+// configurationVariables.test.ts: 'splits the name and argument at the first colon, except for the `${:}` shorthand'
+fn variables_split_name_and_argument_at_the_first_colon_except_the_path_list_separator_shorthand() {
+    let parsed: Vec<(String, String, Option<String>)> = ["${pathListSeparator}", "${:}", "${/}", "${env:PATH}", "${command:name:argument}", "${input:}", "${::}"]
+        .iter()
+        .map(|value| {
+            let variable = variable(value);
+            (variable.inner, variable.name, variable.arg)
+        })
+        .collect();
+    let expected = [
+        ("pathListSeparator", "pathListSeparator", None),
+        (":", ":", None),
+        ("/", "/", None),
+        ("env:PATH", "env", Some("PATH")),
+        ("command:name:argument", "command", Some("name:argument")),
+        ("input:", "input", Some("")),
+        ("::", "", Some(":")),
+    ];
+    let expected: Vec<(String, String, Option<String>)> = expected.iter().map(|(inner, name, arg)| (inner.to_string(), name.to_string(), arg.map(String::from))).collect();
+    assert_eq!(parsed, expected);
+}
+
+// configurationResolverService.test.ts: 'pathListSeparator variable', 'pathListSeparator alias (:)', 'pathListSeparator in PATH-like string'
+fn variables_path_list_separator_and_its_alias() {
+    let context = context(crate::json_value::Value::Object(crate::json_value::Map::new()));
+    let workspace = Some(WORKSPACE);
+    let expected = if false { ";" } else { ":" };
+    assert_eq!(resolve_text(workspace, "${pathListSeparator}", &context).unwrap(), expected);
+    assert_eq!(resolve_text(workspace, "${:}", &context).unwrap(), expected);
+    assert_eq!(resolve_text(workspace, "/usr/bin${pathListSeparator}/usr/local/bin", &context).unwrap(), format!("/usr/bin{expected}/usr/local/bin"));
+}
+
+// configurationResolverService.test.ts: 'inserts resolved values with `$` patterns literally'
+fn variables_insert_resolved_values_with_dollar_patterns_literally() {
+    let mut expression = Expression::parse(&crate::json_value::Value::Object(vec![("${env:KEY}".to_owned(), crate::json_value::Value::from(("--pid=${env:PID}").clone())), ("selection".to_owned(), crate::json_value::Value::from(("${selectedText}").clone()))].into_iter().collect()));
+    resolve_each(&mut expression, |variable| match variable.arg.as_deref() {
+        Some("KEY") => Some("a$&b".into()),
+        Some("PID") => Some("$$".into()),
+        _ => Some("echo $' $1".into()),
+    });
+    assert_eq!(expression.to_object(), crate::json_value::Value::Object(vec![("a$&b".to_owned(), crate::json_value::Value::from(("--pid=$$").clone())), ("selection".to_owned(), crate::json_value::Value::from(("echo $' $1").clone()))].into_iter().collect()));
+}
+
+pub fn run() {
+    recognizes_complete_variables_including_empty_expressions();
+    recognizes_nested_ordinary_braces_and_variables();
+    leaves_incomplete_markers_and_ordinary_braces_literal();
+    finds_complete_inner_variables_after_incomplete_outer_expressions();
+    ignores_unmatched_braces_outside_complete_variables();
+    agrees_with_the_parser_on_all_short_brace_expressions();
+    substitutes_workspace_and_file_variables();
+    file_variables_follow_node_path_rules();
+    substitutes_env_variables();
+    substitutes_configuration_variables();
+    configuration_numbers_resolve_like_javascript();
+    configuration_numbers_use_javascript_exponents_and_zero();
+    configuration_variables_with_invalid_accessor();
+    platform_specific_config();
+    resolve_with_environment_uses_the_given_environment();
+    substitution_in_object_key();
+    expression_parses_variables();
+    expression_resolves_and_keeps_unresolved_variables();
+    expression_resolves_nested_values();
+    expression_out_of_order_key_resolution();
+    expression_keeps_a_variable_inside_its_own_value();
+    variables_split_name_and_argument_at_the_first_colon_except_the_path_list_separator_shorthand();
+    variables_path_list_separator_and_its_alias();
+    variables_insert_resolved_values_with_dollar_patterns_literally();
+}

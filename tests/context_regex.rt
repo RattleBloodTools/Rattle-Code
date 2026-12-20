@@ -1,0 +1,24 @@
+use super::*;
+pub fn run(){
+ for (p,s,want) in [("a(b|c)+d","zabcbde",true),("a(b|c)+d","zabce",false),("^abc$","abc",true),("^abc$","zabc",false),("a?b","zbb",true),(r"\d+", "ab123",true),(r"\w+", "!",false),(r"\*", "a*b",true),("^$","",true),("^$","x",false)]{assert_eq!(ContextRegex::new(p,false,false,false).unwrap().is_match(s),want,"{p} {s}");}
+ assert!(ContextRegex::new("^two$",false,true,false).unwrap().is_match("one\ntwo\nthree"));
+ assert!(!ContextRegex::new("^two$",false,false,false).unwrap().is_match("one\ntwo\nthree"));
+ assert!(ContextRegex::new("one.two",false,false,true).unwrap().is_match("one\ntwo"));
+ assert!(!ContextRegex::new("one.two",false,false,false).unwrap().is_match("one\ntwo"));
+ assert!(ContextRegex::new("ABC",true,false,false).unwrap().is_match("abc"));
+ assert!(ContextRegex::new(r"[\d]",false,false,false).unwrap().is_match("7"));
+ assert!(!ContextRegex::new(r"[^\s]",false,false,false).unwrap().is_match(" "));
+ for p in ["(?=a)","(?!a)",r"(a)\1","a{3}"]{assert!(ContextRegex::new(p,false,false,false).is_none());}
+ let re=|p:&str|ContextRegex::new(p,false,false,false).unwrap();
+ for (pattern,expected) in [("(a+)","aaa"),("(a+?)","a"),("(a|aa)","a"),("(aa|a)","aa")]{
+  let m=re(pattern).captures_from("zaaa",0).unwrap().unwrap();assert_eq!(m.at("zaaa",1),Some(expected));
+ }
+ let m=re("((é)(x)?)").captures_from("aé",0).unwrap().unwrap();assert_eq!(m.range(0),Some((1,3)));assert_eq!(m.at("aé",2),Some("é"));assert_eq!(m.range(3),None);
+ assert_eq!(re(".").captures_from("é",1),Err(CaptureError::InvalidOffset));
+ assert!(re(r"\Gx").captures_from("ax",0).unwrap().is_none());
+ assert_eq!(re(r"\Gx").captures_from("ax",1).unwrap().unwrap().range(0),Some((1,2)));
+ assert!(re(r"\Ax").captures_from("ax",0).unwrap().is_none());
+ assert_eq!(re(r"x\z").captures_from("ax",0).unwrap().unwrap().range(0),Some((1,2)));
+ assert!(re("(?!)").captures_from("x",0).unwrap().is_none());
+ assert_eq!(re("z").captures_from(&"a".repeat(250001),0),Err(CaptureError::Budget));
+}

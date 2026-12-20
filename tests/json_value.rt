@@ -1,0 +1,14 @@
+use super::*;
+pub fn run(){
+ let mut order=Map::new(); order.insert("z".to_owned(),Value::from(1)); order.insert("a".to_owned(),Value::from(2)); order.insert("z".to_owned(),Value::from(3));
+ let mut reverse=Map::new(); reverse.insert("a".to_owned(),Value::from(2)); reverse.insert("z".to_owned(),Value::from(3));
+ assert_eq!(order,reverse); assert_eq!(stringify(&Value::Object(order)),"{\"z\":3,\"a\":2}");
+ for (input,expected) in [("0",Value::from(0)),("18446744073709551615",Value::Number(Number::Unsigned(u64::MAX))), ("-9223372036854775808",Value::Number(Number::Negative(i64::MIN))), ("-0",Value::Number(Number::Float(-0.0))), ("1.25e3",Value::Number(Number::Float(1250.0)))] {
+  let mut errors=Vec::new(); let value=crate::json::parse(input,&mut errors,crate::json::ParseOptions::default()); assert!(errors.is_empty()); assert_eq!(value,Some(expected.clone()));
+  let serialized=stringify(&expected); assert_eq!(crate::json::parse(&serialized,&mut errors,crate::json::ParseOptions::default()),Some(expected)); assert!(errors.is_empty());
+ }
+ let value=Value::String("a\"\\\n\r\t\u{8}\u{c}\u{0}😀".to_owned()); let mut errors=Vec::new(); assert_eq!(crate::json::parse(&stringify(&value),&mut errors,crate::json::ParseOptions::default()),Some(value)); assert!(errors.is_empty());
+ assert!("1e999".parse::<Number>().is_err());
+ for bad in ["{", "[1,]", "/*x*/1", "1 2", "", "[1", "true false"] { assert!(parse_strict(bad).is_err(), "strict JSON accepted {}", bad); }
+ assert!(parse_strict("{\"x\":1}").is_ok());
+}

@@ -1,0 +1,25 @@
+
+    
+    fn reads_dicts_arrays_and_entities() {
+        let value = super::parse(
+            r#"<?xml version="1.0"?><!DOCTYPE plist><plist version="1.0"><dict>
+            <key>name</key><string>a &lt;b&gt; &amp;</string><!-- c -->
+            <key>list</key><array><true/><integer>3</integer><dict/></array>
+            </dict></plist>"#,
+        )
+        .unwrap();
+        assert_eq!(value, crate::json_value::Value::Object([("name".to_owned(),crate::json_value::Value::String("a <b> &".to_owned())),("list".to_owned(),crate::json_value::Value::Array(vec![crate::json_value::Value::Bool(true),crate::json_value::Value::from(3),crate::json_value::Value::Object(crate::json_value::Map::new())]))].into_iter().collect()));
+    }
+
+    
+    fn nesting_past_the_cap_is_a_recoverable_error_not_a_stack_overflow() {
+        // A grammar or theme with deeply nested <array> elements must not grow the native stack without bound (#818).
+        let depth = super::MAX_DEPTH + 50;
+        let plist = format!("<plist version=\"1.0\">{}{}</plist>", "<array>".repeat(depth), "</array>".repeat(depth));
+        assert!(super::parse(&plist).is_err());
+    }
+
+pub fn run(){
+reads_dicts_arrays_and_entities();
+nesting_past_the_cap_is_a_recoverable_error_not_a_stack_overflow();
+}

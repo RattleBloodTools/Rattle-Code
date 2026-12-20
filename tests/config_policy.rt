@@ -1,0 +1,135 @@
+use crate::json_value::Value;
+
+use super::{policy_model, read_policy_file};
+use crate::config_model::ConfigurationModel;
+use crate::config_registry::Registry;
+
+/// policyConfiguration.test.ts `policyConfigurationNode`.
+fn registry() -> Registry {
+    let policy = |name: &str| crate::json_value::Value::Object(vec![("name".to_owned(), crate::json_value::Value::from((name).clone())), ("category".to_owned(), crate::json_value::Value::from(("Extensions").clone())), ("minimumVersion".to_owned(), crate::json_value::Value::from(("1.0.0").clone()))].into_iter().collect());
+    let mut registry = Registry::default();
+    registry.register_configuration(
+        "policyConfiguration",
+        &crate::json_value::Value::Object(vec![("contributes".to_owned(), crate::json_value::Value::Object(vec![("configuration".to_owned(), crate::json_value::Value::Object(vec![("id".to_owned(), crate::json_value::Value::from(("policyConfiguration").clone())), ("title".to_owned(), crate::json_value::Value::from(("a").clone())), ("properties".to_owned(), crate::json_value::Value::Object(vec![("policy.settingA".to_owned(), crate::json_value::Value::Object(vec![("type".to_owned(), crate::json_value::Value::from(("string").clone())), ("default".to_owned(), crate::json_value::Value::from(("defaultValueA").clone())), ("policy".to_owned(), crate::json_value::Value::from((policy("PolicySettingA")).clone()))].into_iter().collect())), ("policy.settingB".to_owned(), crate::json_value::Value::Object(vec![("type".to_owned(), crate::json_value::Value::from(("string").clone())), ("default".to_owned(), crate::json_value::Value::from(("defaultValueB").clone())), ("policy".to_owned(), crate::json_value::Value::from((policy("PolicySettingB")).clone()))].into_iter().collect())), ("policy.objectSetting".to_owned(), crate::json_value::Value::Object(vec![("type".to_owned(), crate::json_value::Value::from(("object").clone())), ("default".to_owned(), crate::json_value::Value::Object(crate::json_value::Map::new())), ("policy".to_owned(), crate::json_value::Value::from((policy("PolicyObjectSetting")).clone()))].into_iter().collect())), ("policy.arraySetting".to_owned(), crate::json_value::Value::Object(vec![("type".to_owned(), crate::json_value::Value::from(("object").clone())), ("default".to_owned(), crate::json_value::Value::Array(vec![])), ("policy".to_owned(), crate::json_value::Value::from((policy("PolicyArraySetting")).clone()))].into_iter().collect())), ("policy.booleanSetting".to_owned(), crate::json_value::Value::Object(vec![("type".to_owned(), crate::json_value::Value::from(("boolean").clone())), ("default".to_owned(), crate::json_value::Value::from((true).clone())), ("policy".to_owned(), crate::json_value::Value::from((policy("PolicyBooleanSetting")).clone()))].into_iter().collect())), ("policy.internalSetting".to_owned(), crate::json_value::Value::Object(vec![("type".to_owned(), crate::json_value::Value::from(("string").clone())), ("default".to_owned(), crate::json_value::Value::from(("defaultInternalValue").clone())), ("included".to_owned(), crate::json_value::Value::from((false).clone())), ("policy".to_owned(), crate::json_value::Value::from((policy("PolicyInternalSetting")).clone()))].into_iter().collect())), ("policy.ownerSetting".to_owned(), crate::json_value::Value::Object(vec![("type".to_owned(), crate::json_value::Value::from(("boolean").clone())), ("default".to_owned(), crate::json_value::Value::from((true).clone())), ("policy".to_owned(), crate::json_value::Value::from((policy("PolicyShared")).clone()))].into_iter().collect())), ("policy.referenceSetting".to_owned(), crate::json_value::Value::Object(vec![("type".to_owned(), crate::json_value::Value::from(("boolean").clone())), ("default".to_owned(), crate::json_value::Value::from((true).clone())), ("policyReference".to_owned(), crate::json_value::Value::Object(vec![("name".to_owned(), crate::json_value::Value::from(("PolicyShared").clone()))].into_iter().collect()))].into_iter().collect())), ("policy.orphanReferenceSetting".to_owned(), crate::json_value::Value::Object(vec![("type".to_owned(), crate::json_value::Value::from(("boolean").clone())), ("default".to_owned(), crate::json_value::Value::from((true).clone())), ("policyReference".to_owned(), crate::json_value::Value::Object(vec![("name".to_owned(), crate::json_value::Value::from(("PolicyOrphanReference").clone()))].into_iter().collect()))].into_iter().collect())), ("nonPolicy.setting".to_owned(), crate::json_value::Value::Object(vec![("type".to_owned(), crate::json_value::Value::from(("boolean").clone())), ("default".to_owned(), crate::json_value::Value::from((true).clone()))].into_iter().collect()))].into_iter().collect()))].into_iter().collect()))].into_iter().collect()))].into_iter().collect()),
+    );
+    registry
+}
+
+/// Writes the policy file and reads it back as FilePolicyService does, then builds the policy layer.
+fn model_for_file(registry: &Registry, content: Value) -> ConfigurationModel {
+    let dir = std::env::temp_dir().join(format!("config-policy-{}-{:?}", std::process::id(), 0));
+    std::fs::create_dir_all(&dir).unwrap();
+    let file = dir.join("policy.json");
+    std::fs::write(&file, content.to_string()).unwrap();
+    let values = read_policy_file(&file, registry).unwrap();
+    std::fs::remove_dir_all(dir).unwrap();
+    policy_model(registry, &values)
+}
+
+fn keys(model: &ConfigurationModel) -> Vec<String> {
+    let mut keys = model.keys.clone();
+    keys.sort();
+    keys
+}
+
+fn with_policies() {
+    let model = model_for_file(&registry(), crate::json_value::Value::Object(vec![("PolicySettingA".to_owned(), crate::json_value::Value::from(("policyValueA").clone()))].into_iter().collect()));
+    assert_eq!(model.get_value(Some("policy.settingA")), Some(crate::json_value::Value::from(("policyValueA").clone())));
+    assert_eq!(model.get_value(Some("policy.settingB")), None);
+    assert_eq!(model.get_value(Some("nonPolicy.setting")), None);
+    assert_eq!(keys(&model), ["policy.settingA"]);
+    assert!(model.overrides.is_empty());
+}
+
+fn no_policies() {
+    let registry = registry();
+    let missing = std::env::temp_dir().join("config-policy-missing/policy.json");
+    let model = policy_model(&registry, &read_policy_file(&missing, &registry).unwrap());
+    assert!(model.keys.is_empty());
+    assert!(model.overrides.is_empty());
+}
+
+fn with_policies_but_not_registered() {
+    let model = model_for_file(&registry(), crate::json_value::Value::Object(vec![("PolicySettingA".to_owned(), crate::json_value::Value::from(("policyValueA").clone())), ("PolicySettingB".to_owned(), crate::json_value::Value::from(("policyValueB").clone())), ("PolicySettingC".to_owned(), crate::json_value::Value::from(("policyValueC").clone()))].into_iter().collect()));
+    assert_eq!(model.get_value(Some("policy.settingA")), Some(crate::json_value::Value::from(("policyValueA").clone())));
+    assert_eq!(model.get_value(Some("policy.settingB")), Some(crate::json_value::Value::from(("policyValueB").clone())));
+    assert_eq!(keys(&model), ["policy.settingA", "policy.settingB"]);
+}
+
+fn object_type_policy_is_parsed_from_its_string() {
+    let expected = crate::json_value::Value::Object(vec![("microsoft".to_owned(), crate::json_value::Value::from((true).clone())), ("github".to_owned(), crate::json_value::Value::from(("stable").clone())), ("other".to_owned(), crate::json_value::Value::from((1).clone())), ("complex".to_owned(), crate::json_value::Value::Object(vec![("key".to_owned(), crate::json_value::Value::from(("value").clone()))].into_iter().collect())), ("array".to_owned(), crate::json_value::Value::Array(vec![crate::json_value::Value::from((1).clone()), crate::json_value::Value::from((2).clone()), crate::json_value::Value::from((3).clone())]))].into_iter().collect());
+    let model = model_for_file(&registry(), crate::json_value::Value::Object(vec![("PolicyObjectSetting".to_owned(), crate::json_value::Value::from((expected.to_string()).clone()))].into_iter().collect()));
+    assert_eq!(model.get_value(Some("policy.objectSetting")), Some(expected));
+}
+
+fn object_type_policy_keeps_proto_as_own_data() {
+    let model = model_for_file(&registry(), crate::json_value::Value::Object(vec![("PolicyObjectSetting".to_owned(), crate::json_value::Value::from((r#"{ "__proto__": { "polluted": true } }"#).clone()))].into_iter().collect()));
+    assert_eq!(model.get_value(Some("policy.objectSetting")), Some(crate::json_value::Value::Object(vec![("__proto__".to_owned(), crate::json_value::Value::Object(vec![("polluted".to_owned(), crate::json_value::Value::from((true).clone()))].into_iter().collect()))].into_iter().collect())));
+}
+
+fn array_and_boolean_type_policies() {
+    let model = model_for_file(&registry(), crate::json_value::Value::Object(vec![("PolicyArraySetting".to_owned(), crate::json_value::Value::from(("[1]").clone())), ("PolicyBooleanSetting".to_owned(), crate::json_value::Value::from((false).clone()))].into_iter().collect()));
+    assert_eq!(model.get_value(Some("policy.arraySetting")), Some(crate::json_value::Value::Array(vec![crate::json_value::Value::from((1).clone())])));
+    assert_eq!(model.get_value(Some("policy.booleanSetting")), Some(crate::json_value::Value::from((false).clone())));
+    let model = model_for_file(&registry(), crate::json_value::Value::Object(vec![("PolicyBooleanSetting".to_owned(), crate::json_value::Value::from((true).clone()))].into_iter().collect()));
+    assert_eq!(model.get_value(Some("policy.booleanSetting")), Some(crate::json_value::Value::from((true).clone())));
+}
+
+fn object_type_policy_is_ignored_when_invalid_or_with_duplicate_keys() {
+    let model = model_for_file(&registry(), crate::json_value::Value::Object(vec![("PolicyObjectSetting".to_owned(), crate::json_value::Value::from((r#"{"a": "b", "hello": }"#).clone()))].into_iter().collect()));
+    assert_eq!(model.get_value(Some("policy.objectSetting")), None);
+    let model = model_for_file(&registry(), crate::json_value::Value::Object(vec![("PolicyObjectSetting".to_owned(), crate::json_value::Value::from((r#"{"microsoft": true, "microsoft": false }"#).clone()))].into_iter().collect()));
+    assert_eq!(model.get_value(Some("policy.objectSetting")), None);
+}
+
+fn an_owning_policy_applies_to_the_owner_and_its_references() {
+    let model = model_for_file(&registry(), crate::json_value::Value::Object(vec![("PolicyShared".to_owned(), crate::json_value::Value::from((false).clone()))].into_iter().collect()));
+    assert_eq!(model.get_value(Some("policy.ownerSetting")), Some(crate::json_value::Value::from((false).clone())));
+    assert_eq!(model.get_value(Some("policy.referenceSetting")), Some(crate::json_value::Value::from((false).clone())));
+    assert_eq!(keys(&model), ["policy.ownerSetting", "policy.referenceSetting"]);
+}
+
+fn a_reference_resolves_without_its_owner() {
+    let model = model_for_file(&registry(), crate::json_value::Value::Object(vec![("PolicyOrphanReference".to_owned(), crate::json_value::Value::from((false).clone()))].into_iter().collect()));
+    assert_eq!(model.get_value(Some("policy.orphanReferenceSetting")), Some(crate::json_value::Value::from((false).clone())));
+    assert_eq!(keys(&model), ["policy.orphanReferenceSetting"]);
+}
+
+fn nullable_boolean_reference_keeps_an_explicit_false() {
+    let mut registry = registry();
+    registry.register_configuration(
+        "_test_nullable_policy_reference",
+        &crate::json_value::Value::Object(vec![("contributes".to_owned(), crate::json_value::Value::Object(vec![("configuration".to_owned(), crate::json_value::Value::Object(vec![("properties".to_owned(), crate::json_value::Value::Object(vec![("policy.nullableReference".to_owned(), crate::json_value::Value::Object(vec![("type".to_owned(), crate::json_value::Value::Array(vec![crate::json_value::Value::from(("boolean").clone()), crate::json_value::Value::from(("null").clone())])), ("default".to_owned(), crate::json_value::Value::Null), ("policyReference".to_owned(), crate::json_value::Value::Object(vec![("name".to_owned(), crate::json_value::Value::from(("PolicyShared").clone()))].into_iter().collect()))].into_iter().collect()))].into_iter().collect()))].into_iter().collect()))].into_iter().collect()))].into_iter().collect()),
+    );
+    let model = model_for_file(&registry, crate::json_value::Value::Object(vec![("PolicyShared".to_owned(), crate::json_value::Value::from((false).clone()))].into_iter().collect()));
+    assert_eq!(model.get_value(Some("policy.nullableReference")), Some(crate::json_value::Value::from((false).clone())));
+}
+
+fn internal_policies_apply() {
+    let model = model_for_file(&registry(), crate::json_value::Value::Object(vec![("PolicyInternalSetting".to_owned(), crate::json_value::Value::from(("internalValue").clone()))].into_iter().collect()));
+    assert_eq!(model.get_value(Some("policy.internalSetting")), Some(crate::json_value::Value::from(("internalValue").clone())));
+}
+
+fn a_policy_file_that_is_not_an_object_is_an_error() {
+    let registry = registry();
+    let dir = std::env::temp_dir().join(format!("config-policy-array-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("policy.json"), "[]").unwrap();
+    assert_eq!(read_policy_file(&dir.join("policy.json"), &registry), Err("Policy file isn't a JSON object".to_string()));
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+pub fn run() {
+    with_policies();
+    no_policies();
+    with_policies_but_not_registered();
+    object_type_policy_is_parsed_from_its_string();
+    object_type_policy_keeps_proto_as_own_data();
+    array_and_boolean_type_policies();
+    object_type_policy_is_ignored_when_invalid_or_with_duplicate_keys();
+    an_owning_policy_applies_to_the_owner_and_its_references();
+    a_reference_resolves_without_its_owner();
+    nullable_boolean_reference_keeps_an_explicit_false();
+    internal_policies_apply();
+    a_policy_file_that_is_not_an_object_is_an_error();
+}

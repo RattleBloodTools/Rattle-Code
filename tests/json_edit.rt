@@ -1,0 +1,89 @@
+
+    use super::*;
+    use crate::json_value::{Map, Number, Value};
+
+    fn key(key: &str) -> Segment {
+        Segment::Key(key.into())
+    }
+
+    fn options() -> FormattingOptions {
+        FormattingOptions { insert_spaces: true, tab_size: 2, eol: "\n".into() }
+    }
+
+    fn assert_edit(content: &str, edits: &[Edit], expected: &str) {
+        let mut content = content.to_owned();
+        let mut last_edit_offset = content.len();
+        for edit in edits.iter().rev() {
+            assert!(edit.offset + edit.length <= content.len());
+            assert!(last_edit_offset >= edit.offset + edit.length, "edits are ordered");
+            last_edit_offset = edit.offset;
+            content.replace_range(edit.offset..edit.offset + edit.length, &edit.content);
+        }
+        assert_eq!(content, expected);
+    }
+
+    fn set(content: &str, path: &[Segment], value: Option<Value>, expected: &str) {
+        assert_edit(content, &set_property(content, path, value.as_ref(), &options()), expected);
+    }
+
+    
+    fn set_property_replaces() {
+        set("{\n  \"x\": \"y\"\n}", &[key("x")], Some(Value::String("bar".to_owned())), "{\n  \"x\": \"bar\"\n}");
+        set("true", &[], Some(Value::String("bar".to_owned())), "\"bar\"");
+        set("{\n  \"x\": \"y\"\n}", &[key("x")], Some(Value::Object([("key".to_owned(),Value::Bool(true))].into_iter().collect())), "{\n  \"x\": {\n    \"key\": true\n  }\n}");
+        set("{\n  \"a\": \"b\",  \"x\": \"y\"\n}", &[key("a")], Some(Value::Null), "{\n  \"a\": null,  \"x\": \"y\"\n}");
+    }
+
+    
+    fn insert_property() {
+        set("{}", &[key("foo")], Some(Value::String("bar".to_owned())), "{\n  \"foo\": \"bar\"\n}");
+        set("{}", &[key("foo"), key("foo2")], Some(Value::String("bar".to_owned())), "{\n  \"foo\": {\n    \"foo2\": \"bar\"\n  }\n}");
+        set("{\n}", &[key("foo")], Some(Value::String("bar".to_owned())), "{\n  \"foo\": \"bar\"\n}");
+        set("  {\n  }", &[key("foo")], Some(Value::String("bar".to_owned())), "  {\n    \"foo\": \"bar\"\n  }");
+        set("{\n  \"x\": \"y\"\n}", &[key("foo")], Some(Value::String("bar".to_owned())), "{\n  \"x\": \"y\",\n  \"foo\": \"bar\"\n}");
+        set("{\n  \"x\": \"y\"\n}", &[key("e")], Some(Value::String("null".to_owned())), "{\n  \"x\": \"y\",\n  \"e\": \"null\"\n}");
+        set("{\n  \"x\": \"y\"\n}", &[key("x")], Some(Value::String("bar".to_owned())), "{\n  \"x\": \"bar\"\n}");
+        let content = "{\n  \"x\": {\n    \"a\": 1,\n    \"b\": true\n  }\n}\n";
+        set(content, &[key("x")], Some(Value::String("bar".to_owned())), "{\n  \"x\": \"bar\"\n}\n");
+        set(content, &[key("x"), key("b")], Some(Value::String("bar".to_owned())), "{\n  \"x\": {\n    \"a\": 1,\n    \"b\": \"bar\"\n  }\n}\n");
+        set(content, &[key("c")], Some(Value::String("bar".to_owned())), "{\n  \"x\": {\n    \"a\": 1,\n    \"b\": true\n  },\n  \"c\": \"bar\"\n}\n");
+        set("{\n  \"a\": [\n    {\n    } \n  ]  \n}", &[key("foo")], Some(Value::String("bar".to_owned())), "{\n  \"a\": [\n    {\n    } \n  ],\n  \"foo\": \"bar\"\n}");
+        set("", &[key("foo"), Segment::Index(0)], Some(Value::String("bar".to_owned())), "{\n  \"foo\": [\n    \"bar\"\n  ]\n}");
+        set("//comment", &[key("foo"), Segment::Index(0)], Some(Value::String("bar".to_owned())), "{\n  \"foo\": [\n    \"bar\"\n  ]\n} //comment");
+    }
+
+    
+    fn remove_property_keeps_the_rest() {
+        let remove = |content: &str, path: &[Segment], expected: &str| assert_edit(content, &remove_property(content, path, &options()), expected);
+        remove("{\n  \"x\": \"y\"\n}", &[key("x")], "{\n}");
+        remove("{\n  \"x\": \"y\", \"a\": []\n}", &[key("x")], "{\n  \"a\": []\n}");
+        remove("{\n  \"x\": \"y\", \"a\": []\n}", &[key("a")], "{\n  \"x\": \"y\"\n}");
+        remove("{\n  \"x\": \"y\",\n}", &[key("x")], "{\n}");
+        remove("{\n  \"x\": \"y\" /* x */, // trailing\n}", &[key("x")], "{ // trailing\n}");
+        remove("{\n  \"s\": {\n    \"x\": \"y\",\n  }\n}", &[key("s"), key("x")], "{\n  \"s\": {\n  }\n}");
+    }
+
+    
+    fn array_items() {
+        let at = Segment::Index;
+        set("[\n  2,\n  3\n]", &[at(0)], Some(Value::Number(Number::Unsigned(1))), "[\n  1,\n  2,\n  3\n]");
+        set("[\n]", &[at(0)], Some(Value::Number(Number::Unsigned(1))), "[\n  1\n]");
+        set("[\n  1,\n  3\n]", &[at(1)], Some(Value::Number(Number::Unsigned(2))), "[\n  1,\n  2,\n  3\n]");
+        set("[\n]", &[at(1)], Some(Value::Number(Number::Unsigned(1))), "[\n  1\n]");
+        set("[\n  1,\n  2\n]", &[at(2)], Some(Value::Number(Number::Unsigned(3))), "[\n  1,\n  2,\n  3\n]");
+        set("[\n]", &[at(usize::MAX)], Some(Value::String("bar".to_owned())), "[\n  \"bar\"\n]");
+        set("[\n  1,\n  2\n]", &[at(usize::MAX)], Some(Value::String("bar".to_owned())), "[\n  1,\n  2,\n  \"bar\"\n]");
+        set("[\n  1\n]", &[at(0)], None, "[]");
+        set("[\n  1,\n  2,\n  3\n]", &[at(1)], None, "[\n  1,\n  3\n]");
+        set("[\n  1,\n  2,\n  \"bar\"\n]", &[at(2)], None, "[\n  1,\n  2\n]");
+        set("[\n  1,\n  \"foo\",\n  \"bar\",\n]", &[at(2)], None, "[\n  1,\n  \"foo\"\n]");
+        set("// This is a comment\n[\n  1,\n  \"foo\",\n  \"bar\"\n]", &[at(2)], None, "// This is a comment\n[\n  1,\n  \"foo\"\n]");
+        set("[1,2]", &[at(1)], None, "[\n  1\n]");
+    }
+
+pub fn run(){
+set_property_replaces();
+insert_property();
+remove_property_keeps_the_rest();
+array_items();
+}

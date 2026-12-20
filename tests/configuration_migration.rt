@@ -1,0 +1,78 @@
+use super::*;
+fn raw(s:&str)->Map{crate::json_value::parse_strict(s).unwrap().as_object().unwrap().clone()}
+    fn legacy_editor_values_are_rewritten_in_user_and_workspace_settings() {
+        let user = r#"{
+	"editor.wordWrap": true,
+	"editor.renderIndentGuides": false,
+	"[markdown]": {
+		"editor.lineNumbers": false
+	}
+}"#;
+        let mut user=raw(user); let mut workspace=raw(r#"{ "editor.quickSuggestions": false, "diffEditor.experimental.collapseUnchangedRegions": true }"#);
+        assert!(migrate_layer(&mut user)>0); assert!(migrate_layer(&mut workspace)>0);
+
+        let user_model=parse_raw(user.clone(),None,&ParseFilter::default()).0; let user=&user_model;
+        assert_eq!(user.get_value(Some("editor.wordWrap")), Some(Value::from("on")));
+        assert_eq!(user.get_value(Some("editor.renderIndentGuides")), None);
+        assert_eq!(user.get_value(Some("editor.guides.indentation")), Some(Value::from(false)));
+        assert_eq!(user.get_override_value(Some("editor.lineNumbers"), "markdown"), Some(Value::from("off")));
+        let workspace_model=parse_raw(workspace.clone(),None,&ParseFilter::default()).0; let workspace=&workspace_model;
+        assert_eq!(workspace.get_value(Some("editor.quickSuggestions")), Some(Value::Object(vec![("comments".to_string(), Value::from("off")), ("strings".to_string(), Value::from("off")), ("other".to_string(), Value::from("off"))].into_iter().collect())));
+        assert_eq!(workspace.get_value(Some("diffEditor.hideUnchangedRegions.enabled")), Some(Value::from(true)));
+        assert_eq!(workspace.get_value(Some("diffEditor.experimental.collapseUnchangedRegions")), None);
+
+        let mut u=raw(r#"{"editor.wordWrap":"on"}"#); assert_eq!(migrate_layer(&mut u),0);
+
+    }
+
+    fn a_moved_value_keeps_the_new_key_already_set() {
+        let user = r#"{ "editor.autoClosingBrackets": false, "editor.autoSurround": "quotes", "editor.codeActionsOnSave": { "source.fixAll": true, "source.organizeImports": "always" } }"#;
+        let mut data=raw(user); migrate_layer(&mut data); let user_model=parse_raw(data,None,&ParseFilter::default()).0; let user=&user_model;
+        assert_eq!(user.get_value(Some("editor.autoClosingBrackets")), Some(Value::from("never")));
+        assert_eq!(user.get_value(Some("editor.autoClosingQuotes")), Some(Value::from("never")));
+        assert_eq!(user.get_value(Some("editor.autoSurround")), Some(Value::from("quotes")));
+        assert_eq!(user.get_value(Some("editor.codeActionsOnSave")), Some(Value::Object(vec![("source.fixAll".to_string(), Value::from("explicit")), ("source.organizeImports".to_string(), Value::from("always"))].into_iter().collect())));
+
+    }
+
+    fn workbench_and_contribution_migrations_rewrite_their_keys() {
+        let user = r#"{
+	"workbench.activityBar.visible": false,
+	"workbench.editor.showTabs": false,
+	"zenMode.hideTabs": true,
+	"terminal.integrated.enableBell": true,
+	"accessibility.alert.terminalBell": false,
+	"audioCues.save": "on",
+	"accessibility.alert.save": true,
+	"accessibility.signalOptions": { "volume": 40 },
+	"debug.autoExpandLazyVariables": true,
+	"extensions.autoUpdate": "onlyEnabledExtensions",
+	"search.experimental.quickAccess.preserveInput": true,
+	"workbench.startupEditor": "agentSessionsWelcomePage",
+	"workbench.editor.experimental.newTabButton": true
+}"#;
+        let mut data=raw(user); migrate_layer(&mut data); let user_model=parse_raw(data,None,&ParseFilter::default()).0; let user=&user_model;
+        let value = |key: &str| user.get_value(Some(key));
+        assert_eq!(value("workbench.activityBar.visible"), None);
+        assert_eq!(value("workbench.activityBar.location"), Some(Value::from("hidden")));
+        assert_eq!(value("workbench.editor.showTabs"), Some(Value::from("single")));
+        assert_eq!(value("zenMode.hideTabs"), None);
+        assert_eq!(value("zenMode.showTabs"), Some(Value::from("single")));
+        assert_eq!(value("terminal.integrated.enableBell"), None);
+        assert_eq!(value("terminal.integrated.enableVisualBell"), Some(Value::from(true)));
+        assert_eq!(value("accessibility.signals.terminalBell"), Some(Value::Object(vec![("announcement".to_string(), Value::from("off")), ("sound".to_string(), Value::from("on"))].into_iter().collect())));
+        assert_eq!(value("audioCues.save"), None);
+        assert_eq!(value("accessibility.alert.save"), None);
+        assert_eq!(value("accessibility.signals.save"), Some(Value::Object(vec![("announcement".to_string(), Value::from("auto")), ("sound".to_string(), Value::from("on"))].into_iter().collect())));
+        assert_eq!(value("accessibility.signalOptions.volume"), Some(Value::from(40)));
+        assert_eq!(value("debug.autoExpandLazyVariables"), Some(Value::from("on")));
+        assert_eq!(value("extensions.autoUpdate"), Some(Value::from("on")));
+        assert_eq!(value("search.experimental.quickAccess.preserveInput"), None);
+        assert_eq!(value("search.quickAccess.preserveInput"), Some(Value::from(true)));
+        assert_eq!(value("workbench.startupEditor"), Some(Value::from("welcomePage")));
+        assert_eq!(value("workbench.editor.experimental.newTabButton"), None);
+        assert_eq!(value("workbench.editor.newTabButton"), Some(Value::from(true)));
+
+    }
+
+pub fn run(){legacy_editor_values_are_rewritten_in_user_and_workspace_settings();a_moved_value_keeps_the_new_key_already_set();workbench_and_contribution_migrations_rewrite_their_keys();}
