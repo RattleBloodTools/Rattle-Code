@@ -1,0 +1,63 @@
+use super::*;
+use crate::json_value::{parse_strict, Value};
+
+fn pack(language: &str, version: &str, id: &str) -> PackExtension {
+    let description = parse_strict(&format!(r#"{{"version":"{version}","contributes":{{"localizations":[{{"languageId":"{language}","languageName":"French","localizedLanguageName":"français","translations":[{{"id":"vscode","path":"./translations/main.i18n.json"}},{{"id":"vscode.git","path":"./translations/extensions/vscode.git.i18n.json"}}]}}]}}}}"#)).unwrap();
+    PackExtension { id: id.to_string(), location: format!("/packs/{id}"), description }
+}
+
+fn packs_from_localizations_resolve_the_locale_and_its_prefix() {
+    let installed = pack("fr", "1.0.0", "MS-CEINTL.vscode-language-pack-fr");
+    let packs = language_packs_from(&[installed]);
+    assert_eq!(packs["fr"]["label"], "français");
+    assert_eq!(packs["fr"]["extensions"][0]["extensionIdentifier"]["id"], "MS-CEINTL.vscode-language-pack-fr");
+    assert_eq!(packs["fr"]["hash"], "3a2b928543b457d2b31eefc81a44b3a5");
+    assert_eq!(packs["fr"]["translations"]["vscode"], "/packs/MS-CEINTL.vscode-language-pack-fr/./translations/main.i18n.json");
+    assert_eq!(packs["fr"]["translations"]["vscode.git"], "/packs/MS-CEINTL.vscode-language-pack-fr/./translations/extensions/vscode.git.i18n.json");
+    assert_eq!(resolve_language(&packs, "fr-ca").as_deref(), Some("fr"));
+    assert_eq!(resolve_language(&packs, "de"), None);
+    let vscode = "/packs/MS-CEINTL.vscode-language-pack-fr/./translations/main.i18n.json".to_string();
+    assert_eq!(resolve_nls(&packs, "fr-ca", |path: &str| path == vscode).language, "fr");
+    assert_eq!(resolve_nls(&packs, "de", |_: &str| true).language, "en");
+    assert_eq!(resolve_nls(&packs, "en-gb", |_: &str| true).language, "en");
+    assert_eq!(resolve_nls(&packs, "pseudo", |_: &str| true).language, "en");
+    assert_eq!(resolve_nls(&packs, "fr", |_: &str| false).language, "en");
+    assert_eq!(bundle_path(&packs, "vscode.git", "fr").as_deref(), Some("/packs/MS-CEINTL.vscode-language-pack-fr/./translations/extensions/vscode.git.i18n.json"));
+}
+
+fn invalid_localizations_are_skipped() {
+    let mut extension = pack("fr", "1.0.0", "MS-CEINTL.vscode-language-pack-fr");
+    extension.description["contributes"]["localizations"][0]["translations"] = Value::Array(Vec::new());
+    assert_eq!(language_packs_from(&[extension]).len(), 0);
+}
+
+fn a_second_pack_with_the_same_id_updates_the_version() {
+    let first = pack("fr", "1.0.0", "MS-CEINTL.vscode-language-pack-fr");
+    let second = pack("fr", "2.0.0", "ms-ceintl.vscode-language-pack-fr");
+    let packs = language_packs_from(&[first, second]);
+    assert_eq!(packs["fr"]["extensions"].as_array().unwrap().len(), 1);
+    assert_eq!(packs["fr"]["extensions"][0]["version"], "2.0.0");
+}
+
+fn manifest_messages_from_the_pack_or_the_locale() {
+    let defaults = parse_strict(r#"{"displayName":"Git","description":"Git SCM"}"#).unwrap();
+    let bundle = parse_strict(r#"{"contents":{"package":{"displayName":"Git (fr)"}}}"#).unwrap();
+    let messages = messages_from_pack(defaults.as_object().unwrap(), &bundle);
+    assert_eq!(messages["displayName"], "Git (fr)");
+    assert_eq!(messages["description"], "Git SCM");
+    let defaults = parse_strict(r#"{"title":"Run"}"#).unwrap().as_object().unwrap().clone();
+    let chinese = parse_strict(r#"{"title":"运行"}"#).unwrap().as_object().unwrap().clone();
+    let exact = messages_from_locale(defaults.clone(), "zh-cn", |locale: &str| if locale == "zh-cn" { Some(chinese.clone()) } else { None });
+    assert_eq!(exact["title"], "运行");
+    let fallback = messages_from_locale(defaults.clone(), "zh-cn", |locale: &str| if locale == "zh" { Some(chinese.clone()) } else { None });
+    assert_eq!(fallback["title"], "运行");
+    let english = messages_from_locale(defaults, "en", |_: &str| None);
+    assert_eq!(english["title"], "Run");
+}
+
+pub fn run() {
+    packs_from_localizations_resolve_the_locale_and_its_prefix();
+    invalid_localizations_are_skipped();
+    a_second_pack_with_the_same_id_updates_the_version();
+    manifest_messages_from_the_pack_or_the_locale();
+}

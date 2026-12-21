@@ -1,0 +1,39 @@
+
+    use super::*;
+
+    
+    fn names_take_captures() {
+        let line = "foo.bar baz";
+        let captures = vec![(0, 11), (0, 7), (8, 11)];
+        assert_eq!(replace_captures("entity.$1.${2:/upcase}.$9", line, &captures), "entity.foo.bar.BAZ.$9");
+        assert!(has_captures("a.$1"));
+        assert!(!has_captures("a.$b"));
+    }
+
+    
+    fn anchors_and_back_references() {
+        let source = RegExpSource::new("\\G(a)\\z\\1", 3);
+        assert_eq!(source.source, "\\G(a)\\z\\1");
+        assert_eq!(source.resolve_anchors(false, false), "(?!)(a)\\z\\1");
+        assert_eq!(source.resolve_back_references("x.y", &vec![(0, 3), (0, 3)]), "\\G(a)\\zx\\.y");
+    }
+
+    
+    fn scanner_takes_the_leftmost_then_first_pattern() {
+        let mut list = RegExpSourceList::default();
+        list.push(RegExpSource::new("b+", 1));
+        list.push(RegExpSource::new("a", 2));
+        list.push(RegExpSource::new("ab", 3));
+        let scanner = list.compile_ag(false, false).unwrap();
+        assert_eq!(scanner.find_next_match("xxabbb", 1, 0).unwrap(), Some((2, vec![(2, 3)])));
+        assert_eq!(scanner.find_next_match("xxabbb", 1, 3).unwrap(), Some((1, vec![(3, 6)])));
+        assert_eq!(scanner.find_next_match("xxabbb", 1, 6).unwrap(), None);
+    }
+
+    
+    fn scanner_rejects_unsupported_lookaround(){
+        let mut list=RegExpSourceList::default();list.push(RegExpSource::new("(?=x)",1));
+        assert!(list.compile_ag(false,false).is_err());
+    }
+
+pub fn run(){names_take_captures();anchors_and_back_references();scanner_takes_the_leftmost_then_first_pattern();scanner_rejects_unsupported_lookaround();}

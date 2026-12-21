@@ -1,0 +1,18 @@
+
+    use super::*;
+
+    pub fn run() {
+        assert_eq!(css_color("rgba(255, 0, 0, 0.5)").unwrap().a, 0.5);
+        assert_eq!(css_color("#00ff00").unwrap().g, 1.);
+        assert_eq!(css_color("transparent").unwrap().a, 0.);
+        assert!(NAMED_COLORS.windows(2).all(|pair| pair[0].0 < pair[1].0));
+        assert_eq!(css_color("Gold"), Some(Rgba { r: 1., g: 215. / 255., b: 0., a: 1. }));
+        let green = css_color("rgb(63 185 80 / 40%)").unwrap();
+        assert_eq!((green.g, green.a), (185. / 255., 0.4));
+        // hsl(280, 60%, 40%) is #7a29a3.
+        assert_eq!(css_color("hsl(280, 60%, 40%)"), parse_hex("#7a29a3"));
+        assert_eq!(css_color("hsla(280deg 60% 40% / 0.5)").unwrap().a, 0.5);
+        assert!(css_color("var(--vscode-editor-background)").is_none());
+        assert!(css_color("notacolor").is_none());
+        assert!(css_color("rgb(nan, 0, 0)").is_none() && css_color("hsl(inf, 0%, 0%)").is_none() && css_color("rgb(0 0 0 / nan)").is_none());
+    }

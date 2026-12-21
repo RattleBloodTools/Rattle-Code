@@ -1,0 +1,69 @@
+
+use super::*;
+
+    const SPACES: Indentation = Indentation { tab_size: 4, indent_size: None, insert_spaces: true };
+
+    fn expanded(template: &str) -> SnippetText {
+        expand(template, "", true, SPACES, |name| (name == "CLIPBOARD").then(|| "clip".to_string()))
+    }
+
+    fn plain(template: &str) -> (String, Range<usize>) {
+        let snippet = expanded(template);
+        (snippet.text, snippet.selection)
+    }
+
+    
+    fn placeholders_insert_their_text_and_the_lowest_index_is_selected() {
+        assert_eq!(plain("This is a $1${2:placeholder} snippet"), ("This is a placeholder snippet".into(), 10..10));
+        assert_eq!(plain("a ${2:two} ${1:one}"), ("a two one".into(), 6..9));
+        assert_eq!(plain("${1:x} and $1"), ("x and x".into(), 0..1));
+        assert_eq!(plain("${1|yes,no|}!"), ("yes!".into(), 0..3));
+    }
+
+    
+    fn every_placeholder_and_choice_is_kept() {
+        let snippet = expanded("${1:x} ${2|yes,no|} $1");
+        assert_eq!(snippet.stops, [(1, 0..1), (2, 2..5), (1, 6..7), (0, 7..7)]);
+        assert_eq!(snippet.choices, [(2, vec!["yes".to_string(), "no".to_string()])]);
+    }
+
+    
+    fn plain_text_puts_the_cursor_at_its_end_and_escapes_unescape() {
+        assert_eq!(plain("has been"), ("has been".into(), 8..8));
+        assert_eq!(plain(r"cost \$5 \} \\ $"), (r"cost $5 } \ $".into(), 13..13));
+        assert_eq!(plain("a$0b"), ("ab".into(), 1..1));
+    }
+
+    
+    fn variables_resolve_or_insert_their_default() {
+        assert_eq!(plain("running: $CLIPBOARD").0, "running: clip");
+        assert_eq!(plain("${UNKNOWN:fallback} ${NOPE}").0, "fallback ");
+    }
+
+    
+    fn variable_transforms_resolve_and_placeholder_transforms_wait_for_the_move() {
+        let snippet = expand("${TM_FILENAME/(.*)\\..+$/$1/} ${1:a} ${1/(.*)/${1:/upcase}/} ${NOPE/^$/empty/}", "  ", true, SPACES, |name| (name == "TM_FILENAME").then(|| "main.test.ts".into()));
+        assert_eq!(snippet.text, "main.test a a empty");
+        assert_eq!(snippet.stops[1], (1, 12..13));
+        assert_eq!(snippet.transforms.iter().map(|(stop, transform)| (*stop, transform.resolve("ab"))).collect::<Vec<_>>(), [(1, "AB".to_owned())]);
+        assert_eq!(snippet.line_indent, "  ");
+    }
+
+    
+    fn following_lines_take_the_insert_lines_indentation_unless_whitespace_is_kept() {
+        let template = "This is line 2\n  This is line 3";
+        assert_eq!(expand(template, "  ", false, SPACES, |_| None).text, template);
+        assert_eq!(expand(template, "  ", true, SPACES, |_| None).text, "This is line 2\n    This is line 3");
+        let tabs = Indentation { tab_size: 4, indent_size: None, insert_spaces: false };
+        assert_eq!(expand("a\n\tb", "\t", true, tabs, |_| None).text, "a\n\t\tb");
+    }
+
+pub fn run(){
+placeholders_insert_their_text_and_the_lowest_index_is_selected();
+every_placeholder_and_choice_is_kept();
+plain_text_puts_the_cursor_at_its_end_and_escapes_unescape();
+variables_resolve_or_insert_their_default();
+variable_transforms_resolve_and_placeholder_transforms_wait_for_the_move();
+following_lines_take_the_insert_lines_indentation_unless_whitespace_is_kept();
+ transform::run_checks();
+}

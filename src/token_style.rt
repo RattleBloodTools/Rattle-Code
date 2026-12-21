@@ -1,0 +1,53 @@
+// Adapted from RSCode: native/crates/app/src/semantic_tokens.rs
+/// `TokenStyle`; `None` leaves the property to the TextMate style. The foreground is `#RRGGBB` or `#RRGGBBAA`
+/// in upper case, as `TokenColorIndex` keeps it after `normalizeColor`.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct TokenStyle {
+    pub foreground: Option<String>,
+    pub bold: Option<bool>,
+    pub underline: Option<bool>,
+    pub strikethrough: Option<bool>,
+    pub italic: Option<bool>,
+}
+
+impl TokenStyle {
+    /// `TokenStyle.fromSettings`: a `fontStyle` sets each flag it does not name to false and wins over the booleans.
+    pub fn from_settings(foreground: Option<&str>, font_style: Option<&str>, bold: Option<bool>, underline: Option<bool>, strikethrough: Option<bool>, italic: Option<bool>) -> TokenStyle {
+        let mut style = TokenStyle { foreground: foreground.map(color_from_hex), bold, underline, strikethrough, italic };
+        let Some(font_style) = font_style else { return style };
+        (style.bold, style.underline, style.strikethrough, style.italic) = (Some(false), Some(false), Some(false), Some(false));
+        // `/italic|bold|underline|strikethrough/g`: the words may touch, as in "bolditalic".
+        let mut rest = font_style;
+        while let Some(first) = rest.chars().next() {
+            let word = ["italic", "bold", "underline", "strikethrough"].into_iter().find(|word| rest.starts_with(word));
+            match word {
+                Some("italic") => style.italic = Some(true),
+                Some("bold") => style.bold = Some(true),
+                Some("underline") => style.underline = Some(true),
+                Some(_) => style.strikethrough = Some(true),
+                None => {}
+            }
+            rest = &rest[word.map_or(first.len_utf8(), str::len)..];
+        }
+        style
+    }
+}
+
+/// `Color.fromHex` (an unparsable color is red, a non-hex digit 0) printed by `Color.Format.CSS.formatHexA(color, true)`
+/// in upper case.
+pub(crate) fn color_from_hex(hex: &str) -> String {
+    let units: Vec<u16> = hex.encode_utf16().collect();
+    let digit = |i: usize| char::from_u32(units[i] as u32).and_then(|c| c.to_digit(16)).unwrap_or(0);
+    let pair = |i: usize| 16 * digit(i) + digit(i + 1);
+    let single = |i: usize| 17 * digit(i);
+    let (red, green, blue, alpha) = match units.len() {
+        _ if units.first() != Some(&(b'#' as u16)) => (255, 0, 0, 255),
+        7 => (pair(1), pair(3), pair(5), 255),
+        9 => (pair(1), pair(3), pair(5), pair(7)),
+        4 => (single(1), single(2), single(3), 255),
+        5 => (single(1), single(2), single(3), single(4)),
+        _ => (255, 0, 0, 255),
+    };
+    if alpha == 255 { format!("#{red:02X}{green:02X}{blue:02X}") } else { format!("#{red:02X}{green:02X}{blue:02X}{alpha:02X}") }
+}
+
