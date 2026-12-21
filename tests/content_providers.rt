@@ -1,0 +1,13 @@
+use super::*;
+pub fn run() {
+    let mut providers = ContentProviders::default();
+    let a=Value::from(1u64); let b=Value::from(2u64); let c=Value::from(3u64);
+    providers.register(a.clone(), "test".into());
+    providers.register(b.clone(), "other".into());
+    providers.register(c.clone(), "test".into());
+    assert_eq!(providers.handles("test"), [c.clone(),a.clone()]);
+    providers.unregister(&c);
+    assert_eq!(providers.handles("test"), [a.clone()]);
+    providers.unregister(&a);
+    assert!(!providers.has("test")); assert!(providers.has("other"));
+}

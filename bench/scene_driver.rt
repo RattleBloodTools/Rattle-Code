@@ -1,0 +1,25 @@
+fn main(){
+    use gpui_scene::{Scene,Quad};
+    use gpui_style::ContentMask;
+    use layout_geometry::{Bounds,ScaledPixels,point,size};
+    let mode=std::env::args().nth(1).expect("fresh or reuse");
+    assert!(mode=="fresh" || mode=="reuse");
+    let count=22408usize;
+    let mut scene=Scene::default();
+    let mut checksum=0u64;
+    for frame in 0..10 {
+        if mode=="fresh" {scene=Scene::default();} else {scene.clear();}
+        for i in 0..count {
+            let bounds=Bounds{origin:point(ScaledPixels(((i*37)%1920) as f32),ScaledPixels(((i*71)%1080) as f32)),size:size(ScaledPixels(12.+(i%5) as f32),ScaledPixels(18.+(i%3) as f32))};
+            scene.insert_primitive(Quad{bounds,content_mask:ContentMask{bounds},..Default::default()});
+        }
+        scene.finish();
+        assert_eq!(scene.quads.len(),count);
+        assert_eq!(scene.len(),count);
+        for q in &scene.quads {
+            checksum=checksum.wrapping_mul(16777619).wrapping_add(q.order as u64).wrapping_add((q.bounds.origin.x.0 as u64)*1009+q.bounds.origin.y.0 as u64);
+        }
+        checksum=checksum.wrapping_add(frame as u64);
+    }
+    println!("OK {} {}",count*10,checksum);
+}
