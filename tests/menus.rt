@@ -1,0 +1,402 @@
+use std::collections::HashMap;
+
+use crate::json_value::Value;
+
+use super::*;
+
+fn command(id: &str, title: &str, group: &str, order: f64) -> MenuItem {
+    let entry = Entry::Command { id: id.into(), precondition: None, toggled: None, alt: None };
+    MenuItem { menu: MenuId::Test, entry, title: title.into(), group: group.into(), order, when: None }
+}
+
+fn ids(actions: &[MenuAction]) -> Vec<&str> {
+    actions
+        .iter()
+        .map(|action| match action {
+            MenuAction::Command { id, .. } => id.as_str(),
+            MenuAction::Submenu { title, .. } => title.as_str(),
+            MenuAction::Separator => "-",
+        })
+        .collect()
+}
+
+fn no_context() -> HashMap<String, Value> {
+    HashMap::new()
+}
+
+
+fn group_sorting() {
+    let registry = [command("one", "FOO", "0_hello", 0.), command("two", "FOO", "hello", 0.), command("three", "FOO", "Hello", 0.), command("four", "FOO", "", 0.), command("five", "FOO", "navigation", 0.)];
+    assert_eq!(ids(&menu_actions(&registry, MenuId::Test, &no_context())), ["five", "-", "one", "-", "two", "-", "three", "-", "four"]);
+}
+
+
+fn in_group_sorting_by_title() {
+    let registry = [command("a", "aaa", "Hello", 0.), command("b", "fff", "Hello", 0.), command("c", "zzz", "Hello", 0.)];
+    assert_eq!(ids(&menu_actions(&registry, MenuId::Test, &no_context())), ["a", "b", "c"]);
+}
+
+
+fn in_group_sorting_by_title_and_order() {
+    let registry = [command("a", "aaa", "Hello", 10.), command("b", "fff", "Hello", 0.), command("c", "zzz", "Hello", -1.), command("d", "yyy", "Hello", -1.)];
+    assert_eq!(ids(&menu_actions(&registry, MenuId::Test, &no_context())), ["d", "c", "b", "a"]);
+}
+
+
+fn in_group_sorting_special_navigation() {
+    let registry = [command("a", "aaa", "navigation", 1.3), command("b", "fff", "navigation", 1.2), command("c", "zzz", "navigation", 1.1)];
+    assert_eq!(ids(&menu_actions(&registry, MenuId::Test, &no_context())), ["c", "b", "a"]);
+}
+
+
+fn when_hides_precondition_disables_and_toggled_checks() {
+    let mut hidden = command("hidden", "Hidden", "1", 0.);
+    hidden.when = Expr::deserialize("shown");
+    let mut disabled = command("disabled", "Disabled", "1", 1.);
+    disabled.entry = Entry::Command { id: "disabled".into(), precondition: Expr::deserialize("enabled"), toggled: Toggled::when(Expr::deserialize("!enabled")), alt: None };
+    let context = HashMap::from([("shown".to_string(), Value::from(false)), ("enabled".to_string(), Value::from(false))]);
+    let actions = menu_actions(&[hidden, disabled], MenuId::Test, &context);
+    assert_eq!(actions, [MenuAction::Command { id: "disabled".into(), title: "Disabled".into(), enabled: false, checked: true, alt: None }]);
+}
+
+/// menuService.test.ts 'one-shot and persistent menus use the same group and item ordering': the localized title
+/// sorts by its English original, which is the port's only title.
+
+fn group_and_item_ordering_with_ties() {
+    let mut hidden = command("hidden", "Hidden", "", 0.);
+    hidden.when = Some(Expr::has("hidden"));
+    let registry = [
+        command("z", "Z", "", 0.),
+        hidden,
+        command("a", "A", "", 0.),
+        command("first", "First", "", -1.),
+        command("navigation", "Navigation", "navigation", 0.),
+        command("localized", "AAA", "primary", 0.),
+        command("middle", "BBB", "primary", 0.),
+        command("tie", "BBB", "primary", 0.),
+    ];
+    assert_eq!(ids(&menu_actions(&registry, MenuId::Test, &no_context())), ["navigation", "-", "localized", "middle", "tie", "-", "first", "a", "z"]);
+}
+
+/// menuService.test.ts 'getMenuActions omits empty submenus and observes nested registrations'.
+
+fn a_submenu_of_empty_submenus_is_left_out() {
+    let submenu = |menu, submenu, title: &str| MenuItem { menu, entry: Entry::Submenu { submenu, toggled: None }, title: title.into(), group: String::new(), order: 0., when: None };
+    let mut registry = vec![submenu(MenuId::Test, MenuId::ThemesSubMenu, "Submenu"), submenu(MenuId::ThemesSubMenu, MenuId::MenubarHelpMenu, "Nested submenu")];
+    assert_eq!(menu_actions(&registry, MenuId::Test, &no_context()), []);
+    let mut nested = command("nested", "Nested", "", 0.);
+    nested.menu = MenuId::MenubarHelpMenu;
+    registry.push(nested);
+    assert_eq!(ids(&menu_actions(&registry, MenuId::Test, &no_context())), ["Submenu"]);
+}
+
+/// menuService.test.ts 'getMenuActions reevaluates enablement, toggled state and alternate actions'.
+
+fn enablement_toggled_title_and_alt_precondition() {
+    let mut item = command("command", "Command", "", 0.);
+    let toggled = Some(Toggled { condition: Expr::has("toggled"), title: Some("Toggled".into()), icon: None });
+    let alt = Some(Alt { id: "alt".into(), title: "Alternate".into(), precondition: Some(Expr::has("enabled")) });
+    item.entry = Entry::Command { id: "command".into(), precondition: Some(Expr::has("enabled")), toggled, alt };
+    let registry = [item];
+    let snapshot = |enabled: bool, toggled: bool| {
+        let context = HashMap::from([("enabled".to_string(), enabled.clone().into()), ("toggled".to_string(), toggled.clone().into())]);
+        let actions = menu_actions(&registry, MenuId::Test, &context);
+        let [MenuAction::Command { enabled, checked, title, alt, .. }] = actions.as_slice() else { unreachable!() };
+        (*enabled, *checked, title.clone(), alt.is_some())
+    };
+    assert_eq!(snapshot(true, false), (true, false, "Command".to_string(), true));
+    assert_eq!(snapshot(false, true), (false, true, "Toggled".to_string(), false));
+}
+
+/// menuService.test.ts 'getMenuActions evaluates submenu toggle state without checking its children'.
+
+fn submenu_toggle_state_leaves_its_children_unchecked() {
+    let submenu = MenuItem { menu: MenuId::Test, entry: Entry::Submenu { submenu: MenuId::ThemesSubMenu, toggled: Some(Expr::has("submenuActive")) }, title: "Submenu".into(), group: String::new(), order: 0., when: None };
+    let mut child = command("child", "Child", "", 0.);
+    child.menu = MenuId::ThemesSubMenu;
+    let registry = [submenu, child];
+    let snapshot = |active: bool| {
+        let context = HashMap::from([("submenuActive".to_string(), active.clone().into())]);
+        let actions = menu_actions(&registry, MenuId::Test, &context);
+        let [MenuAction::Submenu { checked, actions: children, .. }] = actions.as_slice() else { unreachable!() };
+        let [MenuAction::Command { checked: child_checked, .. }] = children.as_slice() else { unreachable!() };
+        (*checked, *child_checked)
+    };
+    assert_eq!(snapshot(false), (false, false));
+    assert_eq!(snapshot(true), (true, false));
+}
+
+
+fn submenus_without_actions_are_left_out() {
+    let submenu = |title: &str, group: &str| MenuItem { menu: MenuId::Test, entry: Entry::Submenu { submenu: MenuId::ThemesSubMenu, toggled: None }, title: title.into(), group: group.into(), order: 0., when: None };
+    let mut theme = command("theme", "Color Theme", "", 1.);
+    theme.menu = MenuId::ThemesSubMenu;
+    let empty = MenuItem { entry: Entry::Submenu { submenu: MenuId::MenubarHelpMenu, toggled: None }, ..submenu("Empty", "2") };
+    let actions = menu_actions(&[submenu("Themes", "1"), empty, theme], MenuId::Test, &no_context());
+    assert_eq!(actions, [MenuAction::Submenu { title: "Themes".into(), actions: vec![MenuAction::Command { id: "theme".into(), title: "Color Theme".into(), enabled: true, checked: false, alt: None }], checked: false }]);
+}
+
+fn extension(id: &str, contributes: Value) -> ScannedExtension {
+    ScannedExtension { id: id.into(), location: Default::default(), description: Value::Object(vec![("name".to_string(),id.clone().into()),("publisher".to_string(),Value::String("test".to_string())),("contributes".to_string(),contributes.clone().into())].into_iter().collect()).into() }
+}
+
+/// menusExtensionPoint.ts: command items take the title and enablement of `contributes.commands`, `group@order`
+/// splits, items of unknown commands and unknown menus are skipped.
+
+fn extension_menu_items() {
+    let extensions = [extension(
+        "a",
+        Value::Object(vec![("commands".to_string(),Value::Array(vec![Value::Object(vec![("command".to_string(),Value::String("a.open".to_string())),("title".to_string(),Value::String("Open Preview".to_string())),("enablement".to_string(),Value::String("ready".to_string()))].into_iter().collect()),Value::Object(vec![("command".to_string(),Value::String("a.alt".to_string())),("title".to_string(),Value::String("Open to the Side".to_string()))].into_iter().collect()),Value::Object(vec![("command".to_string(),Value::String("a.lockedAlt".to_string())),("title".to_string(),Value::String("Locked".to_string())),("enablement".to_string(),Value::String("ready".to_string()))].into_iter().collect())])),("menus".to_string(),Value::Object(vec![("explorer/context".to_string(),Value::Array(vec![Value::Object(vec![("command".to_string(),Value::String("a.open".to_string())),("alt".to_string(),Value::String("a.alt".to_string())),("group".to_string(),Value::String("navigation@2".to_string())),("when".to_string(),Value::String("resourceLangId == markdown".to_string()))].into_iter().collect()),Value::Object(vec![("command".to_string(),Value::String("a.missing".to_string())),("group".to_string(),Value::String("navigation".to_string()))].into_iter().collect()),Value::Object(vec![("command".to_string(),Value::String("a.alt".to_string())),("group".to_string(),Value::String("4_search@x".to_string()))].into_iter().collect()),Value::Object(vec![("command".to_string(),Value::String("a.alt".to_string())),("alt".to_string(),Value::String("a.lockedAlt".to_string())),("group".to_string(),Value::String("5_locked".to_string())),("when".to_string(),Value::String("resourceLangId == markdown".to_string()))].into_iter().collect())])),("notAMenu".to_string(),Value::Array(vec![Value::Object(vec![("command".to_string(),Value::String("a.open".to_string()))].into_iter().collect())]))].into_iter().collect()))].into_iter().collect()),
+    )];
+    let items = extension_menus(&extensions);
+    let summary: Vec<_> = items.iter().map(|item| (item.menu, item.title.as_str(), item.group.as_str(), item.order)).collect();
+    assert_eq!(
+        summary,
+        [(MenuId::ExplorerContext, "Open Preview", "navigation", 2.), (MenuId::ExplorerContext, "Open to the Side", "4_search", 0.), (MenuId::ExplorerContext, "Open to the Side", "5_locked", 0.)]
+    );
+    let context = HashMap::from([("resourceLangId".to_string(), Value::String("markdown".to_string()))]);
+    let actions = menu_actions(&items, MenuId::ExplorerContext, &context);
+    let open = MenuAction::Command { id: "a.open".into(), title: "Open Preview".into(), enabled: false, checked: false, alt: Some(("a.alt".into(), "Open to the Side".into())) };
+    assert_eq!(actions[0], open);
+    // An alt whose command's enablement does not hold is not offered (`getActionForAltMode`).
+    assert!(matches!(&actions[4], MenuAction::Command { id, alt: None, .. } if id == "a.alt"));
+    assert_eq!(ids(&menu_actions(&items, MenuId::ExplorerContext, &no_context())), ["a.alt"]);
+}
+
+/// menusExtensionPoint.ts `apiMenus`: the keys of the menus a view of the port shows.
+
+fn api_menu_keys_reach_their_menus() {
+    let keys = [
+        ("terminal/context", MenuId::TerminalInstanceContext),
+        ("terminal/title/context", MenuId::TerminalTabContext),
+        ("scm/resourceFolder/context", MenuId::ScmResourceFolderContext),
+        ("debug/callstack/context", MenuId::DebugCallStackContext),
+        ("debug/variables/context", MenuId::DebugVariablesContext),
+        ("debug/watch/context", MenuId::DebugWatchContext),
+        ("scm/historyItemRef/context", MenuId::ScmHistoryItemRefContext),
+        ("viewContainer/title", MenuId::ViewContainerTitle),
+        ("extension/context", MenuId::ExtensionContext),
+        ("editor/title/run", MenuId::EditorTitleRun),
+        ("notebook/cell/execute", MenuId::NotebookCellExecute),
+        ("notebook/kernelSource", MenuId::NotebookKernelSource),
+        ("notebook/variables/context", MenuId::NotebookVariablesContext),
+    ];
+    for (key, menu) in keys {
+        let item = Value::Object(vec![("command".to_string(),Value::String("k.run".to_string())),("when".to_string(),Value::String("viewContainer == workbench.view.debug".to_string()))].into_iter().collect());
+        let mut contributor = extension("k", Value::Object(vec![("commands".to_string(),Value::Array(vec![Value::Object(vec![("command".to_string(),Value::String("k.run".to_string())),("title".to_string(),Value::String("Run".to_string()))].into_iter().collect())])),("menus".to_string(),Value::Object(vec![(key.to_string(),Value::Array(vec![item.clone().into()]))].into_iter().collect()))].into_iter().collect()));
+        contributor.description["enabledApiProposals"] = Value::Array(vec![Value::String("contribSourceControlHistoryItemMenu".to_string()),Value::String("contribViewContainerTitle".to_string()),Value::String("notebookKernelSource".to_string())]);
+        let items = extension_menus(&[contributor]);
+        let reached: Vec<_> = items.iter().map(|item| item.menu).collect();
+        assert_eq!(reached, [menu], "{key}");
+    }
+}
+
+/// `isValidItems`: one invalid item drops the whole menu of that extension.
+
+fn an_invalid_item_drops_its_menu() {
+    let extensions = [extension(
+        "a",
+        Value::Object(vec![("commands".to_string(),Value::Array(vec![Value::Object(vec![("command".to_string(),Value::String("a.run".to_string())),("title".to_string(),Value::String("Run".to_string()))].into_iter().collect())])),("menus".to_string(),Value::Object(vec![("editor/context".to_string(),Value::Array(vec![Value::Object(vec![("command".to_string(),Value::String("a.run".to_string()))].into_iter().collect()),Value::Object(vec![("command".to_string(),Value::String("a.run".to_string())),("when".to_string(),Value::from(1))].into_iter().collect())])),("editor/title/context".to_string(),Value::Array(vec![Value::Object(vec![("command".to_string(),Value::String("a.run".to_string()))].into_iter().collect())]))].into_iter().collect()))].into_iter().collect()),
+    )];
+    let menus: Vec<_> = extension_menus(&extensions).iter().map(|item| item.menu).collect();
+    assert_eq!(menus, [MenuId::EditorTitleContext]);
+}
+
+/// `editor/content` is a proposed menu: only an extension with `contribEditorContentMenu` enabled contributes to it.
+
+fn editor_content_needs_its_proposal() {
+    let contributes = Value::Object(vec![("commands".to_string(),Value::Array(vec![Value::Object(vec![("command".to_string(),Value::String("a.run".to_string())),("title".to_string(),Value::String("Run".to_string()))].into_iter().collect())])),("menus".to_string(),Value::Object(vec![("editor/content".to_string(),Value::Array(vec![Value::Object(vec![("command".to_string(),Value::String("a.run".to_string()))].into_iter().collect())]))].into_iter().collect()))].into_iter().collect());
+    let mut proposed = extension("a", contributes.clone());
+    proposed.description["enabledApiProposals"] = Value::Array(vec![Value::String("contribEditorContentMenu".to_string())]);
+    let menus = |extension: ScannedExtension| extension_menus(&[extension]).iter().map(|item| item.menu).collect::<Vec<_>>();
+    assert_eq!(menus(extension("a", contributes)), Vec::<MenuId>::new());
+    assert_eq!(menus(proposed), [MenuId::EditorContent]);
+}
+
+/// `contributes.submenus`: a submenu item opens the submenu's own items; a submenu is added once per menu, the
+/// first registration of an id wins, and one without a label is skipped.
+
+fn extension_submenus() {
+    let extensions = [
+        extension(
+            "a",
+            Value::Object(vec![("commands".to_string(),Value::Array(vec![Value::Object(vec![("command".to_string(),Value::String("a.one".to_string())),("title".to_string(),Value::String("One".to_string()))].into_iter().collect())])),("submenus".to_string(),Value::Array(vec![Value::Object(vec![("id".to_string(),Value::String("a.more".to_string())),("label".to_string(),Value::String("More".to_string())),("icon".to_string(),Value::String("$(plus)".to_string()))].into_iter().collect()),Value::Object(vec![("id".to_string(),Value::String("a.blank".to_string())),("label".to_string(),Value::String("".to_string()))].into_iter().collect())])),("menus".to_string(),Value::Object(vec![("editor/context".to_string(),Value::Array(vec![Value::Object(vec![("submenu".to_string(),Value::String("a.more".to_string())),("group".to_string(),Value::String("1_more".to_string()))].into_iter().collect()),Value::Object(vec![("submenu".to_string(),Value::String("a.more".to_string()))].into_iter().collect()),Value::Object(vec![("submenu".to_string(),Value::String("a.blank".to_string()))].into_iter().collect())])),("a.more".to_string(),Value::Array(vec![Value::Object(vec![("command".to_string(),Value::String("a.one".to_string()))].into_iter().collect())]))].into_iter().collect()))].into_iter().collect()),
+        ),
+        extension("b", Value::Object(vec![("submenus".to_string(),Value::Array(vec![Value::Object(vec![("id".to_string(),Value::String("a.more".to_string())),("label".to_string(),Value::String("Again".to_string())),("icon".to_string(),Value::String("$(gear)".to_string()))].into_iter().collect())]))].into_iter().collect())),
+    ];
+    let items = extension_menus(&extensions);
+    let actions = menu_actions(&items, MenuId::EditorContext, &no_context());
+    let one = MenuAction::Command { id: "a.one".into(), title: "One".into(), enabled: true, checked: false, alt: None };
+    assert_eq!(actions, [MenuAction::Submenu { title: "More".into(), actions: vec![one], checked: false }]);
+    assert_eq!(submenu_icons(&extensions), [(MenuId::Api(0), CommandIcon::Codicon("plus".into()))].into());
+}
+
+/// menusExtensionPoint.ts, the `submenus` and `menus` handlers: what they skip is a message of the extension.
+
+fn skipped_menu_contributions_are_extension_messages() {
+    let contributes = Value::Object(vec![("commands".to_string(),Value::Array(vec![Value::Object(vec![("command".to_string(),Value::String("m.run".to_string())),("title".to_string(),Value::String("Run".to_string()))].into_iter().collect())])),("submenus".to_string(),Value::Array(vec![Value::Object(vec![("id".to_string(),Value::String("m.more".to_string())),("label".to_string(),Value::String("More".to_string()))].into_iter().collect()),Value::Object(vec![("id".to_string(),Value::String("m.more".to_string())),("label".to_string(),Value::String("Again".to_string()))].into_iter().collect()),Value::Object(vec![("id".to_string(),Value::String("m.blank".to_string())),("label".to_string(),Value::String("".to_string()))].into_iter().collect()),Value::Object(vec![("id".to_string(),Value::from(1))].into_iter().collect()),Value::String("m.text".to_string())])),("menus".to_string(),Value::Object(vec![("editor/context".to_string(),Value::Array(vec![Value::Object(vec![("submenu".to_string(),Value::String("m.more".to_string()))].into_iter().collect()),Value::Object(vec![("submenu".to_string(),Value::String("m.more".to_string()))].into_iter().collect()),Value::Object(vec![("submenu".to_string(),Value::String("m.unknown".to_string()))].into_iter().collect()),Value::Object(vec![("command".to_string(),Value::String("m.run".to_string())),("alt".to_string(),Value::String("m.run".to_string()))].into_iter().collect())])),("editor/title/context".to_string(),Value::Array(vec![Value::Object(vec![("command".to_string(),Value::String("m.run".to_string())),("group".to_string(),Value::from(1))].into_iter().collect())])),("explorer/context".to_string(),Value::Object(vec![("command".to_string(),Value::String("m.run".to_string()))].into_iter().collect())),("file/newFile".to_string(),Value::Array(vec![Value::Object(vec![("submenu".to_string(),Value::String("m.more".to_string()))].into_iter().collect())])),("editor/content".to_string(),Value::Array(vec![Value::Object(vec![("command".to_string(),Value::String("m.run".to_string()))].into_iter().collect())]))].into_iter().collect()))].into_iter().collect());
+    let (_,diagnostics) = extension_menus_report(&[extension("menu-messages", contributes)]);
+    let messages: Vec<_> = diagnostics.into_iter().map(|d|format!("{:?}: {}",d.severity,d.text)).collect();
+    assert_eq!(
+        messages,
+        [
+            "Info: The `m.more` submenu was already previously registered.",
+            "Warning: `` is not a valid submenu label",
+            "Error: property `id` is mandatory and must be of type `string`",
+            "Error: submenu items must be an object",
+            "Warning: The `m.more` submenu was already contributed to the `editor/context` menu.",
+            "Error: Menu item references a submenu `m.unknown` which is not defined in the 'submenus' section.",
+            "Info: Menu item references the same command as default and alt-command",
+            "Error: property `group` can be omitted or must be of type `string`",
+            "Error: submenu items must be an array",
+            "Error: Menu item references a submenu for a menu which doesn't have submenu support.",
+            "Error: editor/content is a proposed menu identifier. It requires 'package.json#enabledApiProposals: [\"contribEditorContentMenu\"]' and is only available when running out of dev or with the following command line switch: --enable-proposed-api menu-messages",
+        ]
+    );
+}
+
+/// menusExtensionPoint.ts: a `viewContainer/title` item whose `when` does not check the Run and Debug container is
+/// left out with an error; the others stay.
+
+fn view_container_title_items_must_check_the_debug_container() {
+    let mut contributor = extension(
+        "container-title",
+        Value::Object(vec![("commands".to_string(),Value::Array(vec![Value::Object(vec![("command".to_string(),Value::String("c.run".to_string())),("title".to_string(),Value::String("Run".to_string()))].into_iter().collect())])),("menus".to_string(),Value::Object(vec![("viewContainer/title".to_string(),Value::Array(vec![Value::Object(vec![("command".to_string(),Value::String("c.run".to_string())),("when".to_string(),Value::String("viewContainer == workbench.view.explorer".to_string()))].into_iter().collect()),Value::Object(vec![("command".to_string(),Value::String("c.run".to_string())),("group".to_string(),Value::String("navigation".to_string())),("when".to_string(),Value::String("viewContainer == workbench.view.debug".to_string()))].into_iter().collect())]))].into_iter().collect()))].into_iter().collect()),
+    );
+    contributor.description["enabledApiProposals"] = Value::Array(vec![Value::String("contribViewContainerTitle".to_string())]);
+    let (items,diagnostics) = extension_menus_report(&[contributor]);
+    let reached: Vec<_> = items.iter().map(|item| (item.menu, item.group.as_str())).collect();
+    assert_eq!(reached, [(MenuId::ViewContainerTitle, "navigation")]);
+    let messages: Vec<_> = diagnostics.into_iter().map(|d|format!("{:?}: {}",d.severity,d.text)).collect();
+    assert_eq!(messages, ["Error: The `viewContainer/title` menu contribution must check `viewContainer == workbench.view.debug` in its \"when\" clause."]);
+}
+
+/// clipboard.ts and menusExtensionPoint.ts: the github extension's share items fill the Share submenus of the
+/// Explorer and editor context menus; Copy As stays hidden while nothing fills it.
+
+
+/// The activity bar's Manage menu: the reference's items in its groups; Tasks once the host can run tasks.
+
+fn the_manage_menu_lists_the_global_activity_items() {
+    let registry = workbench_menus();
+    let actions = menu_actions(&registry, MenuId::GlobalActivity, &no_context());
+    let without_tasks = ["workbench.action.showCommands", "-", "workbench.action.openSettings", "workbench.view.extensions", "workbench.action.openGlobalKeybindings", "workbench.action.openSnippets", "Themes"];
+    assert_eq!(ids(&actions), without_tasks);
+    let context = HashMap::from([("shellExecutionSupported".to_owned(), Value::from(true)), ("processExecutionSupported".to_owned(), Value::from(true))]);
+    let actions = menu_actions(&registry, MenuId::GlobalActivity, &context);
+    assert_eq!(ids(&actions)[5..7], ["workbench.action.openSnippets", "workbench.action.tasks.openUserTasks"]);
+    // update.ts `appendUpdateMenuItems`: one item of the update state, in its own group; none while disabled.
+    for (state, id) in [("idle", "update.check"), ("checking for updates", "update.checking"), ("available for download", "update.downloadNow"), ("downloading", "update.downloading"), ("downloaded", "update.install"), ("ready", "update.restart")] {
+        let context = HashMap::from([("updateState".to_owned(), state.clone().into())]);
+        assert_eq!(ids(&menu_actions(&registry, MenuId::GlobalActivity, &context))[without_tasks.len()..], ["-", id]);
+    }
+}
+
+/// modernUI.contribution.test.ts: Layout Density follows Themes in the Manage menu while the modern UI is on, and
+/// its options are checked by `window.density.layout`.
+
+fn layout_density_is_in_the_manage_menu_with_the_current_density_checked() {
+    let registry = workbench_menus();
+    let context = HashMap::from([("config.workbench.experimental.modernUI".to_owned(), Value::from(true)), ("config.window.density.layout".to_owned(), Value::String("compact".to_string()))]);
+    assert_eq!(ids(&menu_actions(&registry, MenuId::GlobalActivity, &context)).last(), Some(&"Layout Density"));
+    let options = menu_actions(&registry, MenuId::LayoutDensityMenu, &context);
+    let checked: Vec<_> = options.iter().map(|action| match action {
+        MenuAction::Command { id, checked, .. } => (id.as_str(), *checked),
+        _ => unreachable!(),
+    }).collect();
+    assert_eq!(checked, [("workbench.action.setLayoutDensity.default", false), ("workbench.action.setLayoutDensity.compact", true)]);
+}
+
+
+fn mnemonic_menu_label_drops_mnemonics() {
+    assert_eq!(mnemonic_menu_label("Save A&&ll"), "Save All");
+    assert_eq!(mnemonic_menu_label("Open (&&O)"), "Open ");
+    assert_eq!(mnemonic_menu_label("Open (&&Ж)"), "Open (Ж)");
+    assert_eq!(mnemonic_menu_label("Fish & Chips"), "Fish & Chips");
+}
+
+
+fn refactor_and_source_action_show_for_the_kinds_the_providers_offer() {
+    let registry = workbench_menus();
+    let shown = |supported: &str| {
+        let context: HashMap<String, Value> = [("supportedCodeAction".to_owned(), supported.clone().into()), ("editorHasCodeActionsProvider".to_owned(), Value::from(true))].into();
+        let actions = menu_actions(&registry, MenuId::EditorContext, &context);
+        ids(&actions).into_iter().filter(|id| id.starts_with("editor.action.refactor") || id.starts_with("editor.action.sourceAction")).map(str::to_owned).collect::<Vec<_>>()
+    };
+    assert_eq!(shown(""), Vec::<String>::new());
+    assert_eq!(shown("quickfix refactor.extract source.organizeImports"), ["editor.action.refactor", "editor.action.sourceAction"]);
+    assert_eq!(shown("refactoring"), Vec::<String>::new(), "`\\b` ends the kind");
+}
+
+/// debugToolBar.ts: the toolbar's own items in their order with their `when` and preconditions, and an
+/// extension's `debug/toolBar` item among them; `debug/createConfiguration` needs its API proposal.
+
+fn the_debug_toolbar_and_create_configuration_menus_take_contributed_items() {
+    let contributes = Value::Object(vec![("commands".to_string(),Value::Array(vec![Value::Object(vec![("command".to_string(),Value::String("x.hotReload".to_string())),("title".to_string(),Value::String("Hot Reload".to_string()))].into_iter().collect()),Value::Object(vec![("command".to_string(),Value::String("x.create".to_string())),("title".to_string(),Value::String("Create a Configuration".to_string()))].into_iter().collect())])),("menus".to_string(),Value::Object(vec![("debug/toolBar".to_string(),Value::Array(vec![Value::Object(vec![("command".to_string(),Value::String("x.hotReload".to_string())),("group".to_string(),Value::String("navigation@65".to_string()))].into_iter().collect())])),("debug/createConfiguration".to_string(),Value::Array(vec![Value::Object(vec![("command".to_string(),Value::String("x.create".to_string()))].into_iter().collect())]))].into_iter().collect()))].into_iter().collect());
+    let mut proposed = extension("debug-menus", contributes.clone());
+    proposed.description["enabledApiProposals"] = Value::Array(vec![Value::String("contribDebugCreateConfiguration".to_string())]);
+    let mut registry = workbench_menus();
+    registry.extend(extension_menus(&[proposed]));
+    let stopped = HashMap::from([("debugState".to_string(), Value::String("stopped".to_string())), ("terminateDebuggeeSupported".to_string(), Value::from(true))]);
+    let actions = menu_actions(&registry, MenuId::DebugToolBar, &stopped);
+    assert_eq!(
+        ids(&actions),
+        ["workbench.action.debug.continue", "workbench.action.debug.stepOver", "workbench.action.debug.stepInto", "workbench.action.debug.stepOut", "workbench.action.debug.restart", "x.hotReload", "workbench.action.debug.stop"]
+    );
+    assert!(matches!(&actions[3], MenuAction::Command { enabled: false, .. }), "one frame, no Step Out: {:?}", actions[3]);
+    assert!(matches!(&actions[6], MenuAction::Command { alt: Some((alt, _)), .. } if alt == "workbench.action.debug.disconnect"), "{:?}", actions[6]);
+    assert_eq!(ids(&menu_actions(&registry, MenuId::DebugCreateConfiguration, &no_context())), ["x.create"]);
+    assert!(extension_menus(&[extension("debug-menus-unproposed", contributes)]).iter().all(|item| item.menu != MenuId::DebugCreateConfiguration));
+}
+
+
+
+/// namedLayouts.contribution.ts `NamedLayoutsMenu` and commentsEditorContribution.ts `CommentGlyphContext`: neither
+/// menu is in the reference dump's `nlsKeys`, so their titles resolve by their own keys.
+
+fn named_layout_and_comment_glyph_titles_follow_their_own_keys() {
+    let _pack = crate::nls::test_pack::set(Value::Object(vec![("vs/workbench/contrib/namedLayouts/browser/namedLayouts.contribution".to_string(),Value::Object(vec![("newLayout".to_string(),Value::String("Neues Layout...".to_string())),("renameLayout".to_string(),Value::String("Layout umbenennen...".to_string())),("deleteLayout".to_string(),Value::String("Layout löschen...".to_string()))].into_iter().collect())),("vs/workbench/browser/actions/layoutActions".to_string(),Value::Object(vec![("primary sidebar".to_string(),Value::String("Primäre Seitenleiste".to_string())),("secondarySideBar".to_string(),Value::String("Sekundäre Seitenleiste".to_string())),("panel".to_string(),Value::String("Bereich".to_string())),("customizeLayout".to_string(),Value::String("Layout anpassen...".to_string()))].into_iter().collect())),("vs/workbench/contrib/modernUI/browser/modernUI.contribution".to_string(),Value::Object(vec![("layoutDensity".to_string(),Value::String("Layoutdichte".to_string()))].into_iter().collect())),("vs/workbench/contrib/comments/browser/commentsEditorContribution".to_string(),Value::Object(vec![("comments.collapseAll".to_string(),Value::String("Alle Kommentare einklappen".to_string())),("comments.expandAll".to_string(),Value::String("Alle Kommentare ausklappen".to_string())),("comments.toggleCommenting".to_string(),Value::String("Editor-Kommentierung umschalten".to_string()))].into_iter().collect())),("vs/workbench/contrib/terminal/common/terminalStrings".to_string(),Value::Object(vec![("terminal.new".to_string(),Value::String("Neues Terminal".to_string()))].into_iter().collect())),("vs/workbench/contrib/terminal/browser/terminalMenus".to_string(),Value::Object(vec![("workbench.action.terminal.newWithProfile.short".to_string(),Value::String("Neues Terminal mit Profil...".to_string()))].into_iter().collect()))].into_iter().collect()));
+    let registry = workbench_menus();
+    let context = HashMap::from([
+        ("config.workbench.experimental.modernUI".to_string(), Value::from(true)),
+        ("config.workbench.namedLayouts.enabled".to_string(), Value::from(true)),
+        ("hasNamedLayouts".to_string(), Value::from(true)),
+        ("workspaceHasCommenting".to_string(), Value::from(true)),
+    ]);
+    let command = |menu, id: &str| {
+        menu_actions(&registry, menu, &context)
+            .into_iter()
+            .find_map(|action| match action {
+                MenuAction::Command { id: actual, title, .. } if actual == id => Some(title),
+                _ => None,
+            })
+            .unwrap()
+    };
+    assert_eq!(command(MenuId::NamedLayoutsMenu, "workbench.action.toggleSidebarVisibility"), "Primäre Seitenleiste");
+    assert_eq!(command(MenuId::NamedLayoutsMenu, "workbench.action.toggleAuxiliaryBar"), "Sekundäre Seitenleiste");
+    assert_eq!(command(MenuId::NamedLayoutsMenu, "workbench.action.togglePanel"), "Bereich");
+    assert_eq!(command(MenuId::NamedLayoutsMenu, "workbench.action.newLayout"), "Neues Layout...");
+    assert_eq!(command(MenuId::NamedLayoutsMenu, "workbench.action.renameLayout"), "Layout umbenennen...");
+    assert_eq!(command(MenuId::NamedLayoutsMenu, "workbench.action.customizeLayout"), "Layout anpassen...");
+    assert_eq!(command(MenuId::NamedLayoutsMenu, "workbench.action.deleteLayout"), "Layout löschen...");
+    assert!(menu_actions(&registry, MenuId::NamedLayoutsMenu, &context).iter().any(|action| matches!(action, MenuAction::Submenu { title, .. } if title == "Layoutdichte")));
+    assert_eq!(command(MenuId::CommentGlyphContext, "workbench.action.collapseAllComments"), "Alle Kommentare einklappen");
+    assert_eq!(command(MenuId::CommentGlyphContext, "workbench.action.expandAllComments"), "Alle Kommentare ausklappen");
+    assert_eq!(command(MenuId::CommentGlyphContext, "workbench.action.toggleCommenting"), "Editor-Kommentierung umschalten");
+    assert_eq!(command(MenuId::TerminalTabEmptyAreaContext, "workbench.action.terminal.new"), "Neues Terminal");
+    assert_eq!(command(MenuId::TerminalTabEmptyAreaContext, "workbench.action.terminal.newWithProfile"), "Neues Terminal mit Profil...");
+}
+
+// terminalMenus.ts `TerminalTabEmptyAreaContext`: one Create group, sorted by title.
+
+fn the_terminal_tabs_empty_area_menu_creates_a_terminal() {
+    let registry = workbench_menus();
+    let context = HashMap::<String, Value>::new();
+    let titles: Vec<String> = menu_actions(&registry, MenuId::TerminalTabEmptyAreaContext, &context).into_iter().filter_map(|action| match action {
+        MenuAction::Command { title, .. } => Some(title),
+        _ => None,
+    }).collect();
+    assert_eq!(titles, ["New Terminal", "New Terminal With Profile..."]);
+}
+
+pub fn run(){group_sorting();in_group_sorting_by_title();in_group_sorting_by_title_and_order();in_group_sorting_special_navigation();when_hides_precondition_disables_and_toggled_checks();group_and_item_ordering_with_ties();a_submenu_of_empty_submenus_is_left_out();enablement_toggled_title_and_alt_precondition();submenu_toggle_state_leaves_its_children_unchecked();submenus_without_actions_are_left_out();extension_menu_items();api_menu_keys_reach_their_menus();an_invalid_item_drops_its_menu();editor_content_needs_its_proposal();extension_submenus();skipped_menu_contributions_are_extension_messages();view_container_title_items_must_check_the_debug_container();the_manage_menu_lists_the_global_activity_items();layout_density_is_in_the_manage_menu_with_the_current_density_checked();mnemonic_menu_label_drops_mnemonics();refactor_and_source_action_show_for_the_kinds_the_providers_offer();the_debug_toolbar_and_create_configuration_menus_take_contributed_items();named_layout_and_comment_glyph_titles_follow_their_own_keys();the_terminal_tabs_empty_area_menu_creates_a_terminal();}

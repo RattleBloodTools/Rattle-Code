@@ -1,0 +1,128 @@
+
+    use super::*;
+
+    fn context(pairs: &[(&str, Value)]) -> crate::context_keys::KeyContext {
+        let mut context: crate::context_keys::KeyContext = pairs.iter().map(|(key, value)| (key.to_string(), value.clone())).collect();
+        platform_context(&mut context);
+        context
+    }
+
+    fn walkthrough(id: &str, order: usize, featured: bool, steps: Vec<Step>) -> Walkthrough {
+        Walkthrough { id: id.into(), title: id.into(), description: String::new(), is_featured: featured, next: None, icon: Icon::Codicon("zap"), when: None, page_title: id.into(), order, source: BUILT_IN_SOURCE.into(), steps }
+    }
+
+    fn plain_step(id: &str, description: &str, events: &[&str]) -> Step {
+        Step { id: id.into(), title: id.into(), description: parse_description(description), when: None, completion_events: events.iter().map(|event| event.to_string()).collect(), media: Media::Svg { path: PathBuf::new(), alt_text: String::new() } }
+    }
+
+    
+    fn parses_linked_text() {
+        assert_eq!(parse_linked_text("[Open](command:a.b?%5B1%5D)"), vec![Node::Link { label: "Open".into(), href: "command:a.b?%5B1%5D".into(), title: None }]);
+        assert_eq!(
+            parse_linked_text("a [x](https://e.com \"T\") b [y](ftp://no)"),
+            vec![Node::Text("a ".into()), Node::Link { label: "x".into(), href: "https://e.com".into(), title: Some("T".into()) }, Node::Text(" b [y](ftp://no)".into())]
+        );
+        assert_eq!(parse_description("one\n\ntwo").len(), 2);
+    }
+
+    
+    fn derives_completion_events_from_buttons() {
+        let step = plain_step("s", "text [inline](command:not.a.button)\n[Button](command:toSide:workbench.action.openSettings?%5B%5D)\n[Site](https://example.com)", &[]);
+        assert_eq!(completion_events(&step), ["onCommand:workbench.action.openSettings", "onLink:https://example.com"]);
+        assert_eq!(completion_events(&plain_step("s", "no links", &[])), ["stepSelected:s"]);
+        let declared = plain_step("s", "[B](command:x)", &["onCommand:toSide:a.b", "extensionInstalled:Pub.Ext", "onContext:git.state == initialized", "bogus:x"]);
+        assert_eq!(completion_events(&declared), ["onCommand:a.b", "extensionInstalled:pub.ext", "onContext:git.state == 'initialized'"]);
+    }
+
+    
+    fn progresses_by_event_once_per_session() {
+        let mut service = Walkthroughs::load(Some(r#"{"old":{"done":true}}"#), None);
+        let steps = vec![plain_step("a", "[Run](command:x.run)", &[]), plain_step("b", "", &["onContext:ready", "onSettingChanged:editor.fontSize"])];
+        service.register(walkthrough("w", 1, false, steps), &context(&[("ready", Value::from(true))]));
+        assert!(service.is_done("old"));
+        assert_eq!(service.progress_by_event("onCommand:x.run"), ["a"]);
+        service.deprogress_step("a");
+        assert!(service.progress_by_event("onCommand:x.run").is_empty(), "an event counts once per session");
+        // The context already held at registration: the event is spent.
+        assert!(service.progress_by_event("onContext:ready").is_empty());
+        assert_eq!(service.listened("onSettingChanged"), ["editor.fontSize"]);
+        assert_eq!(service.progress_by_event("onSettingChanged:editor.fontSize"), ["b"]);
+        assert_eq!(crate::json_value::parse_strict(&service.progress_json()).unwrap(), Value::Object(vec![("old".to_string(),Value::Object(vec![("done".to_string(),Value::from(true))].into_iter().collect())),("b".to_string(),Value::Object(vec![("done".to_string(),Value::from(true))].into_iter().collect()))].into_iter().collect()));
+        let (done, total) = service.stats(service.get("w").unwrap(), &context(&[]));
+        assert_eq!((done, total), (1, 2));
+    }
+
+    
+    fn ranks_walkthroughs() {
+        let now = 100. * DAY_MS;
+        let mut service = Walkthroughs::default();
+        let built_ins = built_in(Path::new("/app"));
+        for walkthrough in built_ins {
+            service.register(walkthrough, &context(&[]));
+        }
+        let extension = walkthrough("pub.ext#tour", 0, false, vec![plain_step("pub.ext#tour#one", "", &[])]);
+        assert!(service.note_seen(&extension, now - DAY_MS));
+        service.register(extension, &context(&[]));
+        // Setup 4 + 7 featured; the extension 0 + 3 new + 2 new items (raw step ids stored) + 4 * 6/7 recency; Beginner 2.
+        let ids = |list: Vec<&Walkthrough>| list.iter().map(|walkthrough| walkthrough.id.clone()).collect::<Vec<_>>();
+        let (shown, count) = service.ranked(&[], now, &context(&[]), 5);
+        assert_eq!(ids(shown), ["Setup", "pub.ext#tour", "Beginner"]);
+        assert_eq!(count, 3);
+        let (shown, _) = service.ranked(&["Setup".into()], now, &context(&[("accessibilityModeEnabled", Value::from(true))]), 5);
+        assert_eq!(ids(shown), ["SetupAccessibility", "pub.ext#tour", "Beginner"]);
+        service.mark_opened("pub.ext#tour");
+        let (new_entry, new_items, recency_bonus) = service.freshness(service.get("pub.ext#tour").unwrap(), now);
+        assert_eq!((new_entry, new_items), (false, false));
+        assert!((recency_bonus - 6. / 7.).abs() < 1e-9);
+        let stored = Walkthroughs::load(None, Some(&service.metadata_json()));
+        assert_eq!(stored.metadata, service.metadata);
+    }
+
+    
+    fn localized_welcome_preserves_start_and_walkthrough_commands() {
+        let _pack = crate::nls::test_pack::set(Value::Object(vec![("vs/workbench/contrib/welcomeGettingStarted/common/gettingStartedContent".to_string(),Value::Object(vec![("gettingStarted.newFile.title".to_string(),Value::String("Nowy plik...".to_string())),("gettingStarted.pickColor.description.interpolated".to_string(),Value::String("{0}\nWybierz motyw.".to_string())),("titleID".to_string(),Value::String("Przeglądaj motywy".to_string()))].into_iter().collect()))].into_iter().collect()));
+        assert_eq!((START_ENTRIES[0].title)(), "Nowy plik...");
+        assert_eq!(START_ENTRIES[0].command, "command:welcome.showNewFileEntries");
+        let entries = built_in(Path::new(""));
+        assert_eq!(as_button(&entries[0].steps[0].description[0]), Some(("Przeglądaj motywy", "command:workbench.action.selectTheme", None)));
+    }
+
+    
+    fn filters_start_entries_and_steps_by_when() {
+        let shown = |context: &crate::context_keys::KeyContext| START_ENTRIES.iter().filter(|entry| when_holds(entry.when, context)).map(|entry| entry.id).collect::<Vec<_>>();
+        let open: &[&str] = if false { &["topLevelOpenMac"] } else { &["topLevelOpenFile", "topLevelOpenFolder"] };
+        assert_eq!(shown(&context(&[("config.git.enabled", Value::from(true))])), [&["welcome.showNewFileEntries"], open, &["topLevelGitClone"]].concat());
+        assert_eq!(shown(&context(&[("config.git.enabled", Value::from(true)), ("git.missing", Value::from(true)), ("workbenchState", Value::String("workspace".to_string()))])), [&["welcome.showNewFileEntries"], open].concat());
+        let beginner = &built_in(Path::new("/app"))[2];
+        let steps = |context: &crate::context_keys::KeyContext| beginner.steps.iter().filter(|step| when_holds(step.when.as_deref(), context)).map(|step| step.id.as_str()).collect::<Vec<_>>();
+        let empty_window = context(&[("config.git.enabled", Value::from(true)), ("workspaceFolderCount", Value::from(0)), ("isWorkspaceTrusted", Value::from(false))]);
+        assert_eq!(steps(&empty_window), ["extensions", "terminal", "scmClone", "shortcuts", "workspaceTrust"]);
+    }
+
+    
+    fn decides_the_startup_editor() {
+        assert_eq!(startup_editor("welcomePage", false, None, false, true, false), Some(StartupEditor::WelcomePage));
+        assert_eq!(startup_editor("welcomePage", false, None, true, true, false), None);
+        assert_eq!(startup_editor("welcomePage", false, None, false, true, true), None);
+        assert_eq!(startup_editor("welcomePageInEmptyWorkbench", true, None, false, false, false), None);
+        assert_eq!(startup_editor("welcomePageInEmptyWorkbench", true, None, false, true, false), Some(StartupEditor::WelcomePage));
+        assert_eq!(startup_editor("none", true, None, false, true, false), None);
+        // `workbench.welcome.enabled` decides while `workbench.startupEditor` is not set by the user.
+        assert_eq!(startup_editor("welcomePage", false, Some(&Value::from(false)), false, true, false), None);
+        assert_eq!(startup_editor("readme", true, Some(&Value::from(false)), false, false, false), Some(StartupEditor::Readme));
+    }
+
+    
+    fn reads_extension_walkthroughs() {
+        let manifest = Value::Object(vec![("displayName".to_string(),Value::String("Ext".to_string())),("contributes".to_string(),Value::Object(vec![("walkthroughs".to_string(),Value::Array(vec![Value::Object(vec![("id".to_string(),Value::String("tour".to_string())),("title".to_string(),Value::String("Tour".to_string())),("description".to_string(),Value::String("D".to_string())),("steps".to_string(),Value::Array(vec![Value::Object(vec![("id".to_string(),Value::String("one".to_string())),("title".to_string(),Value::String("One".to_string())),("description".to_string(),Value::String("[Go](command:ext.go)".to_string())),("media".to_string(),Value::Object(vec![("image".to_string(),Value::Object(vec![("light".to_string(),Value::String("l.png".to_string())),("dark".to_string(),Value::String("d.png".to_string())),("hc".to_string(),Value::String("h.png".to_string()))].into_iter().collect())),("altText".to_string(),Value::String("A".to_string()))].into_iter().collect()))].into_iter().collect()),Value::Object(vec![("id".to_string(),Value::String("two".to_string())),("title".to_string(),Value::String("Two".to_string())),("description".to_string(),Value::String("".to_string())),("media".to_string(),Value::Object(vec![("markdown".to_string(),Value::String("docs/two.md".to_string()))].into_iter().collect()))].into_iter().collect()),Value::Object(vec![("id".to_string(),Value::String("bad".to_string())),("title".to_string(),Value::String("Bad".to_string())),("description".to_string(),Value::String("".to_string()))].into_iter().collect())]))].into_iter().collect())]))].into_iter().collect()))].into_iter().collect());
+        let walkthroughs = from_extension("pub.ext", Path::new("/ext"), &manifest);
+        assert_eq!(walkthroughs[0].id, "pub.ext#tour");
+        assert_eq!(walkthroughs[0].source, "Ext");
+        let ids: Vec<&str> = walkthroughs[0].steps.iter().map(|step| step.id.as_str()).collect();
+        assert_eq!(ids, ["pub.ext#tour#one", "pub.ext#tour#two"]);
+        let media = |name: &str| Path::new("/ext").join(name).to_string_lossy().into_owned();
+        assert_eq!(walkthroughs[0].steps[0].media, Media::Image { paths: ThemePaths { dark: media("d.png"), light: media("l.png"), hc_dark: media("h.png"), hc_light: media("l.png") }, alt_text: "A".into() });
+        assert_eq!(walkthroughs[0].steps[1].media, Media::Markdown { path: "/ext/docs/two.md".into(), module: None, base: "/ext/docs".into(), root: "/ext".into() });
+    }
+
+pub fn run(){parses_linked_text();derives_completion_events_from_buttons();progresses_by_event_once_per_session();ranks_walkthroughs();localized_welcome_preserves_start_and_walkthrough_commands();filters_start_entries_and_steps_by_when();decides_the_startup_editor();reads_extension_walkthroughs();}

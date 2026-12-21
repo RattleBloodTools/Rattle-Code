@@ -1,0 +1,998 @@
+
+
+use super::*;
+
+fn yes(pattern: &str, path: &str, ignore_case: bool) {
+    assert!(match_pattern(pattern, path, Options { ignore_case, ..Options::default() }), "{pattern} should match {path}");
+}
+
+fn no(pattern: &str, path: &str, ignore_case: bool) {
+    assert!(!match_pattern(pattern, path, Options { ignore_case, ..Options::default() }), "{pattern} should not match {path}");
+}
+
+fn simple() {
+    let mut p = "node_modules";
+    yes(p, "node_modules", false);
+    no(p, "node_module", false);
+    no(p, "/node_modules", false);
+    no(p, "test/node_modules", false);
+    p = "test.txt";
+    yes(p, "test.txt", false);
+    no(p, "test?txt", false);
+    no(p, "/text.txt", false);
+    no(p, "test/test.txt", false);
+    p = "test(.txt";
+    yes(p, "test(.txt", false);
+    no(p, "test?txt", false);
+    p = "qunit";
+    yes(p, "qunit", false);
+    no(p, "qunit.css", false);
+    no(p, "test/qunit", false);
+    p = "/DNXConsoleApp/**/*.cs";
+    yes(p, "/DNXConsoleApp/Program.cs", false);
+    yes(p, "/DNXConsoleApp/foo/Program.cs", false);
+    p = "C:/DNXConsoleApp/**/*.cs";
+    yes(p, "C:\\DNXConsoleApp\\Program.cs", false);
+    yes(p, "C:\\DNXConsoleApp\\foo\\Program.cs", false);
+    p = "*";
+    yes(p, "", false);
+}
+
+fn dot_hidden() {
+    let mut p = ".*";
+    yes(p, ".git", false);
+    yes(p, ".hidden.txt", false);
+    no(p, "git", false);
+    no(p, "hidden.txt", false);
+    no(p, "path/.git", false);
+    no(p, "path/.hidden.txt", false);
+    p = "**/.*";
+    yes(p, ".git", false);
+    yes(p, "/.git", false);
+    yes(p, ".hidden.txt", false);
+    no(p, "git", false);
+    no(p, "hidden.txt", false);
+    yes(p, "path/.git", false);
+    yes(p, "path/.hidden.txt", false);
+    yes(p, "/path/.git", false);
+    yes(p, "/path/.hidden.txt", false);
+    no(p, "path/git", false);
+    no(p, "pat.h/hidden.txt", false);
+    p = "._*";
+    yes(p, "._git", false);
+    yes(p, "._hidden.txt", false);
+    no(p, "git", false);
+    no(p, "hidden.txt", false);
+    no(p, "path/._git", false);
+    no(p, "path/._hidden.txt", false);
+    p = "**/._*";
+    yes(p, "._git", false);
+    yes(p, "._hidden.txt", false);
+    no(p, "git", false);
+    no(p, "hidden._txt", false);
+    yes(p, "path/._git", false);
+    yes(p, "path/._hidden.txt", false);
+    yes(p, "/path/._git", false);
+    yes(p, "/path/._hidden.txt", false);
+    no(p, "path/git", false);
+    no(p, "pat.h/hidden._txt", false);
+}
+
+fn file_pattern() {
+    let mut p = "*.js";
+    yes(p, "foo.js", false);
+    no(p, "folder/foo.js", false);
+    no(p, "/node_modules/foo.js", false);
+    no(p, "foo.jss", false);
+    no(p, "some.js/test", false);
+    p = "html.*";
+    yes(p, "html.js", false);
+    yes(p, "html.txt", false);
+    no(p, "htm.txt", false);
+    p = "*.*";
+    yes(p, "html.js", false);
+    yes(p, "html.txt", false);
+    yes(p, "htm.txt", false);
+    no(p, "folder/foo.js", false);
+    no(p, "/node_modules/foo.js", false);
+    p = "node_modules/test/*.js";
+    yes(p, "node_modules/test/foo.js", false);
+    no(p, "folder/foo.js", false);
+    no(p, "/node_module/test/foo.js", false);
+    no(p, "foo.jss", false);
+    no(p, "some.js/test", false);
+}
+
+fn star() {
+    let mut p = "node*modules";
+    yes(p, "node_modules", false);
+    yes(p, "node_super_modules", false);
+    no(p, "node_module", false);
+    no(p, "/node_modules", false);
+    no(p, "test/node_modules", false);
+    p = "*";
+    yes(p, "html.js", false);
+    yes(p, "html.txt", false);
+    yes(p, "htm.txt", false);
+    no(p, "folder/foo.js", false);
+    no(p, "/node_modules/foo.js", false);
+}
+
+fn file_folder_match() {
+    let p = "**/node_modules/**";
+    yes(p, "node_modules", false);
+    yes(p, "node_modules/", false);
+    yes(p, "a/node_modules", false);
+    yes(p, "a/node_modules/", false);
+    yes(p, "node_modules/foo", false);
+    yes(p, "foo/node_modules/foo/bar", false);
+    yes(p, "/node_modules", false);
+    yes(p, "/node_modules/", false);
+    yes(p, "/a/node_modules", false);
+    yes(p, "/a/node_modules/", false);
+    yes(p, "/node_modules/foo", false);
+    yes(p, "/foo/node_modules/foo/bar", false);
+}
+
+fn questionmark() {
+    let mut p = "node?modules";
+    yes(p, "node_modules", false);
+    no(p, "node_super_modules", false);
+    no(p, "node_module", false);
+    no(p, "/node_modules", false);
+    no(p, "test/node_modules", false);
+    p = "?";
+    yes(p, "h", false);
+    no(p, "html.txt", false);
+    no(p, "htm.txt", false);
+    no(p, "folder/foo.js", false);
+    no(p, "/node_modules/foo.js", false);
+}
+
+fn globstar() {
+    let mut p = "**/*.js";
+    yes(p, "foo.js", false);
+    yes(p, "/foo.js", false);
+    yes(p, "folder/foo.js", false);
+    yes(p, "/node_modules/foo.js", false);
+    no(p, "foo.jss", false);
+    no(p, "some.js/test", false);
+    no(p, "/some.js/test", false);
+    no(p, "\\some.js\\test", false);
+    p = "**/project.json";
+    yes(p, "project.json", false);
+    yes(p, "/project.json", false);
+    yes(p, "some/folder/project.json", false);
+    yes(p, "/some/folder/project.json", false);
+    no(p, "some/folder/file_project.json", false);
+    no(p, "some/folder/fileproject.json", false);
+    no(p, "some/rrproject.json", false);
+    no(p, "some\\rrproject.json", false);
+    p = "test/**";
+    yes(p, "test", false);
+    yes(p, "test/foo", false);
+    yes(p, "test/foo/", false);
+    yes(p, "test/foo.js", false);
+    yes(p, "test/other/foo.js", false);
+    no(p, "est/other/foo.js", false);
+    p = "**";
+    yes(p, "/", false);
+    yes(p, "foo.js", false);
+    yes(p, "folder/foo.js", false);
+    yes(p, "folder/foo/", false);
+    yes(p, "/node_modules/foo.js", false);
+    yes(p, "foo.jss", false);
+    yes(p, "some.js/test", false);
+    p = "test/**/*.js";
+    yes(p, "test/foo.js", false);
+    yes(p, "test/other/foo.js", false);
+    yes(p, "test/other/more/foo.js", false);
+    no(p, "test/foo.ts", false);
+    no(p, "test/other/foo.ts", false);
+    no(p, "test/other/more/foo.ts", false);
+    p = "**/**/*.js";
+    yes(p, "foo.js", false);
+    yes(p, "/foo.js", false);
+    yes(p, "folder/foo.js", false);
+    yes(p, "/node_modules/foo.js", false);
+    no(p, "foo.jss", false);
+    no(p, "some.js/test", false);
+    p = "**/node_modules/**/*.js";
+    no(p, "foo.js", false);
+    no(p, "folder/foo.js", false);
+    yes(p, "node_modules/foo.js", false);
+    yes(p, "/node_modules/foo.js", false);
+    yes(p, "node_modules/some/folder/foo.js", false);
+    yes(p, "/node_modules/some/folder/foo.js", false);
+    no(p, "node_modules/some/folder/foo.ts", false);
+    no(p, "foo.jss", false);
+    no(p, "some.js/test", false);
+    p = "{**/node_modules/**,**/.git/**,**/bower_components/**}";
+    yes(p, "node_modules", false);
+    yes(p, "/node_modules", false);
+    yes(p, "/node_modules/more", false);
+    yes(p, "some/test/node_modules", false);
+    yes(p, "some\\test\\node_modules", false);
+    yes(p, "/some/test/node_modules", false);
+    yes(p, "\\some\\test\\node_modules", false);
+    yes(p, "C:\\\\some\\test\\node_modules", false);
+    yes(p, "C:\\\\some\\test\\node_modules\\more", false);
+    yes(p, "bower_components", false);
+    yes(p, "bower_components/more", false);
+    yes(p, "/bower_components", false);
+    yes(p, "some/test/bower_components", false);
+    yes(p, "some\\test\\bower_components", false);
+    yes(p, "/some/test/bower_components", false);
+    yes(p, "\\some\\test\\bower_components", false);
+    yes(p, "C:\\\\some\\test\\bower_components", false);
+    yes(p, "C:\\\\some\\test\\bower_components\\more", false);
+    yes(p, ".git", false);
+    yes(p, "/.git", false);
+    yes(p, "some/test/.git", false);
+    yes(p, "some\\test\\.git", false);
+    yes(p, "/some/test/.git", false);
+    yes(p, "\\some\\test\\.git", false);
+    yes(p, "C:\\\\some\\test\\.git", false);
+    no(p, "tempting", false);
+    no(p, "/tempting", false);
+    no(p, "some/test/tempting", false);
+    no(p, "some\\test\\tempting", false);
+    no(p, "/some/test/tempting", false);
+    no(p, "\\some\\test\\tempting", false);
+    no(p, "C:\\\\some\\test\\tempting", false);
+    p = "{**/package.json,**/project.json}";
+    yes(p, "package.json", false);
+    yes(p, "/package.json", false);
+    no(p, "xpackage.json", false);
+    no(p, "/xpackage.json", false);
+}
+
+fn issue_41724() {
+    let mut p = "some/**/*.js";
+    yes(p, "some/foo.js", false);
+    yes(p, "some/folder/foo.js", false);
+    no(p, "something/foo.js", false);
+    no(p, "something/folder/foo.js", false);
+    p = "some/**/*";
+    yes(p, "some/foo.js", false);
+    yes(p, "some/folder/foo.js", false);
+    no(p, "something/foo.js", false);
+    no(p, "something/folder/foo.js", false);
+}
+
+fn brace_expansion() {
+    let mut p = "*.{html,js}";
+    yes(p, "foo.js", false);
+    yes(p, "foo.html", false);
+    no(p, "folder/foo.js", false);
+    no(p, "/node_modules/foo.js", false);
+    no(p, "foo.jss", false);
+    no(p, "some.js/test", false);
+    p = "*.{html}";
+    yes(p, "foo.html", false);
+    no(p, "foo.js", false);
+    no(p, "folder/foo.js", false);
+    no(p, "/node_modules/foo.js", false);
+    no(p, "foo.jss", false);
+    no(p, "some.js/test", false);
+    p = "{node_modules,testing}";
+    yes(p, "node_modules", false);
+    yes(p, "testing", false);
+    no(p, "node_module", false);
+    no(p, "dtesting", false);
+    p = "**/{foo,bar}";
+    yes(p, "foo", false);
+    yes(p, "bar", false);
+    yes(p, "test/foo", false);
+    yes(p, "test/bar", false);
+    yes(p, "other/more/foo", false);
+    yes(p, "other/more/bar", false);
+    yes(p, "/foo", false);
+    yes(p, "/bar", false);
+    yes(p, "/test/foo", false);
+    yes(p, "/test/bar", false);
+    yes(p, "/other/more/foo", false);
+    yes(p, "/other/more/bar", false);
+    p = "{foo,bar}/**";
+    yes(p, "foo", false);
+    yes(p, "bar", false);
+    yes(p, "bar/", false);
+    yes(p, "foo/test", false);
+    yes(p, "bar/test", false);
+    yes(p, "bar/test/", false);
+    yes(p, "foo/other/more", false);
+    yes(p, "bar/other/more", false);
+    yes(p, "bar/other/more/", false);
+    p = "{**/*.d.ts,**/*.js}";
+    yes(p, "foo.js", false);
+    yes(p, "testing/foo.js", false);
+    yes(p, "testing\\foo.js", false);
+    yes(p, "/testing/foo.js", false);
+    yes(p, "\\testing\\foo.js", false);
+    yes(p, "C:\\testing\\foo.js", false);
+    yes(p, "foo.d.ts", false);
+    yes(p, "testing/foo.d.ts", false);
+    yes(p, "testing\\foo.d.ts", false);
+    yes(p, "/testing/foo.d.ts", false);
+    yes(p, "\\testing\\foo.d.ts", false);
+    yes(p, "C:\\testing\\foo.d.ts", false);
+    no(p, "foo.d", false);
+    no(p, "testing/foo.d", false);
+    no(p, "testing\\foo.d", false);
+    no(p, "/testing/foo.d", false);
+    no(p, "\\testing\\foo.d", false);
+    no(p, "C:\\testing\\foo.d", false);
+    p = "{**/*.d.ts,**/*.js,path/simple.jgs}";
+    yes(p, "foo.js", false);
+    yes(p, "testing/foo.js", false);
+    yes(p, "testing\\foo.js", false);
+    yes(p, "/testing/foo.js", false);
+    yes(p, "path/simple.jgs", false);
+    no(p, "/path/simple.jgs", false);
+    yes(p, "\\testing\\foo.js", false);
+    yes(p, "C:\\testing\\foo.js", false);
+    p = "{**/*.d.ts,**/*.js,foo.[0-9]}";
+    yes(p, "foo.5", false);
+    yes(p, "foo.8", false);
+    no(p, "bar.5", false);
+    no(p, "foo.f", false);
+    yes(p, "foo.js", false);
+    p = "prefix/{**/*.d.ts,**/*.js,foo.[0-9]}";
+    yes(p, "prefix/foo.5", false);
+    yes(p, "prefix/foo.8", false);
+    no(p, "prefix/bar.5", false);
+    no(p, "prefix/foo.f", false);
+    yes(p, "prefix/foo.js", false);
+}
+
+fn brackets() {
+    let mut p = "foo.[0-9]";
+    yes(p, "foo.5", false);
+    yes(p, "foo.8", false);
+    no(p, "bar.5", false);
+    no(p, "foo.f", false);
+    p = "foo.[^0-9]";
+    no(p, "foo.5", false);
+    no(p, "foo.8", false);
+    no(p, "bar.5", false);
+    yes(p, "foo.f", false);
+    p = "foo.[!0-9]";
+    no(p, "foo.5", false);
+    no(p, "foo.8", false);
+    no(p, "bar.5", false);
+    yes(p, "foo.f", false);
+    p = "foo.[0!^*?]";
+    no(p, "foo.5", false);
+    no(p, "foo.8", false);
+    yes(p, "foo.0", false);
+    yes(p, "foo.!", false);
+    yes(p, "foo.^", false);
+    yes(p, "foo.*", false);
+    yes(p, "foo.?", false);
+    p = "foo[/]bar";
+    no(p, "foo/bar", false);
+    p = "foo.[[]";
+    yes(p, "foo.[", false);
+    p = "foo.[]]";
+    yes(p, "foo.]", false);
+    p = "foo.[][!]";
+    yes(p, "foo.]", false);
+    yes(p, "foo.[", false);
+    yes(p, "foo.!", false);
+    p = "foo.[]-]";
+    yes(p, "foo.]", false);
+    yes(p, "foo.-", false);
+}
+
+fn full_path() {
+    yes("testing/this/foo.txt", "testing/this/foo.txt", false);
+}
+
+fn ending_path() {
+    yes("**/testing/this/foo.txt", "some/path/testing/this/foo.txt", false);
+}
+
+fn prefix_agnostic() {
+    let mut p = "**/*.js";
+    yes(p, "foo.js", false);
+    yes(p, "/foo.js", false);
+    yes(p, "\\foo.js", false);
+    yes(p, "testing/foo.js", false);
+    yes(p, "testing\\foo.js", false);
+    yes(p, "/testing/foo.js", false);
+    yes(p, "\\testing\\foo.js", false);
+    yes(p, "C:\\testing\\foo.js", false);
+    no(p, "foo.ts", false);
+    no(p, "testing/foo.ts", false);
+    no(p, "testing\\foo.ts", false);
+    no(p, "/testing/foo.ts", false);
+    no(p, "\\testing\\foo.ts", false);
+    no(p, "C:\\testing\\foo.ts", false);
+    no(p, "foo.js.txt", false);
+    no(p, "testing/foo.js.txt", false);
+    no(p, "testing\\foo.js.txt", false);
+    no(p, "/testing/foo.js.txt", false);
+    no(p, "\\testing\\foo.js.txt", false);
+    no(p, "C:\\testing\\foo.js.txt", false);
+    no(p, "testing.js/foo", false);
+    no(p, "testing.js\\foo", false);
+    no(p, "/testing.js/foo", false);
+    no(p, "\\testing.js\\foo", false);
+    no(p, "C:\\testing.js\\foo", false);
+    p = "**/foo.js";
+    yes(p, "foo.js", false);
+    yes(p, "/foo.js", false);
+    yes(p, "\\foo.js", false);
+    yes(p, "testing/foo.js", false);
+    yes(p, "testing\\foo.js", false);
+    yes(p, "/testing/foo.js", false);
+    yes(p, "\\testing\\foo.js", false);
+    yes(p, "C:\\testing\\foo.js", false);
+}
+
+fn invalid_glob() {
+    let p = "**/*(.js";
+    no(p, "foo.js", false);
+}
+
+fn expr(value: Value) -> crate::json_value::Map {
+    value.as_object().expect("an object").clone()
+}
+
+fn parsed(value: Value) -> Glob {
+    parse_expression(&expr(value), Options::default())
+}
+
+fn trimmed(value: Value) -> Glob {
+    parse_expression(&expr(value), Options { trim_for_exclusions: true, ..Options::default() })
+}
+
+fn pattern(pattern: &str, path: &str, basename: Option<&str>) -> bool {
+    parse(pattern, Options::default()).matches(path, basename, None).is_some()
+}
+
+fn trimmed_pattern(pattern: &str, path: &str, basename: Option<&str>) -> bool {
+    parse(pattern, Options { trim_for_exclusions: true, ..Options::default() }).matches(path, basename, None).is_some()
+}
+
+fn siblings(names: &'static [&'static str]) -> impl Fn(&str) -> bool {
+    move |name| names.contains(&name)
+}
+
+fn expression_support_single() {
+    let has_sibling = siblings(&["test.html", "test.txt", "test.ts", "test.js"]);
+    let expression = parsed(crate::json_value::Value::Object(vec![("**/*.js".to_owned(), crate::json_value::Value::Object(vec![("when".to_owned(), crate::json_value::Value::from(("$(basename).ts").clone()))].into_iter().collect()))].into_iter().collect()));
+    assert_eq!(expression.matches("test.js", None, Some(&has_sibling)), Some("**/*.js"));
+    assert_eq!(expression.matches("test.js", None, Some(&|_| false)), None);
+    assert_eq!(expression.matches("test.js", None, Some(&|name| name == "te.ts")), None);
+    assert_eq!(expression.matches("test.js", None, None), None);
+    assert_eq!(parsed(crate::json_value::Value::Object(vec![("**/*.js".to_owned(), crate::json_value::Value::Object(vec![("when".to_owned(), crate::json_value::Value::from(("").clone()))].into_iter().collect()))].into_iter().collect())).matches("test.js", None, Some(&has_sibling)), None);
+    assert_eq!(parsed(crate::json_value::Value::Object(vec![("**/*.js".to_owned(), crate::json_value::Value::Object(crate::json_value::Map::new()))].into_iter().collect())).matches("test.js", None, Some(&has_sibling)), Some("**/*.js"));
+    assert_eq!(parsed(crate::json_value::Value::Object(crate::json_value::Map::new())).matches("test.js", None, Some(&has_sibling)), None);
+}
+
+fn expression_support_multiple() {
+    let has_sibling = siblings(&["test.html", "test.txt", "test.ts", "test.js"]);
+    let expression = parsed(crate::json_value::Value::Object(vec![("**/*.js".to_owned(), crate::json_value::Value::Object(vec![("when".to_owned(), crate::json_value::Value::from(("$(basename).ts").clone()))].into_iter().collect())), ("**/*.as".to_owned(), crate::json_value::Value::from((true).clone())), ("**/*.foo".to_owned(), crate::json_value::Value::from((false).clone())), ("**/*.bananas".to_owned(), crate::json_value::Value::Object(vec![("bananas".to_owned(), crate::json_value::Value::from((true).clone()))].into_iter().collect()))].into_iter().collect()));
+    assert_eq!(expression.matches("test.js", None, Some(&has_sibling)), Some("**/*.js"));
+    assert_eq!(expression.matches("test.as", None, Some(&has_sibling)), Some("**/*.as"));
+    assert_eq!(expression.matches("test.bananas", None, Some(&has_sibling)), Some("**/*.bananas"));
+    assert_eq!(expression.matches("test.bananas", None, None), Some("**/*.bananas"));
+    assert_eq!(expression.matches("test.foo", None, Some(&has_sibling)), None);
+}
+
+fn split_glob_aware_skips_braces_and_brackets() {
+    assert_eq!(split_glob_aware("foo,bar", ','), ["foo", "bar"]);
+    assert_eq!(split_glob_aware("foo", ','), ["foo"]);
+    assert_eq!(split_glob_aware("{foo,bar}", ','), ["{foo,bar}"]);
+    assert_eq!(split_glob_aware("foo,bar,{foo,bar}", ','), ["foo", "bar", "{foo,bar}"]);
+    assert_eq!(split_glob_aware("{foo,bar},foo,bar,{foo,bar}", ','), ["{foo,bar}", "foo", "bar", "{foo,bar}"]);
+    assert_eq!(split_glob_aware("[foo,bar]", ','), ["[foo,bar]"]);
+    assert_eq!(split_glob_aware("foo,bar,[foo,bar]", ','), ["foo", "bar", "[foo,bar]"]);
+    assert_eq!(split_glob_aware("[foo,bar],foo,bar,[foo,bar]", ','), ["[foo,bar]", "foo", "bar", "[foo,bar]"]);
+}
+
+fn expressions_with_disabled_empty_and_two_globs() {
+    assert_eq!(parsed(crate::json_value::Value::Object(vec![("**/*.js".to_owned(), crate::json_value::Value::from((false).clone()))].into_iter().collect())).matches("foo.js", None, None), None);
+    let two = parsed(crate::json_value::Value::Object(vec![("**/*.j?".to_owned(), crate::json_value::Value::from((true).clone())), ("**/*.t?".to_owned(), crate::json_value::Value::from((true).clone()))].into_iter().collect()));
+    assert_eq!(two.matches("foo.js", None, None), Some("**/*.j?"));
+    assert_eq!(two.matches("foo.as", None, None), None);
+    assert_eq!(parsed(crate::json_value::Value::Object(vec![("".to_owned(), crate::json_value::Value::from((true).clone()))].into_iter().collect())).matches("foo.js", None, None), None);
+    assert_eq!(parsed(crate::json_value::Value::Object(vec![("**/*.js".to_owned(), crate::json_value::Value::from((0).clone()))].into_iter().collect())).matches("foo.js", None, None), Some("**/*.js"));
+}
+
+fn expression_with_non_trivia_glob_issue_144458() {
+    for path in ["foo/barp", "foo/bar/ap", "ap", "foo/barp1", "foo/bar/ap1", "ap1", "/foo/barp", "/foo/bar/ap", "/ap", "/foo/barp1", "/foo/bar/ap1", "/ap1"] {
+        assert!(!match_pattern("**/p*", path, Options::default()), "{path}");
+    }
+    for path in ["foo/pbar", "/foo/pbar", "foo/bar/pa", "/p"] {
+        assert!(match_pattern("**/p*", path, Options::default()), "{path}");
+    }
+}
+
+fn expression_with_basename_globs() {
+    let two = parsed(crate::json_value::Value::Object(vec![("**/bar".to_owned(), crate::json_value::Value::from((true).clone())), ("**/baz".to_owned(), crate::json_value::Value::from((true).clone()))].into_iter().collect()));
+    assert_eq!(two.matches("bar", None, None), Some("**/bar"));
+    assert_eq!(two.matches("foo", None, None), None);
+    assert_eq!(two.matches("foo/bar", None, None), Some("**/bar"));
+    assert_eq!(two.matches("foo\\bar", None, None), Some("**/bar"));
+    assert_eq!(two.matches("foo/foo", None, None), None);
+
+    let ignore_case = Options { ignore_case: true, ..Options::default() };
+    let upper = parse_expression(&expr(crate::json_value::Value::Object(vec![("**/BAR".to_owned(), crate::json_value::Value::from((true).clone())), ("**/BAZ".to_owned(), crate::json_value::Value::from((true).clone()))].into_iter().collect())), ignore_case);
+    assert_eq!(upper.matches("bar", None, None), Some("**/BAR"));
+    assert_eq!(upper.matches("baz", None, None), Some("**/BAZ"));
+    assert_eq!(upper.matches("src/bar", None, None), Some("**/BAR"));
+    assert_eq!(upper.matches("BaR", None, None), Some("**/BAR"));
+    assert_eq!(parsed(crate::json_value::Value::Object(vec![("**/BAR".to_owned(), crate::json_value::Value::from((true).clone())), ("**/BAZ".to_owned(), crate::json_value::Value::from((true).clone()))].into_iter().collect())).matches("bar", None, None), None);
+    assert_eq!(parse_expression(&expr(crate::json_value::Value::Object(vec![("**/bar".to_owned(), crate::json_value::Value::from((true).clone())), ("**/baz".to_owned(), crate::json_value::Value::from((true).clone()))].into_iter().collect())), ignore_case).matches("bar", None, None), Some("**/bar"));
+
+    let has_sibling = siblings(&["foo.ts", "foo.js", "foo", "bar"]);
+    let with_siblings = parsed(crate::json_value::Value::Object(vec![("**/bar".to_owned(), crate::json_value::Value::from((true).clone())), ("**/baz".to_owned(), crate::json_value::Value::from((true).clone())), ("**/*.js".to_owned(), crate::json_value::Value::Object(vec![("when".to_owned(), crate::json_value::Value::from(("$(basename).ts").clone()))].into_iter().collect()))].into_iter().collect()));
+    assert_eq!(with_siblings.matches("bar", None, Some(&has_sibling)), Some("**/bar"));
+    assert_eq!(with_siblings.matches("foo", None, Some(&has_sibling)), None);
+    assert_eq!(with_siblings.matches("foo/bar", None, Some(&has_sibling)), Some("**/bar"));
+    assert_eq!(with_siblings.matches("foo/foo", None, Some(&has_sibling)), None);
+    assert_eq!(with_siblings.matches("foo.js", None, Some(&has_sibling)), Some("**/*.js"));
+    assert_eq!(with_siblings.matches("bar.js", None, Some(&has_sibling)), None);
+
+    let multiple = parsed(crate::json_value::Value::Object(vec![("**/bar".to_owned(), crate::json_value::Value::from((true).clone())), ("{**/baz,**/foo}".to_owned(), crate::json_value::Value::from((true).clone()))].into_iter().collect()));
+    assert_eq!(multiple.matches("bar", None, None), Some("**/bar"));
+    assert_eq!(multiple.matches("foo", None, None), Some("{**/baz,**/foo}"));
+    assert_eq!(multiple.matches("baz", None, None), Some("{**/baz,**/foo}"));
+    assert_eq!(multiple.matches("abc", None, None), None);
+}
+
+fn falsy_expression_pattern_and_path() {
+    assert!(!match_pattern("", "foo", Options::default()));
+    assert!(parse("", Options::default()).is_empty());
+    for glob in ["foo", "**/*.j?", "**/*.foo", "**/foo", "{**/baz,**/foo}", "{**/*.baz,**/*.foo}"] {
+        assert!(!pattern(glob, "", None), "{glob}");
+    }
+}
+
+fn expression_pattern_basename() {
+    assert!(!pattern("**/foo", "bar/baz", Some("baz")));
+    assert!(pattern("**/foo", "bar/foo", Some("foo")));
+    assert!(!pattern("{**/baz,**/foo}", "baz/bar", Some("bar")));
+    assert!(pattern("{**/baz,**/foo}", "baz/foo", Some("foo")));
+    let has_sibling = siblings(&["foo.ts", "foo.js"]);
+    let expression = parsed(crate::json_value::Value::Object(vec![("**/*.js".to_owned(), crate::json_value::Value::Object(vec![("when".to_owned(), crate::json_value::Value::from(("$(basename).ts").clone()))].into_iter().collect()))].into_iter().collect()));
+    assert_eq!(expression.matches("bar/baz.js", Some("baz.js"), Some(&has_sibling)), None);
+    assert_eq!(expression.matches("bar/foo.js", Some("foo.js"), Some(&has_sibling)), Some("**/*.js"));
+}
+
+fn expression_pattern_basename_terms() {
+    let terms = |glob: &str| parse(glob, Options::default()).basename_terms().to_vec();
+    assert!(terms("**/*.foo").is_empty());
+    assert_eq!(terms("**/foo"), ["foo"]);
+    assert_eq!(terms("**/foo/"), ["foo"]);
+    assert_eq!(terms("{**/baz,**/foo}"), ["baz", "foo"]);
+    assert_eq!(terms("{**/baz/,**/foo/}"), ["baz", "foo"]);
+    let expression = parsed(crate::json_value::Value::Object(vec![("**/foo".to_owned(), crate::json_value::Value::from((true).clone())), ("{**/bar,**/baz}".to_owned(), crate::json_value::Value::from((true).clone())), ("{**/bar2/,**/baz2/}".to_owned(), crate::json_value::Value::from((true).clone())), ("**/bulb".to_owned(), crate::json_value::Value::from((false).clone()))].into_iter().collect()));
+    assert_eq!(expression.basename_terms(), ["foo", "bar", "baz", "bar2", "baz2"]);
+    assert_eq!(parsed(crate::json_value::Value::Object(vec![("**/foo".to_owned(), crate::json_value::Value::Object(vec![("when".to_owned(), crate::json_value::Value::from(("$(basename).zip").clone()))].into_iter().collect())), ("**/bar".to_owned(), crate::json_value::Value::from((true).clone()))].into_iter().collect())).basename_terms(), ["bar"]);
+}
+
+fn expression_pattern_optimization_for_basenames() {
+    assert!(parse("**/foo/**", Options::default()).basename_terms().is_empty());
+    let trim = Options { trim_for_exclusions: true, ..Options::default() };
+    assert_eq!(parse("**/foo/**", trim).basename_terms(), ["foo"]);
+
+    assert!(parse("**/*.foo/**", trim).basename_terms().is_empty());
+    assert!(trimmed_pattern("**/*.foo/**", "baz/bar.foo/bar/baz", None));
+    assert!(trimmed_pattern("**/foo/**", "bar/foo", None));
+    assert!(!trimmed_pattern("**/foo/**", "bar/foo/baz", None));
+    assert_eq!(parse("{**/baz/**,**/foo/**}", trim).basename_terms(), ["baz", "foo"]);
+    assert!(trimmed_pattern("{**/baz/**,**/foo/**}", "bar/baz", None));
+    assert!(trimmed_pattern("{**/baz/**,**/foo/**}", "bar/foo", None));
+
+    let expression = trimmed(crate::json_value::Value::Object(vec![("**/foo/**".to_owned(), crate::json_value::Value::from((true).clone())), ("{**/bar/**,**/baz/**}".to_owned(), crate::json_value::Value::from((true).clone())), ("**/bulb/**".to_owned(), crate::json_value::Value::from((false).clone()))].into_iter().collect()));
+    assert_eq!(expression.basename_terms(), ["foo", "bar", "baz"]);
+    assert_eq!(expression.matches("bar/foo", None, None), Some("**/foo/**"));
+    assert_eq!(expression.matches("foo/bar", None, None), Some("{**/bar/**,**/baz/**}"));
+    assert_eq!(expression.matches("bar/nope", None, None), None);
+
+    let has_sibling = siblings(&["baz", "baz.zip", "nope"]);
+    let expression = trimmed(crate::json_value::Value::Object(vec![("**/foo/**".to_owned(), crate::json_value::Value::Object(vec![("when".to_owned(), crate::json_value::Value::from(("$(basename).zip").clone()))].into_iter().collect())), ("**/bar/**".to_owned(), crate::json_value::Value::from((true).clone()))].into_iter().collect()));
+    assert_eq!(expression.basename_terms(), ["bar"]);
+    assert_eq!(expression.matches("bar/foo", None, None), None);
+    assert_eq!(expression.matches("bar/foo/baz", None, Some(&has_sibling)), None);
+    assert_eq!(expression.matches("bar/foo/nope", None, Some(&has_sibling)), None);
+    assert_eq!(expression.matches("foo/bar", None, None), Some("**/bar/**"));
+}
+
+fn trailing_slash() {
+    assert!(!pattern("**/foo/", "bar/baz", Some("baz")));
+    assert!(pattern("**/foo/", "bar/foo", Some("foo")));
+    assert!(!pattern("**/*.foo/", "bar/file.baz", Some("file.baz")));
+    assert!(pattern("**/*.foo/", "bar/file.foo", Some("file.foo")));
+    assert!(!pattern("{**/foo/,**/abc/}", "bar/baz", Some("baz")));
+    assert!(pattern("{**/foo/,**/abc/}", "bar/foo", Some("foo")));
+    assert!(pattern("{**/foo/,**/abc/}", "bar/abc", Some("abc")));
+    assert!(!trimmed_pattern("{**/foo/,**/abc/}", "bar/baz", Some("baz")));
+    assert!(trimmed_pattern("{**/foo/,**/abc/}", "bar/foo", Some("foo")));
+    assert!(trimmed_pattern("{**/foo/,**/abc/}", "bar/abc", Some("abc")));
+}
+
+fn expression_pattern_path() {
+    assert!(!pattern("**/foo/bar", "foo/baz", Some("baz")));
+    assert!(pattern("**/foo/bar", "foo/bar", Some("bar")));
+    assert!(pattern("**/foo/bar", "bar/foo/bar", Some("bar")));
+    assert!(pattern("**/foo/bar/**", "bar/foo/bar", Some("bar")));
+    assert!(pattern("**/foo/bar/**", "bar/foo/bar/baz", Some("baz")));
+    assert!(trimmed_pattern("**/foo/bar/**", "bar/foo/bar", Some("bar")));
+    assert!(!trimmed_pattern("**/foo/bar/**", "bar/foo/bar/baz", Some("baz")));
+    assert!(!pattern("foo/bar", "foo/baz", Some("baz")));
+    assert!(pattern("foo/bar", "foo/bar", Some("bar")));
+    assert!(pattern("foo/bar/baz", "foo/bar/baz", Some("baz")));
+    assert!(!pattern("foo/bar", "bar/foo/bar", Some("bar")));
+    assert!(pattern("foo/bar/**", "foo/bar/baz", Some("baz")));
+    assert!(trimmed_pattern("foo/bar/**", "foo/bar", Some("bar")));
+    assert!(!trimmed_pattern("foo/bar/**", "foo/bar/baz", Some("baz")));
+}
+
+fn expression_pattern_paths() {
+    let terms = |glob: &str| parse(glob, Options::default()).path_terms().to_vec();
+    assert!(terms("**/*.foo").is_empty());
+    assert!(terms("**/foo").is_empty());
+    assert_eq!(terms("**/foo/bar"), ["*/foo/bar"]);
+    assert_eq!(terms("**/foo/bar/"), ["*/foo/bar"]);
+    let expression = parsed(crate::json_value::Value::Object(vec![("**/foo/bar".to_owned(), crate::json_value::Value::from((true).clone())), ("**/foo2/bar2".to_owned(), crate::json_value::Value::from((true).clone())), ("**/bulb".to_owned(), crate::json_value::Value::from((true).clone())), ("**/bulb2".to_owned(), crate::json_value::Value::from((true).clone())), ("**/bulb/foo".to_owned(), crate::json_value::Value::from((false).clone()))].into_iter().collect()));
+    assert_eq!(expression.path_terms(), ["*/foo/bar", "*/foo2/bar2"]);
+    assert_eq!(expression.basename_terms(), ["bulb", "bulb2"]);
+    let expression = parsed(crate::json_value::Value::Object(vec![("**/foo/bar".to_owned(), crate::json_value::Value::Object(vec![("when".to_owned(), crate::json_value::Value::from(("$(basename).zip").clone()))].into_iter().collect())), ("**/bar/foo".to_owned(), crate::json_value::Value::from((true).clone())), ("**/bar2/foo2".to_owned(), crate::json_value::Value::from((true).clone()))].into_iter().collect()));
+    assert_eq!(expression.path_terms(), ["*/bar/foo", "*/bar2/foo2"]);
+}
+
+fn expression_pattern_optimization_for_paths() {
+    let trim = Options { trim_for_exclusions: true, ..Options::default() };
+    assert!(parse("**/foo/bar/**", Options::default()).path_terms().is_empty());
+    assert_eq!(parse("**/foo/bar/**", trim).path_terms(), ["*/foo/bar"]);
+    assert!(parse("**/*.foo/bar/**", trim).path_terms().is_empty());
+    assert!(trimmed_pattern("**/*.foo/bar/**", "baz/bar.foo/bar/baz", None));
+    assert!(trimmed_pattern("**/foo/bar/**", "bar/foo/bar", None));
+    assert!(!trimmed_pattern("**/foo/bar/**", "bar/foo/bar/baz", None));
+
+    let expression = trimmed(crate::json_value::Value::Object(vec![("**/foo/bar/**".to_owned(), crate::json_value::Value::from((true).clone())), ("**/bulb/bar/**".to_owned(), crate::json_value::Value::from((false).clone()))].into_iter().collect()));
+    assert_eq!(expression.path_terms(), ["*/foo/bar"]);
+    assert_eq!(expression.matches("bar/foo/bar", None, None), Some("**/foo/bar/**"));
+    assert_eq!(expression.matches("/foo/bar/nope", None, None), None);
+
+    let has_sibling = siblings(&["baz", "baz.zip", "nope"]);
+    let expression = trimmed(crate::json_value::Value::Object(vec![("**/foo/123/**".to_owned(), crate::json_value::Value::Object(vec![("when".to_owned(), crate::json_value::Value::from(("$(basename).zip").clone()))].into_iter().collect())), ("**/bar/123/**".to_owned(), crate::json_value::Value::from((true).clone()))].into_iter().collect()));
+    assert_eq!(expression.path_terms(), ["*/bar/123"]);
+    assert_eq!(expression.matches("bar/foo/123", None, None), None);
+    assert_eq!(expression.matches("bar/foo/123/baz", None, Some(&has_sibling)), None);
+    assert_eq!(expression.matches("bar/foo/123/nope", None, Some(&has_sibling)), None);
+    assert_eq!(expression.matches("foo/bar/123", None, None), Some("**/bar/123/**"));
+}
+
+fn case_insensitive_match() {
+    let cases = [
+        ("PATH/FOO.js", "path/foo.js"),
+        ("**/*.JS", "bar/foo.js"),
+        ("**/package", "bar/Package"),
+        ("{**/*.JS,**/*.TS}", "bar/foo.ts"),
+        ("{**/*.JS,**/*.TS}", "bar/foo.js"),
+        ("{**/BAR,**/BAZ}", "bar"),
+        ("**/FOO/Bar", "bar/foo/bar"),
+        ("FOO/Bar", "foo/bar"),
+        ("some/*/Random/*/Path.FILE", "some/very/random/unusual/path.file"),
+    ];
+    for (glob, path) in cases {
+        no(glob, path, false);
+        yes(glob, path, true);
+    }
+}
+
+fn excluded(expression: Value, paths: &[&str], options: Options) -> Vec<bool> {
+    let parsed = parse_exclude_expression(&expr(expression), options);
+    paths.iter().map(|path| parsed.matches(path, None, None).is_some()).collect()
+}
+
+fn beneath(expression: Value, folders: &[&str]) -> Vec<bool> {
+    let parsed = parse_exclude_expression(&expr(expression), Options::default());
+    folders.iter().map(|folder| parsed.could_exception_match_beneath(folder)).collect()
+}
+
+fn exceptions_carve_paths_and_their_children_out_of_excludes() {
+    let none = Options::default();
+    assert_eq!(
+        excluded(crate::json_value::Value::Object(vec![("node_modules/*".to_owned(), crate::json_value::Value::from((true).clone())), ("!node_modules/susa".to_owned(), crate::json_value::Value::from((true).clone()))].into_iter().collect()), &["node_modules/a", "node_modules/susa", "node_modules/susa/index.js", "src/a.js"], none),
+        [true, false, false, false]
+    );
+    assert_eq!(excluded(crate::json_value::Value::Object(vec![("*.js".to_owned(), crate::json_value::Value::from((true).clone())), ("!gulpfile.js".to_owned(), crate::json_value::Value::from((true).clone()))].into_iter().collect()), &["a.js", "gulpfile.js"], none), [true, false]);
+    assert_eq!(excluded(crate::json_value::Value::Object(vec![(".*".to_owned(), crate::json_value::Value::from((true).clone())), ("!.editorconfig".to_owned(), crate::json_value::Value::from((true).clone())), ("!.gitignore".to_owned(), crate::json_value::Value::from((true).clone()))].into_iter().collect()), &[".env", ".editorconfig", ".gitignore"], none), [true, false, false]);
+    assert_eq!(
+        excluded(crate::json_value::Value::Object(vec![("**/.vscode".to_owned(), crate::json_value::Value::from((true).clone())), ("**/.vscode/*".to_owned(), crate::json_value::Value::from((true).clone())), ("!**/.vscode/launch.json".to_owned(), crate::json_value::Value::from((true).clone()))].into_iter().collect()), &["a/.vscode", "a/.vscode/settings.json", "a/.vscode/launch.json"], none),
+        [true, true, false]
+    );
+    assert_eq!(excluded(crate::json_value::Value::Object(vec![("!*.js".to_owned(), crate::json_value::Value::from((true).clone())), ("!*.ts".to_owned(), crate::json_value::Value::from((true).clone()))].into_iter().collect()), &["a.js", "a.ts", "a.md"], none), [false, false, false]);
+    assert_eq!(
+        excluded(crate::json_value::Value::Object(vec![("node_modules/*".to_owned(), crate::json_value::Value::from((true).clone())), ("!node_modules/@types".to_owned(), crate::json_value::Value::from((true).clone())), ("node_modules/@types/*".to_owned(), crate::json_value::Value::from((true).clone()))].into_iter().collect()), &["node_modules/a", "node_modules/@types/node"], none),
+        [true, false]
+    );
+}
+
+fn disabled_and_escaped_exception_keys_and_ignore_case() {
+    let none = Options::default();
+    assert_eq!(excluded(crate::json_value::Value::Object(vec![("*.js".to_owned(), crate::json_value::Value::from((true).clone())), ("!gulpfile.js".to_owned(), crate::json_value::Value::from((false).clone()))].into_iter().collect()), &["gulpfile.js"], none), [true]);
+    assert_eq!(excluded(crate::json_value::Value::Object(vec![("{!}notes.txt".to_owned(), crate::json_value::Value::from((true).clone()))].into_iter().collect()), &["!notes.txt", "notes.txt"], none), [true, false]);
+    assert_eq!(escape_exclude_exception("!notes.txt"), "{!}notes.txt");
+    assert_eq!(escape_exclude_exception("notes.txt"), "notes.txt");
+    let expression = crate::json_value::Value::Object(vec![("node_modules".to_owned(), crate::json_value::Value::from((true).clone())), ("node_modules/*".to_owned(), crate::json_value::Value::from((true).clone())), ("!node_modules/@Types".to_owned(), crate::json_value::Value::from((true).clone()))].into_iter().collect());
+    assert_eq!(excluded(expression.clone(), &["node_modules/@types"], Options { ignore_case: true, ..none }), [false]);
+    assert_eq!(excluded(expression, &["node_modules/@types"], none), [true]);
+}
+
+fn sibling_clauses_are_subject_to_exceptions() {
+    let parsed = parse_exclude_expression(&expr(crate::json_value::Value::Object(vec![("**/*.js".to_owned(), crate::json_value::Value::Object(vec![("when".to_owned(), crate::json_value::Value::from(("$(basename).ts").clone()))].into_iter().collect())), ("!keep.js".to_owned(), crate::json_value::Value::from((true).clone()))].into_iter().collect())), Options::default());
+    let has_sibling = |name: &str| name == "keep.ts" || name == "drop.ts";
+    assert_eq!(parsed.matches("keep.js", Some("keep.js"), Some(&has_sibling)), None);
+    assert_eq!(parsed.matches("drop.js", Some("drop.js"), Some(&has_sibling)), Some("**/*.js"));
+}
+
+fn get_exclude_exceptions_ignores_disabled_empty_and_absolute_exceptions() {
+    let expression = expr(crate::json_value::Value::Object(vec![("a".to_owned(), crate::json_value::Value::from((true).clone())), ("!node_modules/@types/**".to_owned(), crate::json_value::Value::from((true).clone())), ("!**/Scripts/".to_owned(), crate::json_value::Value::from((true).clone())), ("!src/*.js".to_owned(), crate::json_value::Value::from((true).clone())), ("!off".to_owned(), crate::json_value::Value::from((false).clone())), ("!".to_owned(), crate::json_value::Value::from((true).clone())), ("!/workspace/keep.js".to_owned(), crate::json_value::Value::from((true).clone()))].into_iter().collect()));
+    assert_eq!(get_exclude_exceptions(&expression), ["node_modules/@types/**", "**/Scripts", "src/*.js"]);
+}
+
+fn evaluates_exclude_tree_entries() {
+    let parsed = parse_exclude_expression(&expr(crate::json_value::Value::Object(vec![("node_modules".to_owned(), crate::json_value::Value::from((true).clone())), ("!node_modules/@types".to_owned(), crate::json_value::Value::from((true).clone()))].into_iter().collect())), Options::default());
+    let evaluate = |path: &str, is_directory: bool, is_parent_excluded: bool, is_hidden: bool| {
+        evaluate_exclude_tree_entry(&parsed, &ExcludeTreeEntry { path, basename: None, is_directory, is_parent_excluded, is_hidden, has_sibling: None })
+    };
+    assert_eq!(evaluate("node_modules", true, false, false), Evaluation { is_excluded: true, is_visited: true });
+    assert_eq!(evaluate("node_modules/react", true, true, false), Evaluation { is_excluded: true, is_visited: false });
+    assert_eq!(evaluate("node_modules/a.js", false, true, false), Evaluation { is_excluded: true, is_visited: false });
+    assert_eq!(evaluate("node_modules/@types", true, true, false), Evaluation { is_excluded: false, is_visited: true });
+    assert_eq!(evaluate("dist/a.js", false, false, true), Evaluation { is_excluded: true, is_visited: false });
+    assert_eq!(evaluate("src/a.js", false, false, false), Evaluation { is_excluded: false, is_visited: true });
+}
+
+fn could_exception_match_beneath() {
+    assert_eq!(
+        beneath(crate::json_value::Value::Object(vec![("node_modules".to_owned(), crate::json_value::Value::from((true).clone())), ("!node_modules/@types".to_owned(), crate::json_value::Value::from((true).clone()))].into_iter().collect()), &["node_modules", "node_modules/@types", "node_modules/react", "src"]),
+        [true, true, false, false]
+    );
+    assert_eq!(beneath(crate::json_value::Value::Object(vec![("**/*".to_owned(), crate::json_value::Value::from((true).clone())), ("!**/Scripts".to_owned(), crate::json_value::Value::from((true).clone()))].into_iter().collect()), &["a", "a/b/c"]), [true, true]);
+    assert_eq!(beneath(crate::json_value::Value::Object(vec![("*.js".to_owned(), crate::json_value::Value::from((true).clone())), ("!*.ts".to_owned(), crate::json_value::Value::from((true).clone()))].into_iter().collect()), &["src"]), [false]);
+    assert_eq!(beneath(crate::json_value::Value::Object(vec![("a".to_owned(), crate::json_value::Value::from((true).clone())), ("!a/*/c/**/d.txt".to_owned(), crate::json_value::Value::from((true).clone()))].into_iter().collect()), &["a", "a/b", "a/b/c", "a/b/x", "a/b/c/e/f"]), [true, true, true, false, true]);
+    assert_eq!(beneath(crate::json_value::Value::Object(vec![("a".to_owned(), crate::json_value::Value::from((true).clone()))].into_iter().collect()), &["a"]), [false]);
+    assert_eq!(beneath(crate::json_value::Value::Object(vec![("a".to_owned(), crate::json_value::Value::from((true).clone())), ("!{a/b,c}/keep.txt".to_owned(), crate::json_value::Value::from((true).clone()))].into_iter().collect()), &["a", "a/b", "c"]), [true, true, true]);
+    assert_eq!(beneath(crate::json_value::Value::Object(vec![("a".to_owned(), crate::json_value::Value::from((true).clone())), ("!a/{b/c,d}/keep".to_owned(), crate::json_value::Value::from((true).clone()))].into_iter().collect()), &["a/b", "a/b/c"]), [true, true]);
+    assert_eq!(beneath(crate::json_value::Value::Object(vec![("**".to_owned(), crate::json_value::Value::from((true).clone())), ("!{**,foo}/keep.txt".to_owned(), crate::json_value::Value::from((true).clone()))].into_iter().collect()), &["a", "a/b"]), [true, true]);
+    assert_eq!(beneath(crate::json_value::Value::Object(vec![("node_modules".to_owned(), crate::json_value::Value::from((true).clone())), ("!**.js".to_owned(), crate::json_value::Value::from((true).clone()))].into_iter().collect()), &["node_modules", "node_modules/a/b"]), [false, false]);
+    assert_eq!(beneath(crate::json_value::Value::Object(vec![("src".to_owned(), crate::json_value::Value::from((true).clone())), ("!src/**.keep".to_owned(), crate::json_value::Value::from((true).clone()))].into_iter().collect()), &["src", "src/a"]), [true, false]);
+}
+
+fn exceptions_do_not_re_include_version_control_folders_unless_named() {
+    let unnamed = parse_exclude_expression(&expr(crate::json_value::Value::Object(vec![("**/.git".to_owned(), crate::json_value::Value::from((true).clone())), ("third_party".to_owned(), crate::json_value::Value::from((true).clone())), ("!third_party/lib".to_owned(), crate::json_value::Value::from((true).clone()))].into_iter().collect())), Options::default());
+    let named = parse_exclude_expression(&expr(crate::json_value::Value::Object(vec![("**/.git".to_owned(), crate::json_value::Value::from((true).clone())), ("!.git/hooks".to_owned(), crate::json_value::Value::from((true).clone()))].into_iter().collect())), Options::default());
+    let excepted: Vec<bool> = ["third_party/lib/a.js", "third_party/lib/.git", "third_party/lib/.git/config"].iter().map(|path| unnamed.is_excepted(path, None)).collect();
+    assert_eq!(excepted, [true, false, false]);
+    assert_eq!([named.is_excepted(".git/hooks/pre-commit", None), named.is_excepted(".git/config", None)], [true, false]);
+    let git_folder = ExcludeTreeEntry { path: "third_party/lib/.git", basename: None, is_directory: true, is_parent_excluded: false, is_hidden: false, has_sibling: None };
+    assert_eq!(evaluate_exclude_tree_entry(&unnamed, &git_folder), Evaluation { is_excluded: true, is_visited: false });
+
+    assert_eq!(beneath(crate::json_value::Value::Object(vec![("**/*".to_owned(), crate::json_value::Value::from((true).clone())), ("!**/Scripts".to_owned(), crate::json_value::Value::from((true).clone()))].into_iter().collect()), &[".git", "a/.hg/b", "a"]), [false, false, true]);
+    assert_eq!(beneath(crate::json_value::Value::Object(vec![("**/*".to_owned(), crate::json_value::Value::from((true).clone())), ("!**/Scripts".to_owned(), crate::json_value::Value::from((true).clone())), ("!.git/hooks".to_owned(), crate::json_value::Value::from((true).clone()))].into_iter().collect()), &[".git", "a/.hg/b"]), [true, false]);
+    assert_eq!(beneath(crate::json_value::Value::Object(vec![("**/*".to_owned(), crate::json_value::Value::from((true).clone())), ("!{.git,.hg}/hooks".to_owned(), crate::json_value::Value::from((true).clone()))].into_iter().collect()), &[".git", ".hg", ".svn"]), [true, true, false]);
+    assert_eq!(beneath(crate::json_value::Value::Object(vec![("**/*".to_owned(), crate::json_value::Value::from((true).clone())), ("!{*,src}/hooks".to_owned(), crate::json_value::Value::from((true).clone()))].into_iter().collect()), &[".git", "src"]), [false, true]);
+}
+
+/// glob.test.ts (1.150.0 #352205) 'version control exception guards follow the glob casing'.
+fn version_control_exception_guards_follow_the_glob_casing() {
+    let check = |expression: Value, folder: &str, ignore_case: bool| {
+        let parsed = parse_exclude_expression(&expr(expression), Options { ignore_case, ..Options::default() });
+        [parsed.could_exception_match_beneath(folder), parsed.is_excepted(&format!("{folder}/hooks/pre-commit"), None)]
+    };
+    let named = || crate::json_value::Value::Object(vec![("**/.GIT".to_owned(), crate::json_value::Value::from((true).clone())), ("!.GIT/hooks".to_owned(), crate::json_value::Value::from((true).clone()))].into_iter().collect());
+    let unnamed = || crate::json_value::Value::Object(vec![("**/.git".to_owned(), crate::json_value::Value::from((true).clone())), ("!**/hooks".to_owned(), crate::json_value::Value::from((true).clone()))].into_iter().collect());
+    assert_eq!(
+        [check(named(), ".git", true), check(unnamed(), "src/.GiT", true), check(named(), ".git", false), check(unnamed(), "src/.GiT", false)],
+        [[true, true], [false, false], [false, false], [true, true]]
+    );
+}
+
+fn ci(pattern: &str, path: &str) -> bool {
+    match_pattern(pattern, path, Options { ignore_case: true, ..Options::default() })
+}
+
+fn cs(pattern: &str, path: &str) -> bool {
+    match_pattern(pattern, path, Options::default())
+}
+
+/// glob.test.ts (1.150.0 #352206) 'literal patterns without glob metacharacters'.
+fn literal_patterns_without_glob_metacharacters() {
+    let long_literal = format!("/users/userx/{}file (1).go", "segment/".repeat(5000));
+    assert_eq!(
+        [
+            cs("/users/userx/my app (1)/file.go", "/users/userx/my app (1)/file.go"),
+            cs("/users/userx/my app (1)/file.go", "\\users\\userx\\my app (1)\\file.go"),
+            cs("/users/userx/my app (1)/file.go", "/users/userx/my app (1)/other.go"),
+            cs("/users/userx/dir/", "/users/userx/dir"),
+            cs("a//", "a\\"),
+            cs("/", ""),
+            cs("/", "/"),
+            cs("a\\b", "a\\b"),
+            cs("a\\b", "a/b"),
+        ],
+        [true, true, false, true, true, true, false, true, false]
+    );
+    assert_eq!(
+        [
+            ci("/Users/UserX/File (1).GO", "/users/userx/file (1).go"),
+            cs("/Users/UserX/File (1).GO", "/users/userx/file (1).go"),
+            ci("/Users/CAFÉ/File.go", "\\users\\café\\file.go"),
+            ci("/Σ/file.go", "/ς/file.go"),
+            ci("/Σ/file.go", "\\ς\\file.go"),
+            ci("/\u{212A}/file.go", "/k/file.go"),
+            ci("/\u{17F}/file.go", "/s/file.go"),
+            ci("file (1).GO", "FILE (1).go"),
+            ci("Σ.go", "ς.go"),
+            ci("\u{212A}.go", "k.go"),
+            ci("\u{17F}.go", "s.go"),
+            cs("Σ.go", "ς.go"),
+            cs(&long_literal, &long_literal),
+            cs(&long_literal, "/users/userx/some/file.go"),
+        ],
+        [true, false, true, true, true, false, false, true, true, false, false, false, true, false]
+    );
+}
+
+/// glob.test.ts (1.150.0 #352206) 'literal brace groups match large path lists without regex limits'.
+fn literal_brace_groups_match_large_path_lists_without_regex_limits() {
+    let paths: Vec<String> = (0..200).map(|i| format!("src/vs/workbench/contrib/chat/browser/tools/usagesFile{i}.ts")).collect();
+    let large = format!("{{{}}}", paths.join(","));
+    let parsed = parse_expression(&expr(crate::json_value::Value::Object(vec![(large.clone().to_owned(), crate::json_value::Value::from((true).clone()))].into_iter().collect())), Options::default());
+    assert!(large.len() > MAX_REGEX_LENGTH);
+    assert_eq!(
+        [
+            parsed.is_match(&paths[0]),
+            parsed.is_match(&paths[199]),
+            parsed.is_match(&paths[42].replace('/', "\\")),
+            parsed.is_match("src/vs/workbench/contrib/chat/browser/tools/other.ts"),
+        ],
+        [true, true, true, false]
+    );
+    assert_eq!(
+        [
+            cs("{}", ""),
+            cs("{}", "a"),
+            cs("{a,}", ""),
+            cs("{,a}", ""),
+            cs("{a/b/,c/d}", "a\\b"),
+            cs("{a\\b,c/d}", "a\\b"),
+            cs("{a\\b,c/d}", "a/b"),
+            ci("{Σ/file.go,\u{212A}/file.go}", "ς\\file.go"),
+            ci("{Σ/file.go,\u{212A}/file.go}", "k/file.go"),
+            ci("{Σ\\file.go,\u{212A}/file.go}", "ς\\file.go"),
+            ci("{Σ\\file.go,\u{212A}/file.go}", "ς/file.go"),
+            ci("{src/App.ts,src/Index.ts}", "SRC\\app.ts"),
+            ci("{s/file.go,i/file.go,k/file.go}", "\u{17F}/file.go"),
+            ci("{s/file.go,i/file.go,k/file.go}", "\u{131}/file.go"),
+            ci("{s/file.go,i/file.go,k/file.go}", "\u{212A}/file.go"),
+            ci("{s\\file.go,i/file.go}", "\u{17F}\\file.go"),
+            ci("{s\\file.go,i/file.go}", "S\\FILE.GO"),
+        ],
+        [true, false, false, true, true, true, false, true, false, true, false, true, false, false, false, false, true]
+    );
+}
+
+/// glob.test.ts (1.150.0 #352206) 'oversized wildcard patterns fail safe without throwing', without the
+/// relative pattern the port does not have.
+fn oversized_wildcard_patterns_fail_safe() {
+    let long = format!("{}*.go", "a/".repeat(5000));
+    let expanded = format!("{}*.go", "a/".repeat(1800));
+    let braces = format!("{{{}}}", (0..500).map(|i| format!("pkg{i}/*.go")).collect::<Vec<_>>().join(","));
+    assert!(braces.len() <= MAX_REGEX_LENGTH);
+    let exclude = |value: Value| parse_exclude_expression(&expr(value), Options::default());
+    let oversized = exclude(crate::json_value::Value::Object(vec![("**/*".to_owned(), crate::json_value::Value::from((true).clone())), (format!("!{}*", "a".repeat(9000)).to_owned(), crate::json_value::Value::from((true).clone()))].into_iter().collect()));
+    let after_globstar = exclude(crate::json_value::Value::Object(vec![("node_modules".to_owned(), crate::json_value::Value::from((true).clone())), (format!("!**/{}*", "a".repeat(9000)).to_owned(), crate::json_value::Value::from((true).clone()))].into_iter().collect()));
+    let expanded_after_globstar = exclude(crate::json_value::Value::Object(vec![("node_modules".to_owned(), crate::json_value::Value::from((true).clone())), (format!("!**/{}*.go", "a/".repeat(1800)).to_owned(), crate::json_value::Value::from((true).clone()))].into_iter().collect()));
+    let mixed = exclude(crate::json_value::Value::Object(vec![("node_modules".to_owned(), crate::json_value::Value::from((true).clone())), ("!node_modules/@types".to_owned(), crate::json_value::Value::from((true).clone())), (format!("!**/{}*", "a".repeat(9000)).to_owned(), crate::json_value::Value::from((true).clone()))].into_iter().collect()));
+    let padded = format!("{}src/*.js", " ".repeat(9000));
+    assert_eq!(
+        [
+            parse(&long, Options::default()).is_empty(),
+            parse(&expanded, Options::default()).is_empty(),
+            parse(&braces, Options::default()).is_empty(),
+            oversized.could_exception_match_beneath("a"),
+            after_globstar.could_exception_match_beneath("node_modules/react"),
+            expanded_after_globstar.could_exception_match_beneath("node_modules/react"),
+            mixed.could_exception_match_beneath("node_modules"),
+            mixed.could_exception_match_beneath("node_modules/react"),
+            cs(&format!("{}*.go", "a/".repeat(20)), &format!("{}main.go", "a/".repeat(20))),
+        ],
+        [true, true, true, false, false, false, true, false, true]
+    );
+    assert_eq!(parse_expression(&expr(crate::json_value::Value::Object(vec![(padded.to_owned(), crate::json_value::Value::from((true).clone()))].into_iter().collect())), Options::default()).matches("src/app.js", None, None), Some("src/*.js"));
+    assert_eq!([oversized.exceptions.len(), after_globstar.exceptions.len()], [0, 0]);
+    assert_eq!(mixed.exceptions, ["node_modules/@types"]);
+}
+
+/// glob.test.ts (1.150.0 #352206) 'accepted exclude exceptions preserve descendant coverage when subpath glob
+/// exceeds regex limit'.
+fn accepted_exclude_exceptions_cover_descendants_past_the_regex_limit() {
+    let brace = format!("{{{}}}", (0..510).map(|i| format!("group{i:03}/ok")).collect::<Vec<_>>().join(","));
+    let brace_parsed = parse_exclude_expression(&expr(crate::json_value::Value::Object(vec![("**".to_owned(), crate::json_value::Value::from((true).clone())), (format!("!{brace}").to_owned(), crate::json_value::Value::from((true).clone()))].into_iter().collect())), Options::default());
+    let boundary = format!("src/{}pkg*", "a/".repeat(1360));
+    let boundary_parsed = parse_exclude_expression(&expr(crate::json_value::Value::Object(vec![("**".to_owned(), crate::json_value::Value::from((true).clone())), (format!("!{boundary}").to_owned(), crate::json_value::Value::from((true).clone()))].into_iter().collect())), Options::default());
+    let matching = format!("src/{}pkg1", "a/".repeat(1360));
+    let sibling = format!("src/{}other", "a/".repeat(1360));
+    let excluded = |parsed: &ExcludeExpression, path: &str| parsed.matches(path, None, None).is_some();
+    assert_eq!(
+        [
+            !parse(&brace, Options::default()).is_empty(),
+            parse(&format!("{brace}/**"), Options::default()).is_empty(),
+            excluded(&brace_parsed, "group000/ok"),
+            excluded(&brace_parsed, "group000/ok/index.js"),
+            excluded(&brace_parsed, "group000\\ok\\nested\\index.js"),
+            excluded(&brace_parsed, "group000/other/index.js"),
+            excluded(&brace_parsed, "group000/ok/.git/config"),
+            !parse(&boundary, Options::default()).is_empty(),
+            parse(&format!("{boundary}/**"), Options::default()).is_empty(),
+            excluded(&boundary_parsed, &matching),
+            excluded(&boundary_parsed, &format!("{matching}/index.js")),
+            excluded(&boundary_parsed, &format!("{sibling}/index.js")),
+        ],
+        [true, true, false, false, false, true, true, true, true, false, false, true]
+    );
+    assert_eq!(boundary_parsed.exceptions, [boundary]);
+}
+
+/// glob.test.ts (1.150.0 #352206) 'consecutive stars in a segment collapse without backtracking'.
+fn consecutive_stars_in_a_segment_collapse() {
+    let many = format!("a{}z", "*".repeat(25));
+    assert_eq!(
+        [cs(&many, "az"), cs(&many, "a_middle_z"), cs(&many, "a/z"), cs(&many, &"a".repeat(40)), cs("a*?b", "ab"), cs("a*?b", "axb"), cs("a*[*]*", "a1*2"), cs("a*[*]*", "a12")],
+        [true, true, false, false, false, true, true, false]
+    );
+}
+
+pub fn run() {
+    simple();
+    dot_hidden();
+    file_pattern();
+    star();
+    file_folder_match();
+    questionmark();
+    globstar();
+    issue_41724();
+    brace_expansion();
+    brackets();
+    full_path();
+    ending_path();
+    prefix_agnostic();
+    invalid_glob();
+    expression_support_single();
+    expression_support_multiple();
+    split_glob_aware_skips_braces_and_brackets();
+    expressions_with_disabled_empty_and_two_globs();
+    expression_with_non_trivia_glob_issue_144458();
+    expression_with_basename_globs();
+    falsy_expression_pattern_and_path();
+    expression_pattern_basename();
+    expression_pattern_basename_terms();
+    expression_pattern_optimization_for_basenames();
+    trailing_slash();
+    expression_pattern_path();
+    expression_pattern_paths();
+    expression_pattern_optimization_for_paths();
+    case_insensitive_match();
+    exceptions_carve_paths_and_their_children_out_of_excludes();
+    disabled_and_escaped_exception_keys_and_ignore_case();
+    sibling_clauses_are_subject_to_exceptions();
+    get_exclude_exceptions_ignores_disabled_empty_and_absolute_exceptions();
+    evaluates_exclude_tree_entries();
+    could_exception_match_beneath();
+    exceptions_do_not_re_include_version_control_folders_unless_named();
+    version_control_exception_guards_follow_the_glob_casing();
+    literal_patterns_without_glob_metacharacters();
+    literal_brace_groups_match_large_path_lists_without_regex_limits();
+    oversized_wildcard_patterns_fail_safe();
+    accepted_exclude_exceptions_cover_descendants_past_the_regex_limit();
+    consecutive_stars_in_a_segment_collapse();
+}

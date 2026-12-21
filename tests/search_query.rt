@@ -1,0 +1,51 @@
+
+
+use super::*;
+
+fn settings(_: &Path, key: &str) -> Value {
+    match key {
+        "files.exclude" => crate::json_value::Value::Object(vec![("**/.git".to_owned(), crate::json_value::Value::from((true).clone())), ("**/files-exclude/**".to_owned(), crate::json_value::Value::from((true).clone()))].into_iter().collect()),
+        "search.exclude" => crate::json_value::Value::Object(vec![("**/node_modules".to_owned(), crate::json_value::Value::from((true).clone())), ("**/.git".to_owned(), crate::json_value::Value::from((false).clone()))].into_iter().collect()),
+        "search.useIgnoreFiles" | "search.followSymlinks" => crate::json_value::Value::from((true).clone()),
+        _ => Value::Null,
+    }
+}
+
+fn file_query_merges_setting_excludes_and_keeps_the_callers_apart() {
+    let options = crate::json_value::Value::Object(vec![("includePattern".to_owned(), crate::json_value::Value::from(("**/image.png").clone())), ("excludePattern".to_owned(), crate::json_value::Value::Array(vec![crate::json_value::Value::Object(vec![("pattern".to_owned(), crate::json_value::Value::from(("**/sub/**").clone()))].into_iter().collect()), crate::json_value::Value::Object(vec![("pattern".to_owned(), crate::json_value::Value::from(("!x").clone()))].into_iter().collect())])), ("maxResults".to_owned(), crate::json_value::Value::from((5).clone()))].into_iter().collect());
+    let query = file_query(&[PathBuf::from("/w")], &options, &settings);
+    assert_eq!(query.include_pattern, Some(crate::json_value::Value::Object(vec![("**/image.png".to_owned(), crate::json_value::Value::from((true).clone()))].into_iter().collect()).as_object().unwrap().clone()));
+    assert_eq!(query.exclude_pattern, Some(crate::json_value::Value::Object(vec![("**/sub/**".to_owned(), crate::json_value::Value::from((true).clone())), ("{!}x".to_owned(), crate::json_value::Value::from((true).clone()))].into_iter().collect()).as_object().unwrap().clone()));
+    assert_eq!(query.max_results, Some(5));
+    let folder = &query.folder_queries[0];
+    assert_eq!(folder.exclude_pattern, Some(crate::json_value::Value::Object(vec![("**/.git".to_owned(), crate::json_value::Value::from((false).clone())), ("**/files-exclude/**".to_owned(), crate::json_value::Value::from((true).clone())), ("**/node_modules".to_owned(), crate::json_value::Value::from((true).clone()))].into_iter().collect()).as_object().unwrap().clone()));
+    assert!(!folder.disregard_ignore_files && folder.disregard_parent_ignore_files && !folder.ignore_symlinks);
+    assert_eq!(folder.folder_name, None);
+}
+
+fn options_override_settings() {
+    let options = crate::json_value::Value::Object(vec![("disregardSearchExcludeSettings".to_owned(), crate::json_value::Value::from((true).clone())), ("disregardIgnoreFiles".to_owned(), crate::json_value::Value::from((true).clone())), ("ignoreSymlinks".to_owned(), crate::json_value::Value::from((true).clone()))].into_iter().collect());
+    let query = file_query(&[PathBuf::from("/a"), PathBuf::from("/b")], &options, &settings);
+    let folder = &query.folder_queries[1];
+    assert_eq!(folder.exclude_pattern, Some(crate::json_value::Value::Object(vec![("**/.git".to_owned(), crate::json_value::Value::from((true).clone())), ("**/files-exclude/**".to_owned(), crate::json_value::Value::from((true).clone()))].into_iter().collect()).as_object().unwrap().clone()));
+    assert!(folder.disregard_ignore_files && folder.ignore_symlinks);
+    assert_eq!(folder.folder_name.as_deref(), Some("b"));
+    let query = file_query(&[PathBuf::from("/a")], &crate::json_value::Value::Object(vec![("disregardExcludeSettings".to_owned(), crate::json_value::Value::from((true).clone()))].into_iter().collect()), &settings);
+    assert_eq!(query.folder_queries[0].exclude_pattern, None);
+}
+
+fn content_pattern_follows_smart_case_and_multiline() {
+    let pattern = content_pattern(&crate::json_value::Value::Object(vec![("pattern".to_owned(), crate::json_value::Value::from(("Foo").clone())), ("isRegExp".to_owned(), crate::json_value::Value::from((false).clone()))].into_iter().collect()), &crate::json_value::Value::Object(vec![("isSmartCase".to_owned(), crate::json_value::Value::from((true).clone()))].into_iter().collect()));
+    assert!(pattern.is_case_sensitive && !pattern.is_multiline);
+    let pattern = content_pattern(&crate::json_value::Value::Object(vec![("pattern".to_owned(), crate::json_value::Value::from(("\\Woo").clone())), ("isRegExp".to_owned(), crate::json_value::Value::from((true).clone()))].into_iter().collect()), &crate::json_value::Value::Object(vec![("isSmartCase".to_owned(), crate::json_value::Value::from((true).clone()))].into_iter().collect()));
+    assert!(!pattern.is_case_sensitive && pattern.is_multiline);
+    let pattern = content_pattern(&crate::json_value::Value::Object(vec![("pattern".to_owned(), crate::json_value::Value::from(("a\nb").clone())), ("isRegExp".to_owned(), crate::json_value::Value::from((true).clone()))].into_iter().collect()), &crate::json_value::Value::Object(crate::json_value::Map::new()));
+    assert_eq!(pattern.pattern, "a\\nb");
+    assert!(pattern.is_multiline);
+}
+
+pub fn run() {
+    file_query_merges_setting_excludes_and_keeps_the_callers_apart();
+    options_override_settings();
+    content_pattern_follows_smart_case_and_multiline();
+}

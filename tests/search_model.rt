@@ -1,0 +1,192 @@
+use std::path::Path;
+
+use crate::json_value::Value;
+
+use super::*;
+
+fn one_line(line: usize, start: usize, end: usize) -> SearchRange {
+    SearchRange { start_line: line, start_column: start, end_line: line, end_column: end }
+}
+
+/// `new TextSearchMatch(preview, range)`: the preview line holds the match at the range's columns.
+fn text_search_match(preview: &str, range: SearchRange) -> Value {
+    let preview_range = one_line(0, range.start_column, range.end_column);
+    let json_range = |range:SearchRange| Value::Object(vec![("startLineNumber".into(),Value::from(range.start_line as u64)),("startColumn".into(),Value::from(range.start_column as u64)),("endLineNumber".into(),Value::from(range.end_line as u64)),("endColumn".into(),Value::from(range.end_column as u64))].into_iter().collect());
+    let location=Value::Object(vec![("preview".into(),json_range(preview_range)),("source".into(),json_range(range))].into_iter().collect());
+    Value::Object(vec![("previewText".into(),Value::from(preview)),("rangeLocations".into(),Value::Array(vec![location]))].into_iter().collect())
+}
+
+
+fn line_match() {
+    let line_match = Match::new(vec!["0 foo bar".to_string()], one_line(0, 2, 5), one_line(1, 0, 5));
+    assert_eq!(line_match.text(), "0 foo bar");
+    assert_eq!(line_match.range, one_line(1, 0, 5));
+    assert_eq!(line_match.full_match_text(false), "foo");
+    assert_eq!(line_match.full_match_text(true), "0 foo bar");
+}
+
+
+fn line_match_remove() {
+    let mut result = SearchResult::default();
+    result.add(0, Path::new("/folder/file.txt"), &[text_search_match("foo bar", one_line(1, 0, 3))]);
+    result.remove_match(0, 0);
+    assert!(result.is_empty());
+}
+
+
+fn adding_a_raw_match_adds_a_file_match_with_line_matches() {
+    let mut result = SearchResult::default();
+    result.add(0, Path::new("/root/1"), &[text_search_match("preview 1", one_line(1, 1, 4)), text_search_match("preview 1", one_line(1, 4, 11)), text_search_match("preview 2", one_line(1, 0, 1))]);
+    assert_eq!(result.count(), 3);
+    assert_eq!(result.files.len(), 1);
+    let matches = &result.files[0].matches;
+    let summary: Vec<(&str, SearchRange)> = matches.iter().map(|found| (found.text(), found.range)).collect();
+    assert_eq!(summary, vec![("preview 2", one_line(1, 0, 1)), ("preview 1", one_line(1, 1, 4)), ("preview 1", one_line(1, 4, 11))]);
+}
+
+
+fn adding_multiple_raw_matches() {
+    let mut result = SearchResult::default();
+    result.add(0, Path::new("/root/1"), &[text_search_match("preview 1", one_line(1, 1, 4)), text_search_match("preview 1", one_line(1, 4, 11))]);
+    result.add(0, Path::new("/root/2"), &[text_search_match("preview 2", one_line(1, 0, 1))]);
+    assert_eq!(result.count(), 3);
+    assert_eq!(result.file_count(), 2);
+    assert_eq!(result.files[0].path, Path::new("/root/1"));
+    assert_eq!(result.files[0].matches.len(), 2);
+    assert_eq!(result.files[1].matches[0].text(), "preview 2");
+}
+
+
+fn the_same_match_is_added_once() {
+    let mut result = SearchResult::default();
+    result.add(0, Path::new("/root/1"), &[text_search_match("preview 1", one_line(1, 1, 4))]);
+    result.add(0, Path::new("/root/1"), &[text_search_match("preview 1", one_line(1, 1, 4))]);
+    assert_eq!(result.count(), 1);
+}
+
+
+fn context_lines_add_no_match() {
+    let mut result = SearchResult::default();
+    result.add(0, Path::new("/root/1"), &[Value::Object(vec![("text".to_string(),Value::String("context".to_string())),("lineNumber".to_string(),Value::from(3))].into_iter().collect())]);
+    assert!(result.is_empty());
+}
+
+
+fn comparer() {
+    let file = |path: &str| FileMatch { path: path.into(), folder: 0, ..FileMatch::default() };
+    assert_eq!(compare_file_matches(&file("/foo"), &file("/with/path")), Ordering::Less);
+    assert_eq!(compare_file_matches(&file("/with/path"), &file("/foo")), Ordering::Greater);
+    assert_eq!(compare_file_matches(&file("/foo"), &file("/foo")), Ordering::Equal);
+    assert_eq!(compare_file_matches(&file("/with/path"), &file("/with/path/foo")), Ordering::Less);
+    // By default, path < path2.
+    assert_eq!(compare_file_matches(&file("/with/path/foo10"), &file("/with/path2/foo1")), Ordering::Less);
+}
+
+
+fn cross_folder_comparer() {
+    let file = |path: &str, folder| FileMatch { path: path.into(), folder, ..FileMatch::default() };
+    assert_eq!(compare_file_matches(&file("/voo/foo.a", 0), &file("/with/path.c", 1)), Ordering::Less);
+    assert_eq!(compare_file_matches(&file("/with/path.c", 1), &file("/with/path/bar.b", 1)), Ordering::Less);
+}
+
+
+fn preview_cuts_the_text_before_the_match() {
+    let text = "export function compareFileNames(one: string, other: string): number {";
+    let start = text.find("one").unwrap();
+    let found = Match::new(vec![text.to_string()], one_line(0, start, start + 3), one_line(4, start, start + 3));
+    let preview = found.preview();
+    assert_eq!(preview.before, "\u{2026}function compareFileNames(");
+    assert_eq!(preview.full_before, &text[..start]);
+    assert_eq!(preview.inside, "one");
+    assert_eq!(preview.after, ": string, other: string): number {");
+}
+
+
+fn preview_of_a_match_over_lines_ends_with_its_first_line() {
+    let found = Match::new(vec!["foo bar".to_string(), "baz".to_string()], SearchRange { start_line: 0, start_column: 4, end_line: 1, end_column: 1 }, one_line(0, 4, 7));
+    assert_eq!(found.match_string(), "bar");
+    assert_eq!(found.full_match_text(false), "bar\nb");
+    assert_eq!(found.preview().after, "");
+}
+
+
+fn lcut() {
+    use super::lcut;
+    assert_eq!(lcut("foo bar", 0, ""), "");
+    assert_eq!(lcut("foo bar", 1, ""), "bar");
+    assert_eq!(lcut("foo bar", 3, ""), "bar");
+    assert_eq!(lcut("foo bar", 4, ""), "bar");
+    assert_eq!(lcut("foo bar", 5, ""), "foo bar");
+    assert_eq!(lcut("test string 0.1.2.3", 3, ""), "2.3");
+    assert_eq!(lcut("foo bar", 0, "\u{2026}"), "\u{2026}");
+    assert_eq!(lcut("foo bar", 1, "\u{2026}"), "\u{2026}bar");
+    assert_eq!(lcut("foo bar", 3, "\u{2026}"), "\u{2026}bar");
+    assert_eq!(lcut("foo bar", 4, "\u{2026}"), "\u{2026}bar");
+    assert_eq!(lcut("foo bar", 5, "\u{2026}"), "foo bar");
+    assert_eq!(lcut("test string 0.1.2.3", 3, "\u{2026}"), "\u{2026}2.3");
+    assert_eq!(lcut("", 10, ""), "");
+    assert_eq!(lcut("a", 10, ""), "a");
+    assert_eq!(lcut(" a", 10, ""), "a");
+    assert_eq!(lcut("            a", 10, ""), "a");
+    assert_eq!(lcut(" bbbb       a", 10, ""), "bbbb       a");
+    assert_eq!(lcut("............a", 10, ""), "............a");
+    assert_eq!(lcut("", 10, "\u{2026}"), "");
+    assert_eq!(lcut("a", 10, "\u{2026}"), "a");
+    assert_eq!(lcut(" a", 10, "\u{2026}"), "a");
+    assert_eq!(lcut("            a", 10, "\u{2026}"), "a");
+    assert_eq!(lcut(" bbbb       a", 10, "\u{2026}"), "bbbb       a");
+    assert_eq!(lcut("............a", 10, "\u{2026}"), "............a");
+}
+
+
+fn matches_follow_model_and_dismissed_stay_out() {
+    let mut file = FileMatch { path: "/folder/file.txt".into(), folder: 0, ..FileMatch::default() };
+    let lines = vec!["the ąthe".to_string(), "other the".to_string()];
+    let ranges=[one_line(0,0,3),one_line(0,5,8),one_line(1,1,4),one_line(1,6,9)];
+    file.update_from_ranges(&lines, &ranges);
+    let observed: Vec<_> = file.matches.iter().map(|m| (m.range.start_line, m.range.start_column)).collect();
+    assert_eq!(observed, vec![(0, 0), (0, 5), (1, 1), (1, 6)]);
+    assert_eq!(file.matches[1].preview().inside, "the");
+    let mut result = SearchResult { files: vec![file] };
+    result.remove_match(0, 1);
+    result.files[0].update_from_ranges(&lines, &ranges);
+    assert_eq!(result.files[0].matches.len(), 3);
+    assert_eq!(result.count(), 3);
+}
+
+/// searchHelpers.test.ts `getTextSearchMatchWithModelContext`: a model of 100 lines, each its 1-based number.
+fn model_context(match_lines: &[usize], context: usize) -> Vec<usize> {
+    let lines: Vec<String> = (1..=100).map(|line| line.to_string()).collect();
+    let ranges:Vec<_>=match_lines.iter().map(|line|one_line(*line,0,lines[*line].len())).collect();
+    let mut file = FileMatch { path: "/folder/file.txt".into(), ..FileMatch::default() };
+    file.update_from_ranges(&lines, &ranges);
+    file.add_model_context(&lines, context);
+    assert!(file.context.iter().all(|(line, text)| *text == line.to_string()));
+    file.context.into_keys().collect()
+}
+
+
+fn model_context_lines() {
+    assert_eq!(model_context(&[1], 0), Vec::<usize>::new());
+    assert_eq!(model_context(&[1], 1), vec![1, 3]);
+    assert_eq!(model_context(&[1, 2], 1), vec![1, 4]);
+    assert_eq!(model_context(&[0, 99], 1), vec![2, 99]);
+}
+
+
+fn localized_search_messages_preserve_patterns_and_replacements() {
+    {
+        let _pack = crate::nls::test_pack::set(Value::Object(vec![("vs/workbench/contrib/search/browser/searchView".to_string(),Value::Object(vec![("noResultsIncludesExcludes".to_string(),Value::String("Pomiń {1}, szukaj w {0}".to_string())),("search.file.result".to_string(),Value::String("{0} wynik w {1} pliku".to_string())),("search.file.results".to_string(),Value::String("{0} wyniki w {1} pliku".to_string())),("search.files.results".to_string(),Value::String("Pliki: {1}, wyniki: {0}".to_string())),("removeAll.occurrences.files.confirmation.message".to_string(),Value::String("Zamienić na {2} w {1} plikach ({0})?".to_string())),("replaceAll.occurrences.files.message".to_string(),Value::String("Zamieniono {0} na {2}.".to_string()))].into_iter().collect()))].into_iter().collect()));
+        let (message, link) = no_results_message(true, false, "src/{1}", "*.rs");
+        assert_eq!(message, "Pomiń *.rs, szukaj w src/{1}");
+        assert_eq!(link.label(), "Search again in all files");
+        assert_eq!(result_count_message(1, 1), "1 wynik w 1 pliku");
+        assert_eq!(result_count_message(3, 1), "3 wyniki w 1 pliku");
+        assert_eq!(result_count_message(3, 2), "Pliki: 2, wyniki: 3");
+        assert_eq!(replace_all_confirmation_message(3, 2, "$1 {0}"), "Zamienić na $1 {0} w 2 plikach (3)?");
+        assert_eq!(after_replace_all_message(3, 2, "$1 {0}"), "Zamieniono 3 na $1 {0}.");
+    }
+    assert_eq!(result_count_message(3, 2), "3 results in 2 files");
+}
+
+pub fn run(){line_match();line_match_remove();adding_a_raw_match_adds_a_file_match_with_line_matches();adding_multiple_raw_matches();the_same_match_is_added_once();context_lines_add_no_match();comparer();cross_folder_comparer();preview_cuts_the_text_before_the_match();preview_of_a_match_over_lines_ends_with_its_first_line();lcut();matches_follow_model_and_dismissed_stay_out();model_context_lines();localized_search_messages_preserve_patterns_and_replacements();}

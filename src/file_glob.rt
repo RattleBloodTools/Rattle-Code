@@ -1,0 +1,734 @@
+// Adapted from RSCode: native/crates/files/src/glob.rs
+//! Port of base/common/glob.ts: VS Code's glob dialect (`*` within a segment, `**` across segments, `{a,b}`, `[...]`),
+//! the trivial-pattern shortcuts that give `**/name` and `{**/*.a,**/*.b}` their own semantics, expressions with
+//! sibling clauses, and exclude expressions with `!` exceptions. Paths are matched as given, on macOS (`/` separator,
+//! `isLinux` false). Relative patterns (`IRelativePattern`) are not ported: callers pass folder-relative paths.
+
+use std::collections::{HashMap, HashSet};
+use std::sync::{LazyLock, Mutex};
+
+use crate::glob_regex::GlobRegex;
+use crate::json_value::{Map,Value};
+
+pub const GLOBSTAR: &str = "**";
+pub const GLOB_SPLIT: char = '/';
+
+const PATH_REGEX: &str = r"[/\\]";
+/// glob.ts `MAX_REGEX_LENGTH`: a longer pattern, or one whose regex grows past it, matches nothing (#352206).
+const MAX_REGEX_LENGTH: usize = 8192;
+const NO_PATH_REGEX: &str = r"[^/\\]";
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub struct Options {
+    pub trim_for_exclusions: bool,
+    pub ignore_case: bool,
+}
+
+/// A parsed pattern or expression: `matches` returns the matching pattern's text, like upstream's `ParsedExpression`.
+#[derive(Clone, Debug)]
+pub struct Glob {
+    matcher: Matcher,
+    ignore_case: bool,
+    /// `basenames` and `patterns`: set on basename patterns so an expression can aggregate them into one lookup.
+    basenames: Vec<String>,
+    patterns: Vec<String>,
+    all_basenames: Vec<String>,
+    all_paths: Vec<String>,
+}
+
+#[derive(Clone, Debug)]
+enum Matcher {
+    Null,
+    EndsWith { suffix: String, pattern: String },
+    Basename { base: String, pattern: String },
+    AnyOf { globs: Vec<Glob>, pattern: String },
+    Path { target: String, match_path_ends: bool, pattern: String },
+    Regex { regex: GlobRegex, pattern: String },
+    /// A pattern without metacharacters, or `{a,b}` of them: the path equals one of the targets.
+    Literal { targets: Vec<String>, pattern: String },
+    Aggregate,
+    Sibling { inner: Box<Glob>, when: String, pattern: String },
+    Expression { globs: Vec<Glob>, requires_siblings: bool },
+}
+
+pub fn match_pattern(pattern: &str, path: &str, options: Options) -> bool {
+    !pattern.is_empty() && parse(pattern, options).matches(path, None, None).is_some()
+}
+
+pub fn parse(pattern: &str, options: Options) -> Glob {
+    parse_pattern(pattern, options)
+}
+
+/// `parse(expression)`: keys are patterns; `false` disables one, `{ "when": "$(basename).ts" }` makes it depend on a
+/// sibling, and any other value enables it.
+pub fn parse_expression(expression: &Map, options: Options) -> Glob {
+    let mut globs = Vec::new();
+    for (pattern, value) in expression {
+        let glob = parse_expression_pattern(pattern, value, options);
+        if !glob.is_empty() {
+            globs.push(glob);
+        }
+    }
+    let globs = aggregate_basename_matches(globs, None, options.ignore_case);
+    if globs.is_empty() {
+        return Glob::null(options.ignore_case);
+    }
+    let requires_siblings = globs.iter().any(|glob| matches!(glob.matcher, Matcher::Sibling { .. }));
+    if !requires_siblings && globs.len() == 1 {
+        return globs.into_iter().next().expect("one glob");
+    }
+    let mut result = Glob::null(options.ignore_case);
+    result.all_basenames = globs.iter().find(|glob| !glob.all_basenames.is_empty()).map(|glob| glob.all_basenames.clone()).unwrap_or_default();
+    result.all_paths = globs.iter().flat_map(|glob| glob.all_paths.clone()).collect();
+    result.matcher = Matcher::Expression { globs, requires_siblings };
+    result
+}
+
+impl Glob {
+    fn null(ignore_case: bool) -> Self {
+        Glob { matcher: Matcher::Null, ignore_case, basenames: Vec::new(), patterns: Vec::new(), all_basenames: Vec::new(), all_paths: Vec::new() }
+    }
+
+    fn with(matcher: Matcher, ignore_case: bool) -> Self {
+        Glob { matcher, ..Glob::null(ignore_case) }
+    }
+
+    /// `isEmptyPattern`: the pattern never matches anything.
+    pub fn is_empty(&self) -> bool {
+        matches!(self.matcher, Matcher::Null)
+    }
+
+    /// `getBasenameTerms`.
+    pub fn basename_terms(&self) -> &[String] {
+        &self.all_basenames
+    }
+
+    /// `getPathTerms`.
+    pub fn path_terms(&self) -> &[String] {
+        &self.all_paths
+    }
+
+    pub fn is_match(&self, path: &str) -> bool {
+        self.matches(path, None, None).is_some()
+    }
+
+    /// The matching pattern, or None. `basename` saves recomputing it; `has_sibling` answers sibling clauses.
+    pub fn matches(&self, path: &str, basename: Option<&str>, has_sibling: Option<&dyn Fn(&str) -> bool>) -> Option<&str> {
+        self.test(path, basename.filter(|name| !name.is_empty()), None, has_sibling)
+    }
+
+    fn test(&self, path: &str, basename: Option<&str>, name: Option<&str>, has_sibling: Option<&dyn Fn(&str) -> bool>) -> Option<&str> {
+        match &self.matcher {
+            Matcher::Null => None,
+            Matcher::EndsWith { suffix, pattern } => self.ends_with(path, suffix).then_some(pattern.as_str()),
+            Matcher::Basename { base, pattern } => {
+                let hit = match basename {
+                    Some(basename) => self.equals(basename, base),
+                    None => self.equals(path, base) || self.ends_with(path, &format!("/{base}")) || self.ends_with(path, &format!("\\{base}")),
+                };
+                hit.then_some(pattern.as_str())
+            }
+            Matcher::AnyOf { globs, pattern } => globs.iter().any(|glob| glob.test(path, basename, None, None).is_some()).then_some(pattern.as_str()),
+            Matcher::Path { target, match_path_ends, pattern } => {
+                let hit = self.equals(path, target) || (*match_path_ends && self.ends_with(path, &format!("/{target}")));
+                hit.then_some(pattern.as_str())
+            }
+            Matcher::Regex { regex, pattern } => regex.is_match(path).then_some(pattern.as_str()),
+            Matcher::Literal { targets, pattern } => {
+                targets.iter().any(|target| matches_literal(target, path, self.ignore_case)).then_some(pattern.as_str())
+            }
+            Matcher::Aggregate => {
+                let basename = basename.unwrap_or_else(|| path.rsplit(['/', '\\']).next().unwrap_or(path));
+                let index = self.basenames.iter().position(|candidate| self.equals(candidate, basename))?;
+                Some(self.patterns[index].as_str())
+            }
+            Matcher::Sibling { inner, when, pattern } => {
+                let has_sibling = has_sibling?;
+                inner.test(path, basename, None, None)?;
+                let clause = when.replacen("$(basename)", name.unwrap_or_default(), 1);
+                has_sibling(&clause).then_some(pattern.as_str())
+            }
+            Matcher::Expression { globs, requires_siblings } => {
+                let mut base = basename.map(str::to_string);
+                let mut name: Option<String> = None;
+                for glob in globs {
+                    if *requires_siblings && matches!(glob.matcher, Matcher::Sibling { .. }) && has_sibling.is_some() {
+                        let base = base.get_or_insert_with(|| path_basename(path).to_string());
+                        if name.is_none() {
+                            name = Some(base[..base.len() - extname(path).len()].to_string());
+                        }
+                    }
+                    if let Some(pattern) = glob.test(path, base.as_deref().filter(|base| !base.is_empty()), name.as_deref(), has_sibling) {
+                        return Some(pattern);
+                    }
+                }
+                None
+            }
+        }
+    }
+
+    fn equals(&self, a: &str, b: &str) -> bool {
+        if self.ignore_case { a.eq_ignore_ascii_case(b) } else { a == b }
+    }
+
+    fn ends_with(&self, text: &str, suffix: &str) -> bool {
+        if !self.ignore_case {
+            return text.ends_with(suffix);
+        }
+        text.len() >= suffix.len() && text.as_bytes()[text.len() - suffix.len()..].eq_ignore_ascii_case(suffix.as_bytes())
+    }
+}
+
+fn path_basename(path: &str) -> &str {
+    path.trim_end_matches('/').rsplit('/').next().unwrap_or_default()
+}
+
+/// posix `extname`: from the last dot of the basename, unless the basename starts with it.
+fn extname(path: &str) -> &str {
+    let base = path_basename(path);
+    match base.rfind('.') {
+        Some(index) if index > 0 => &base[index..],
+        _ => "",
+    }
+}
+
+fn stars_to_regex(star_count: usize, is_last_pattern: bool) -> String {
+    match star_count {
+        0 => String::new(),
+        1 => format!("{NO_PATH_REGEX}*?"),
+        _ => {
+            let tail = if is_last_pattern { format!("|{PATH_REGEX}{NO_PATH_REGEX}+") } else { String::new() };
+            format!("(?:{PATH_REGEX}|{NO_PATH_REGEX}+{PATH_REGEX}{tail})*?")
+        }
+    }
+}
+
+pub fn split_glob_aware(pattern: &str, split_char: char) -> Vec<String> {
+    let mut segments = Vec::new();
+    let mut in_braces = false;
+    let mut in_brackets = false;
+    let mut current = String::new();
+    for char in pattern.chars() {
+        if char == split_char && !in_braces && !in_brackets {
+            segments.push(std::mem::take(&mut current));
+            continue;
+        }
+        match char {
+            '{' => in_braces = true,
+            '}' => in_braces = false,
+            '[' => in_brackets = true,
+            ']' => in_brackets = false,
+            _ => {}
+        }
+        current.push(char);
+    }
+    if !current.is_empty() {
+        segments.push(current);
+    }
+    segments
+}
+
+fn escape_char(char: char) -> String {
+    if "\\.+*?()|[]{}^$#&-~".contains(char) {format!("\\{char}")}else{char.to_string()}
+}
+
+/// The regex source, or None once it grows past `max_length` (#352206).
+fn parse_regex(pattern: &str, max_length: usize) -> Option<String> {
+    if pattern.is_empty() {
+        return Some(String::new());
+    }
+    let segments = split_glob_aware(pattern, GLOB_SPLIT);
+    if segments.iter().all(|segment| segment == GLOBSTAR) {
+        return Some(".*".to_string());
+    }
+    let mut regex = String::new();
+    let mut previous_segment_was_globstar = false;
+    for (index, segment) in segments.iter().enumerate() {
+        if segment == GLOBSTAR {
+            if !previous_segment_was_globstar {
+                regex += &stars_to_regex(2, index == segments.len() - 1);
+            }
+            if regex.len() > max_length {
+                return None;
+            }
+            previous_segment_was_globstar = true;
+            continue;
+        }
+        let mut in_braces = false;
+        let mut brace_value = String::new();
+        let mut in_brackets = false;
+        let mut bracket_value = String::new();
+        let mut previous_char_was_star = false;
+        for char in segment.chars() {
+            if char != '}' && in_braces {
+                brace_value.push(char);
+                continue;
+            }
+            // `]` is only a literal as the first character in brackets.
+            if in_brackets && (char != ']' || bracket_value.is_empty()) {
+                bracket_value += &match char {
+                    '-' => "-".to_string(),
+                    '^' | '!' if bracket_value.is_empty() => "^".to_string(),
+                    GLOB_SPLIT => String::new(),
+                    _ => escape_char(char),
+                };
+                continue;
+            }
+            // `a*****z` is one star: each would add a lazy quantifier to backtrack through.
+            if char == '*' {
+                if !previous_char_was_star {
+                    regex += &stars_to_regex(1, false);
+                    previous_char_was_star = true;
+                }
+                if regex.len() > max_length {
+                    return None;
+                }
+                continue;
+            }
+            previous_char_was_star = false;
+            match char {
+                '{' => in_braces = true,
+                '[' => in_brackets = true,
+                '}' => {
+                    let mut remaining = max_length.checked_sub(regex.len() + 4)?;
+                    let mut parts = Vec::new();
+                    for (index, choice) in split_glob_aware(&brace_value, ',').iter().enumerate() {
+                        if index > 0 {
+                            remaining = remaining.checked_sub(1)?;
+                        }
+                        let part = parse_regex(choice, remaining)?;
+                        remaining -= part.len();
+                        parts.push(part);
+                    }
+                    regex += &format!("(?:{})", parts.join("|"));
+                    in_braces = false;
+                    brace_value.clear();
+                }
+                ']' => {
+                    regex += &bracket_class(&bracket_value);
+                    in_brackets = false;
+                    bracket_value.clear();
+                }
+                '?' => regex += NO_PATH_REGEX,
+                _ => regex += &escape_char(char),
+            }
+            if regex.len() > max_length {
+                return None;
+            }
+        }
+        // The slash split on, unless only a trailing globstar follows: `some/**/*.js` must not match `something`.
+        let more_follows = index < segments.len() - 1 && (segments[index + 1] != GLOBSTAR || index + 2 < segments.len());
+        if more_follows {
+            regex += PATH_REGEX;
+        }
+        if regex.len() > max_length {
+            return None;
+        }
+        previous_segment_was_globstar = false;
+    }
+    Some(regex)
+}
+
+/// JavaScript's `[]` matches nothing and `[^]` any character; Rust's regex rejects both.
+fn bracket_class(value: &str) -> String {
+    match value {
+        "" => "[a&&b]".to_string(),
+        "^" => "(?s:.)".to_string(),
+        _ => format!("[{value}]"),
+    }
+}
+
+fn word(s:&str)->bool { !s.is_empty() && s.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b,b'_'|b'.'|b'-')) }
+fn path_words(s:&str)->bool { let s=s.strip_suffix('/').unwrap_or(s); !s.is_empty() && s.split('/').all(word) }
+fn trivial_braces(pattern:&str,trim:bool)->bool {
+    let Some(body)=pattern.strip_prefix('{').and_then(|s|s.strip_suffix('}'))else{return false;};
+    body.split(',').all(|s| {let Some(rest)=s.strip_prefix("**/")else{return false;};let rest=rest.strip_prefix('*').unwrap_or(rest);
+        let rest=if trim {rest.strip_suffix("/**").or_else(||rest.strip_suffix('/')).unwrap_or(rest)}else{rest.strip_suffix('/').unwrap_or(rest)};word(rest)})
+}
+/// glob.ts `CACHE`: a pattern is parsed, and its regex compiled, once per options.
+fn parse_pattern(pattern: &str, options: Options) -> Glob {
+    // shortcut: emptied when full where upstream's LRUCache drops the oldest entry; LRU if a workspace nears 10000 patterns.
+    static CACHE: LazyLock<Mutex<HashMap<(String, Options), Glob>>> = LazyLock::new(Mutex::default);
+    let pattern = pattern.trim();
+    if pattern.len() > MAX_REGEX_LENGTH {
+        return parse_uncached(pattern, options);
+    }
+    let key = (pattern.to_string(), options);
+    if let Some(glob) = CACHE.lock().unwrap().get(&key) {
+        return glob.clone();
+    }
+    let glob = parse_uncached(pattern, options);
+    if glob.is_empty() {
+        return glob;
+    }
+    let mut cache = CACHE.lock().unwrap();
+    if cache.len() >= 10000 {
+        cache.clear();
+    }
+    cache.insert(key, glob.clone());
+    glob
+}
+
+fn parse_uncached(pattern: &str, options: Options) -> Glob {
+    let ignore_case = options.ignore_case;
+    let pattern = pattern.trim();
+    if pattern.is_empty() {
+        return Glob::null(ignore_case);
+    }
+    let trimmed = if options.trim_for_exclusions && pattern.ends_with("/**") { &pattern[..pattern.len() - 2] } else { pattern };
+    let owned = pattern.to_string();
+    if pattern.strip_prefix("**/*.").is_some_and(word) {
+        return Glob::with(Matcher::EndsWith { suffix: pattern[4..].to_string(), pattern: owned }, ignore_case);
+    }
+    if let Some(base)=trimmed.strip_prefix("**/").map(|s|s.strip_suffix('/').unwrap_or(s)).filter(|s|word(s)) {
+        let base=base.to_owned();let mut glob=Glob::with(Matcher::Basename {base:base.clone(),pattern:owned.clone()},ignore_case);
+        glob.basenames=vec![base.clone()];glob.patterns=vec![owned];glob.all_basenames=vec![base];return glob;
+    }
+    if trivial_braces(pattern,options.trim_for_exclusions) {return trivia3(pattern,options);}
+    if let Some(target)=trimmed.strip_prefix("**/").filter(|s|path_words(s)) {
+        return path_glob(target.strip_suffix('/').unwrap_or(target).to_string(),owned,true,ignore_case);
+    }
+    if path_words(trimmed) {return path_glob(trimmed.strip_suffix('/').unwrap_or(trimmed).to_string(),owned,false,ignore_case);}
+    parse_literal_or_regex(pattern, ignore_case)
+}
+
+/// `toLiteral`, `toLiteralBraces` or `toRegExp`: literals skip the regex and its length cap.
+fn parse_literal_or_regex(pattern: &str, ignore_case: bool) -> Glob {
+    let owned = pattern.to_string();
+    let has_metacharacters = |text: &str| text.contains(['*', '?', '{', '}', '[', ']']);
+    if !has_metacharacters(pattern) {
+        let target = pattern.strip_suffix(GLOB_SPLIT).unwrap_or(pattern).to_string();
+        return Glob::with(Matcher::Literal { targets: vec![target], pattern: owned }, ignore_case);
+    }
+    if pattern.len() >= 2 && pattern.starts_with('{') && pattern.ends_with('}') && !has_metacharacters(&pattern[1..pattern.len() - 1]) {
+        let mut choices = split_glob_aware(&pattern[1..pattern.len() - 1], ',');
+        if choices.is_empty() {
+            choices.push(String::new());
+        }
+        let targets = choices.iter().map(|choice| choice.strip_suffix(GLOB_SPLIT).unwrap_or(choice).to_string()).collect();
+        return Glob::with(Matcher::Literal { targets, pattern: owned }, ignore_case);
+    }
+    if pattern.len() > MAX_REGEX_LENGTH {
+        return Glob::null(ignore_case);
+    }
+    let Some(source) = parse_regex(pattern, MAX_REGEX_LENGTH) else { return Glob::null(ignore_case) };
+    match GlobRegex::new(&source, ignore_case) {
+        Some(regex) => Glob::with(Matcher::Regex { regex, pattern: owned }, ignore_case),
+        None => Glob::null(ignore_case),
+    }
+}
+
+/// `matchesLiteral`: a `/` of the target matches either separator; with `ignore_case` characters compare as
+/// `canonicalizeIgnoreCaseCode` does, so `ς` matches `Σ` but the Kelvin sign never matches `k`.
+fn matches_literal(target: &str, path: &str, ignore_case: bool) -> bool {
+    target.chars().count() == path.chars().count()
+        && target.chars().zip(path.chars()).all(|(target, path)| {
+            target == path || (target == '/' && path == '\\') || (ignore_case && canonical_ignore_case(target) == canonical_ignore_case(path))
+        })
+}
+
+fn canonical_ignore_case(char: char) -> char {
+    if char.is_ascii() {
+        return char.to_ascii_uppercase();
+    }
+    let mut upper = char.to_uppercase();
+    match (upper.next(), upper.next()) {
+        (Some(upper), None) if !upper.is_ascii() => upper,
+        _ => char,
+    }
+}
+
+/// `{**/*.txt,**/*.png}`: each alternative parsed on its own, basename ones aggregated.
+fn trivia3(pattern: &str, options: Options) -> Glob {
+    let globs: Vec<Glob> = pattern[1..pattern.len() - 1]
+        .split(',')
+        .map(|alternative| parse_pattern(alternative, options))
+        .filter(|glob| !glob.is_empty())
+        .collect();
+    let mut globs = aggregate_basename_matches(globs, Some(pattern), options.ignore_case);
+    match globs.len() {
+        0 => return Glob::null(options.ignore_case),
+        1 => return globs.pop().expect("one glob"),
+        _ => {}
+    }
+    let mut glob = Glob::null(options.ignore_case);
+    glob.all_basenames = globs.iter().find(|glob| !glob.all_basenames.is_empty()).map(|glob| glob.all_basenames.clone()).unwrap_or_default();
+    glob.all_paths = globs.iter().flat_map(|glob| glob.all_paths.clone()).collect();
+    glob.matcher = Matcher::AnyOf { globs, pattern: pattern.to_string() };
+    glob
+}
+
+/// `**/something/else` (path ends) and `something/else` (path equals).
+fn path_glob(target: String, pattern: String, match_path_ends: bool, ignore_case: bool) -> Glob {
+    let all_paths = vec![format!("{}{target}", if match_path_ends { "*/" } else { "./" })];
+    Glob { all_paths, ..Glob::with(Matcher::Path { target, match_path_ends, pattern }, ignore_case) }
+}
+
+fn parse_expression_pattern(pattern: &str, value: &Value, options: Options) -> Glob {
+    if *value == Value::Bool(false) {
+        return Glob::null(options.ignore_case);
+    }
+    let glob = parse_pattern(pattern, options);
+    if glob.is_empty() {
+        return glob;
+    }
+    match value.get("when").and_then(Value::as_str) {
+        Some(when) => Glob::with(
+            Matcher::Sibling { inner: Box::new(glob), when: when.to_string(), pattern: pattern.to_string() },
+            options.ignore_case,
+        ),
+        None => glob,
+    }
+}
+
+/// Folds every basename pattern into one lookup, placed after the others.
+fn aggregate_basename_matches(globs: Vec<Glob>, result: Option<&str>, ignore_case: bool) -> Vec<Glob> {
+    if globs.iter().filter(|glob| !glob.basenames.is_empty()).count() < 2 {
+        return globs;
+    }
+    let (with_basenames, mut others): (Vec<Glob>, Vec<Glob>) = globs.into_iter().partition(|glob| !glob.basenames.is_empty());
+    let basenames: Vec<String> = with_basenames.iter().flat_map(|glob| glob.basenames.clone()).collect();
+    let patterns = match result {
+        Some(result) => vec![result.to_string(); basenames.len()],
+        None => with_basenames.iter().flat_map(|glob| glob.patterns.clone()).collect(),
+    };
+    let mut aggregate = Glob::with(Matcher::Aggregate, ignore_case);
+    aggregate.all_basenames = basenames.clone();
+    aggregate.basenames = basenames;
+    aggregate.patterns = patterns;
+    others.push(aggregate);
+    others
+}
+
+const EXCLUDE_EXCEPTION_PREFIX: char = '!';
+const VERSION_CONTROL_FOLDERS: [&str; 4] = [".git", ".svn", ".hg", ".jj"];
+
+pub fn is_exclude_exception(pattern: &str) -> bool {
+    pattern.trim_start().starts_with(EXCLUDE_EXCEPTION_PREFIX)
+}
+
+/// Rewrites a leading `!` so it matches a literal `!` instead of making an exception.
+pub fn escape_exclude_exception(pattern: &str) -> String {
+    let trimmed = pattern.trim_start();
+    match trimmed.strip_prefix(EXCLUDE_EXCEPTION_PREFIX) {
+        Some(rest) => format!("{{!}}{rest}"),
+        None => pattern.to_string(),
+    }
+}
+
+/// The enabled `!` keys without the `!`; absolute ones are ignored, exceptions being relative to the searched folder.
+pub fn get_exclude_exceptions(expression: &Map) -> Vec<String> {
+    let mut exceptions = Vec::new();
+    for (key, value) in expression {
+        if *value != Value::Bool(true) || !is_exclude_exception(key) {
+            continue;
+        }
+        let pattern = key.trim_start()[1..].trim().trim_end_matches(GLOB_SPLIT);
+        if !pattern.is_empty() && !pattern.starts_with('/') {
+            exceptions.push(pattern.to_string());
+        }
+    }
+    exceptions
+}
+
+/// The version control folders exceptions do not look into, unless an exception names the folder.
+pub fn get_folders_skipped_by_exclude_exceptions(exceptions: &[String], ignore_case: bool) -> Vec<String> {
+    let named: HashSet<String> = exceptions
+        .iter()
+        .flat_map(|exception| expand_braces(&if ignore_case { exception.to_lowercase() } else { exception.clone() }))
+        .flat_map(|pattern| split_glob_aware(&pattern, GLOB_SPLIT))
+        .collect();
+    VERSION_CONTROL_FOLDERS.iter().filter(|folder| !named.contains(**folder)).map(|folder| folder.to_string()).collect()
+}
+
+/// `{a,b}/c` into `a/c` and `b/c`; braces do not nest.
+fn expand_braces(pattern: &str) -> Vec<String> {
+    let Some(start) = pattern.find('{') else { return vec![pattern.to_string()] };
+    let Some(end) = pattern[start..].find('}').map(|offset| start + offset) else { return vec![pattern.to_string()] };
+    let prefix = &pattern[..start];
+    let mut alternatives = split_glob_aware(&pattern[start + 1..end], ',');
+    if alternatives.is_empty() {
+        alternatives.push(String::new());
+    }
+    let suffixes = expand_braces(&pattern[end + 1..]);
+    alternatives.iter().flat_map(|alternative| suffixes.iter().map(move |suffix| format!("{prefix}{alternative}{suffix}"))).collect()
+}
+
+pub fn without_exclude_exceptions(expression: &Map) -> Map {
+    expression.iter().filter(|(key, _)| !is_exclude_exception(key)).map(|(key, value)| (key.clone(), value.clone())).collect()
+}
+
+/// `IParsedExcludeExpression`: a path is excluded when it matches an exclude pattern and neither it nor a parent
+/// folder matches an exception.
+#[derive(Clone, Debug)]
+pub struct ExcludeExpression {
+    pub matches_exclude: Glob,
+    pub exceptions: Vec<String>,
+    matches_exception: Glob,
+    ancestor_fallbacks: Vec<Glob>,
+    exception_segments: Vec<Vec<Segment>>,
+    skipped_folders: HashSet<String>,
+    ignore_case: bool,
+}
+
+#[derive(Clone, Debug)]
+enum Segment {
+    Globstar,
+    Never,
+    Glob(Glob),
+}
+
+pub fn parse_exclude_expression(expression: &Map, options: Options) -> ExcludeExpression {
+    let exceptions = get_exclude_exceptions(expression);
+    let has_exception_keys = expression.keys().any(|key| is_exclude_exception(key));
+    let matches_exclude =
+        if has_exception_keys { parse_expression(&without_exclude_exceptions(expression), options) } else { parse_expression(expression, options) };
+    let exception_options = Options { trim_for_exclusions: false, ..options };
+    let mut exception_expression = Map::new();
+    let mut matchable = Vec::new();
+    let mut ancestor_fallbacks = Vec::new();
+    // An exception past the regex cap is dropped; one whose `/**` alone is past it matches its descendants by ancestor.
+    for exception in exceptions {
+        let direct = parse_pattern(&exception, exception_options);
+        if direct.is_empty() {
+            continue;
+        }
+        exception_expression.insert(exception.clone(), Value::Bool(true));
+        let sub_path = format!("{exception}{GLOB_SPLIT}{GLOBSTAR}");
+        if parse_pattern(&sub_path, exception_options).is_empty() {
+            ancestor_fallbacks.push(direct);
+        } else {
+            exception_expression.insert(sub_path, Value::Bool(true));
+        }
+        matchable.push(exception);
+    }
+    let exceptions = matchable;
+    let matches_exception = parse_expression(&exception_expression, exception_options);
+    let exception_segments = exceptions.iter().map(|exception| parse_segment_matchers(exception, options.ignore_case)).collect();
+    let skipped_folders = get_folders_skipped_by_exclude_exceptions(&exceptions, options.ignore_case).into_iter().collect();
+    ExcludeExpression { matches_exclude, exceptions, matches_exception, ancestor_fallbacks, exception_segments, skipped_folders, ignore_case: options.ignore_case }
+}
+
+impl ExcludeExpression {
+    pub fn matches(&self, path: &str, basename: Option<&str>, has_sibling: Option<&dyn Fn(&str) -> bool>) -> Option<&str> {
+        let pattern = self.matches_exclude.matches(path, basename, has_sibling)?;
+        (!self.is_excepted(path, basename)).then_some(pattern)
+    }
+
+    /// The path or a parent folder matches an exception; paths in version control folders are not excepted.
+    pub fn is_excepted(&self, path: &str, basename: Option<&str>) -> bool {
+        !self.exceptions.is_empty()
+            && (self.matches_exception.matches(path, basename, None).is_some() || self.matches_ancestor_fallback(path))
+            && !self.is_in_skipped_folder(&to_segments(path))
+    }
+
+    fn matches_ancestor_fallback(&self, path: &str) -> bool {
+        path.char_indices().skip(1).any(|(index, char)| {
+            matches!(char, '/' | '\\') && self.ancestor_fallbacks.iter().any(|fallback| fallback.is_match(&path[..index]))
+        })
+    }
+
+    /// An exception could match below the folder, so the folder is walked even when excluded.
+    pub fn could_exception_match_beneath(&self, folder_path: &str) -> bool {
+        let segments = to_segments(folder_path);
+        !self.is_in_skipped_folder(&segments) && self.exception_segments.iter().any(|matchers| could_match_beneath(matchers, &segments))
+    }
+
+    fn is_in_skipped_folder(&self, segments: &[&str]) -> bool {
+        segments.iter().any(|segment| match self.ignore_case {
+            true => self.skipped_folders.contains(&segment.to_lowercase()),
+            false => self.skipped_folders.contains(*segment),
+        })
+    }
+}
+
+fn to_segments(path: &str) -> Vec<&str> {
+    let trimmed = path.trim_end_matches(GLOB_SPLIT).trim_end_matches('\\');
+    if trimmed.is_empty() { Vec::new() } else { trimmed.split(['/', '\\']).collect() }
+}
+
+fn parse_segment_matchers(pattern: &str, ignore_case: bool) -> Vec<Segment> {
+    split_glob_aware(pattern, GLOB_SPLIT)
+        .iter()
+        .map(|segment| {
+            // A brace group holding a separator or a globstar, `{a/b,c}` or `{**,c}`, can span any number of segments.
+            if segment == GLOBSTAR || segment.contains(GLOB_SPLIT) || has_globstar_alternative(segment) {
+                return Segment::Globstar;
+            }
+            let glob = parse_literal_or_regex(segment, ignore_case);
+            if glob.is_empty() { Segment::Never } else { Segment::Glob(glob) }
+        })
+        .collect()
+}
+
+fn has_globstar_alternative(segment: &str) -> bool {
+    let mut rest=segment;
+    while let Some((_,after))=rest.split_once('{') {let Some((body,next))=after.split_once('}')else{break;};if split_glob_aware(body,',').iter().any(|s|s==GLOBSTAR){return true;}rest=next;}false
+}
+
+/// Whether the pattern could match a path starting with the folder segments.
+fn could_match_beneath(matchers: &[Segment], folder: &[&str]) -> bool {
+    let mut visited = HashSet::new();
+    visit(matchers, folder, 0, 0, &mut visited)
+}
+
+fn visit(matchers: &[Segment], folder: &[&str], matcher_index: usize, folder_index: usize, visited: &mut HashSet<(usize, usize)>) -> bool {
+    if folder_index == folder.len() {
+        return true;
+    }
+    if matcher_index == matchers.len() || !visited.insert((matcher_index, folder_index)) {
+        return false;
+    }
+    match &matchers[matcher_index] {
+        Segment::Globstar => {
+            visit(matchers, folder, matcher_index + 1, folder_index, visited) || visit(matchers, folder, matcher_index, folder_index + 1, visited)
+        }
+        Segment::Never => false,
+        Segment::Glob(glob) => glob.is_match(folder[folder_index]) && visit(matchers, folder, matcher_index + 1, folder_index + 1, visited),
+    }
+}
+
+pub struct ExcludeTreeEntry<'a> {
+    pub path: &'a str,
+    pub basename: Option<&'a str>,
+    pub is_directory: bool,
+    /// A parent folder was excluded: its entries stay excluded unless an exception re-includes them.
+    pub is_parent_excluded: bool,
+    pub is_hidden: bool,
+    pub has_sibling: Option<&'a dyn Fn(&str) -> bool>,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub struct Evaluation {
+    pub is_excluded: bool,
+    pub is_visited: bool,
+}
+
+/// `IExcludeTreeEvaluator`: what `evaluate_exclude_tree_entry` asks of an exclude expression.
+pub trait ExcludeTreeEvaluator {
+    fn matches_exclude(&self, path: &str, basename: Option<&str>, has_sibling: Option<&dyn Fn(&str) -> bool>) -> bool;
+    fn is_excepted(&self, path: &str, basename: Option<&str>) -> bool;
+    fn could_exception_match_beneath(&self, folder_path: &str) -> bool;
+}
+
+impl ExcludeTreeEvaluator for ExcludeExpression {
+    fn matches_exclude(&self, path: &str, basename: Option<&str>, has_sibling: Option<&dyn Fn(&str) -> bool>) -> bool {
+        self.matches_exclude.matches(path, basename, has_sibling).is_some()
+    }
+
+    fn is_excepted(&self, path: &str, basename: Option<&str>) -> bool {
+        ExcludeExpression::is_excepted(self, path, basename)
+    }
+
+    fn could_exception_match_beneath(&self, folder_path: &str) -> bool {
+        ExcludeExpression::could_exception_match_beneath(self, folder_path)
+    }
+}
+
+/// `evaluateExcludeTreeEntry`: an excluded folder is still visited when an exception could match beneath it.
+pub fn evaluate_exclude_tree_entry(evaluator: &dyn ExcludeTreeEvaluator, entry: &ExcludeTreeEntry) -> Evaluation {
+    let is_matched = entry.is_parent_excluded || evaluator.matches_exclude(entry.path, entry.basename, entry.has_sibling) || entry.is_hidden;
+    let is_excluded = is_matched && !evaluator.is_excepted(entry.path, entry.basename);
+    Evaluation { is_excluded, is_visited: !is_excluded || (entry.is_directory && evaluator.could_exception_match_beneath(entry.path)) }
+}
+

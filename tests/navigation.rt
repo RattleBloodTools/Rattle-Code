@@ -1,0 +1,101 @@
+use super::*;
+
+fn at(path: &str, line: usize) -> Entry {
+    Entry { group: 0, scheme: "file".into(), path: PathBuf::from(path), selection: Some((Position::new(line, 0), Position::new(line, 0))) }
+}
+
+fn lines(stack: &Stack) -> Vec<usize> {
+    stack.entries.iter().map(|entry| entry.selection.unwrap().0.line + 1).collect()
+}
+
+fn user_selection_changes_within_ten_lines_replace_the_entry() {
+    // historyService.test.ts 'in-editor text selection changes (user)': lines 1, 15, 16, 17, 30, 40.
+    let mut stacks = Stacks::default();
+    for line in [1, 15, 16, 17, 30, 40] {
+        stacks.notify(at("/a", line - 1), Some(Reason::User));
+    }
+    assert_eq!(lines(&stacks.selections), [1, 17, 30, 40]);
+    assert!(stacks.navigations.entries.is_empty());
+    assert!(stacks.edits.entries.is_empty());
+}
+
+fn back_forward_previous_and_last_walk_the_stack() {
+    let mut stack = Stack::default();
+    assert!(!stack.can_go_back() && !stack.can_go_forward() && !stack.can_go_last());
+    stack.notify(Entry { selection: None, ..at("/a", 0) }, Reason::Programmatic);
+    stack.notify(Entry { selection: None, ..at("/a", 0) }, Reason::Programmatic);
+    assert_eq!(stack.entries.len(), 1);
+    stack.notify(Entry { selection: None, ..at("/b", 0) }, Reason::Programmatic);
+    assert!(stack.can_go_back() && !stack.can_go_forward());
+    assert_eq!(stack.go_back().unwrap().path, PathBuf::from("/a"));
+    assert!(stack.can_go_forward());
+    assert_eq!(stack.go_forward().unwrap().path, PathBuf::from("/b"));
+    assert_eq!(stack.go_previous().unwrap().path, PathBuf::from("/a"));
+    assert_eq!(stack.go_previous().unwrap().path, PathBuf::from("/b"));
+    assert_eq!(stack.go_last().unwrap().path, PathBuf::from("/b"));
+}
+
+fn a_similar_jump_or_navigation_still_adds_an_entry() {
+    // #143833.
+    let mut stacks = Stacks::default();
+    stacks.notify(at("/a", 0), Some(Reason::User));
+    stacks.notify(at("/a", 4), Some(Reason::Navigation));
+    assert_eq!(lines(&stacks.selections), [1, 5]);
+    stacks.notify(at("/a", 7), Some(Reason::Jump));
+    assert_eq!(lines(&stacks.selections), [1, 5, 8]);
+}
+
+fn a_jump_records_where_it_came_from_and_edits_have_their_own_stack() {
+    let mut stacks = Stacks::default();
+    stacks.notify(at("/a", 0), Some(Reason::User));
+    stacks.notify(at("/a", 40), Some(Reason::Jump));
+    assert_eq!(lines(&stacks.navigations), [1, 41]);
+    stacks.notify(at("/a", 20), Some(Reason::Edit));
+    assert_eq!(lines(&stacks.edits), [21]);
+    assert_eq!(stacks.edits.go_last().unwrap().selection.unwrap().0.line, 20);
+}
+
+fn navigating_a_stack_adds_nothing_to_it() {
+    let mut stacks = Stacks::default();
+    stacks.notify(at("/a", 0), Some(Reason::User));
+    stacks.notify(at("/a", 30), Some(Reason::User));
+    let back = stacks.selections.go_back().unwrap();
+    stacks.navigating = Some(Filter::None);
+    stacks.notify(back, Some(Reason::Programmatic));
+    stacks.navigating = None;
+    assert_eq!(lines(&stacks.selections), [1, 31]);
+    assert!(stacks.selections.can_go_forward());
+}
+
+fn removing_entries_merges_their_neighbors() {
+    // 'editor navigation stack - mutations': removing a resource and a group.
+    let mut stack = Stack::default();
+    for (path, line) in [("/a", 0), ("/b", 0), ("/a", 0), ("/c", 30)] {
+        stack.notify(at(path, line), Reason::User);
+    }
+    stack.remove(|entry| entry.path == PathBuf::from("/b"));
+    assert_eq!(stack.entries.iter().map(|entry| entry.path.to_string_lossy().into_owned()).collect::<Vec<_>>(), ["/a", "/c"]);
+    assert!(stack.can_go_back() && !stack.can_go_forward());
+    stack.remove(|entry| entry.group == 0);
+    assert!(!stack.can_go_last());
+}
+
+fn the_stack_keeps_fifty_entries() {
+    let mut stack = Stack::default();
+    for index in 0..60 {
+        stack.notify(at(&format!("/{index}"), 0), Reason::User);
+    }
+    assert_eq!(stack.entries.len(), MAX_STACK_SIZE);
+    assert_eq!(stack.entries[0].path, PathBuf::from("/10"));
+    assert!(!stack.can_go_forward());
+}
+
+pub fn run() {
+    user_selection_changes_within_ten_lines_replace_the_entry();
+    back_forward_previous_and_last_walk_the_stack();
+    a_similar_jump_or_navigation_still_adds_an_entry();
+    a_jump_records_where_it_came_from_and_edits_have_their_own_stack();
+    navigating_a_stack_adds_nothing_to_it();
+    removing_entries_merges_their_neighbors();
+    the_stack_keeps_fifty_entries();
+}
