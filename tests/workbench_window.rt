@@ -1,0 +1,253 @@
+use super::*;
+
+fn local_display_uses_the_unix_socket() {
+    let target = display_target("unix:0.0").expect("display");
+    assert_eq!(target.number, "0");
+    assert_eq!(target.screen, 0);
+    assert_eq!(target.socket_path, "/tmp/.X11-unix/X0");
+    let second = display_target(":1").expect("display");
+    assert_eq!(second.socket_path, "/tmp/.X11-unix/X1");
+    assert!(display_target("tcp.example:0").is_err());
+}
+
+fn cookie_matches_the_display_number() {
+    let mut file = Vec::new();
+    push_card(&mut file, 256, b"host", b"1", b"MIT-MAGIC-COOKIE-1", b"other");
+    push_card(&mut file, 256, b"host", b"0", b"MIT-MAGIC-COOKIE-1", &[9, 8, 7, 6]);
+    let (name, data) = xauthority_cookie(&file, "0").expect("cookie");
+    assert_eq!(name, b"MIT-MAGIC-COOKIE-1");
+    assert_eq!(data, vec![9, 8, 7, 6]);
+    assert!(xauthority_cookie(&file, "2").is_none());
+}
+
+fn setup_request_is_padded_and_little_endian() {
+    let request = setup_request(b"MIT", &[1, 2, 3]);
+    assert_eq!(request[0], b'l');
+    assert_eq!(&request[2..8], &[11, 0, 0, 0, 3, 0]);
+    assert_eq!(request.len() % 4, 0);
+    assert!(request.windows(3).any(|bytes| bytes == b"MIT"));
+}
+
+fn setup_reply_yields_the_root_window() {
+    let mut body = vec![0u8; 32];
+    store_u32(&mut body, 4, 0x0020_0000);
+    store_u32(&mut body, 8, 0x001f_ffff);
+    body[20] = 1;
+    body[26] = 8;
+    body[27] = 255;
+    body.extend_from_slice(&[0u8; 16]);
+    store_u32(&mut body, 32, 0x15a);
+    store_u32(&mut body, 40, 0xffffff);
+    store_u32(&mut body, 44, 0x000000);
+    let mut reply = vec![1, 0, 11, 0, 0, 0, (body.len() / 4) as u8, 0];
+    reply.extend(body);
+    let server = parse_setup(&reply).expect("setup");
+    assert_eq!(server.root, 0x15a);
+    assert_eq!(server.white, 0xffffff);
+    assert_eq!(server.black, 0);
+    assert_eq!(server.min_keycode, 8);
+    assert_eq!(server.max_keycode, 255);
+    assert_eq!(alloc_id(server.base, server.mask, 1), 0x0020_0001);
+}
+
+fn window_requests_have_their_x11_lengths() {
+    let window = create_window(7, 3, 1, 0x8000, 80, 80, 640, 400);
+    assert_eq!(window.len(), 40);
+    assert_eq!(window[2], 10);
+    assert_eq!(map_window(7).len(), 8);
+    let title = change_property_bytes(7, 39, 31, 8, b"Rattle Code");
+    assert_eq!(title[0], 18);
+    assert_eq!(title.len() % 4, 0);
+    let atom = intern_atom("WM_DELETE_WINDOW");
+    assert_eq!(atom[0], 16);
+    assert_eq!(atom.len() % 4, 0);
+}
+
+fn push_card(file: &mut Vec<u8>, family: u16, address: &[u8], number: &[u8], name: &[u8], data: &[u8]) {
+    store_u16(file, family);
+    store_u16(file, address.len() as u16);
+    file.extend_from_slice(address);
+    store_u16(file, number.len() as u16);
+    file.extend_from_slice(number);
+    store_u16(file, name.len() as u16);
+    file.extend_from_slice(name);
+    store_u16(file, data.len() as u16);
+    file.extend_from_slice(data);
+}
+
+fn store_u16(out: &mut Vec<u8>, value: u16) {
+    out.push((value & 0xff) as u8);
+    out.push((value >> 8) as u8);
+}
+
+fn store_u32(bytes: &mut [u8], at: usize, value: u32) {
+    bytes[at] = (value & 0xff) as u8;
+    bytes[at + 1] = ((value >> 8) & 0xff) as u8;
+    bytes[at + 2] = ((value >> 16) & 0xff) as u8;
+    bytes[at + 3] = (value >> 24) as u8;
+}
+
+fn welcome_places_the_mark_and_the_icon_keeps_its_size() {
+    let frame = compose_welcome(&[0xc4, 0x4b, 0x24, 0xff], 1, 1);
+    assert_eq!(frame.len(), (WELCOME_W * WELCOME_H * 4) as usize);
+    assert_eq!(&frame[0..3], &[0x18, 0x18, 0x18]);
+    let mut found = false;
+    let mut index = 0usize;
+    while index + 3 < frame.len() {
+        if frame[index] == 0xc4 && frame[index + 1] == 0x5c && frame[index + 2] == 0x26 {
+            found = true;
+            break;
+        }
+        index += 4;
+    }
+    assert!(found);
+    let icon = icon_cardinals(&[0xc4, 0x4b, 0x24, 0xff], 1, 1);
+    assert_eq!(&icon[0..8], &[1, 0, 0, 0, 1, 0, 0, 0]);
+    assert_eq!(icon[10], 0xc4);
+}
+
+fn icon_property_keeps_supported_sizes_within_the_server_limit() {
+    let icons = vec![
+        (4, 4, vec![0xff; 4 * 4 * 4]),
+        (16, 16, vec![0xff; 16 * 16 * 4]),
+    ];
+    let property = icon_cardinals_with_limit(&icons, 72);
+    assert_eq!(property.len(), 72);
+    assert_eq!(read_u32(&property, 0), Some(4));
+    assert_eq!(read_u32(&property, 4), Some(4));
+}
+
+fn interactive_state_toggles_sidebar_panel_theme_and_startup() {
+    let mut state = WelcomeState::default_state();
+    assert!(!state.show_sidebar);
+    assert!(!state.show_panel);
+    assert!(state.show_on_startup);
+    assert_eq!(state.active_activity, 0);
+    assert_eq!(state.theme, ThemeKind::Dark);
+
+    let w = state.width;
+    // Clicking sidebar toggle in frameless title bar opens Explorer via workbench_layout::Grid
+    let close = handle_click(&mut state, w - 214, 14);
+    assert!(!close);
+    assert!(state.show_sidebar);
+    assert!(state.build_grid().part_bounds(Part::SideBar).is_some());
+
+    // Clicking panel toggle opens Bottom Panel via workbench_layout::Grid
+    let close = handle_click(&mut state, w - 184, 14);
+    assert!(!close);
+    assert!(state.show_panel);
+    assert!(state.build_grid().part_bounds(Part::Panel).is_some());
+
+    // Clicking theme icon cycles Dark -> Light -> HighContrastDark
+    handle_click(&mut state, w - 154, 14);
+    assert_eq!(state.theme, ThemeKind::Light);
+    handle_click(&mut state, w - 154, 14);
+    assert_eq!(state.theme, ThemeKind::HighContrastDark);
+
+    // Clicking another activity bar icon switches view
+    handle_click(&mut state, 24, 30 + 48 + 20);
+    assert_eq!(state.active_activity, 1);
+    assert_eq!(state.status_text, "View: Search");
+
+    // Clicking the startup checkbox inside the Editor part toggles it off
+    let editor = state.build_grid().part_bounds(Part::Editor).expect("editor bounds");
+    let editor_center = (editor[0] + editor[2] * 0.5) as u32;
+    let footer_y = (30.0 + editor[1] + editor[3] - 36.0) as u32;
+    handle_click(&mut state, editor_center, footer_y + 4);
+    assert!(!state.show_on_startup);
+
+    // Responsive reflow works cleanly at desktop, compact, and minimum sizes
+    for (w, h) in [(1280u32, 760u32), (820u32, 600u32), (640u32, 420u32)] {
+        state.width = w;
+        state.height = h;
+        let frame = compose_welcome_state(&[0xc4, 0x4b, 0x24, 0xff], 1, 1, &state);
+        assert_eq!(frame.len(), (w * h * 4) as usize);
+    }
+}
+
+fn welcome_layout_renders_vscode_dark_modern_regions() {
+    let frame = compose_welcome(&[], 0, 0);
+    // Menu bar top-left is #181818
+    assert_eq!(&frame[0..3], &[0x18, 0x18, 0x18]);
+    // Main editor canvas inside welcome page is #1f1f1f
+    let canvas_idx = ((120 * WELCOME_W + 90) as usize) * 4;
+    assert_eq!(&frame[canvas_idx..canvas_idx + 3], &[0x1f, 0x1f, 0x1f]);
+    // Status bar remote indicator at bottom-left is VS Code blue #0078d4
+    let status_idx = (((WELCOME_H - 10) * WELCOME_W + 5) as usize) * 4;
+    assert_eq!(&frame[status_idx..status_idx + 3], &[0x00, 0x78, 0xd4]);
+    // Active tab top border accent is #0078d4
+    let tab_idx = ((30 * WELCOME_W + 60) as usize) * 4;
+    assert_eq!(&frame[tab_idx..tab_idx + 3], &[0x00, 0x78, 0xd4]);
+}
+
+fn keyboard_map_reads_shifted_symbols() {
+    let mut reply = vec![1, 2, 0, 0, 2, 0, 0, 0];
+    reply.extend_from_slice(&[0; 24]);
+    push_u32(&mut reply, b'w' as u32);
+    push_u32(&mut reply, b'W' as u32);
+    let map = parse_keyboard_map(38, &reply).expect("keyboard map");
+    assert_eq!(key_symbol(&map, 38, false), Some(b'w' as u32));
+    assert_eq!(key_symbol(&map, 38, true), Some(b'W' as u32));
+    assert_eq!(symbol_char(0x0100_00f1), Some('ñ'));
+}
+
+fn workspace_search_filters_paths_and_opens_a_file() {
+    let root = std::env::temp_dir().join(format!("rattle-workbench-search-{}", std::process::id()));
+    std::fs::create_dir_all(root.join("src")).expect("create workspace");
+    std::fs::write(root.join("src/workbench_window.rt"), "fn main() {\n    println!(\"ready\");\n}\n").expect("write source");
+    std::fs::write(root.join("src/theme_kind.rt"), "enum Theme { Dark }\n").expect("write theme");
+
+    let mut state = WelcomeState::default_state();
+    state.open_folder(root.to_string_lossy().into_owned());
+    state.active_activity = 1;
+    state.search_focused = true;
+    handle_key_press(&mut state, b'w' as u32, 0);
+    handle_key_press(&mut state, b'w' as u32, 0);
+    assert_eq!(state.search_query, "ww");
+    assert_eq!(state.search_results, vec!["src/workbench_window.rt"]);
+    assert_eq!(hit_test(&state, 60, 80), Some(HitTarget::SearchInput));
+
+    handle_key_press(&mut state, 0xff0d, 0);
+    assert_eq!(state.open_file.as_deref(), Some("src/workbench_window.rt"));
+    assert_eq!(state.editor_lines.len(), 3);
+    let _ = std::fs::remove_dir_all(root);
+}
+
+fn editor_font_keeps_monospace_columns_and_tab_stops() {
+    assert_eq!(editor_text_width("ab"), 12);
+    assert_eq!(editor_text_width("a b"), 18);
+    assert_eq!(editor_text_width("    x"), 30);
+    assert_eq!(editor_text_width("a\tb"), 30);
+    assert_eq!(editor_text_width("a    b"), 36);
+}
+
+fn editor_font_uses_x11_poly_text() {
+    let font = open_font_request(7, EDITOR_FONT_NAME);
+    assert_eq!(font[0], 45);
+    assert_eq!(read_u16(&font, 2), Some((font.len() / 4) as u16));
+    assert_eq!(read_u16(&font, 8), Some(5));
+    assert_eq!(&font[12..17], b"fixed");
+    let padded_font = open_font_request(7, "fixed");
+    assert_eq!(read_u16(&padded_font, 2), Some(5));
+
+    let draw = poly_text8(1, 2, 3, 4, b"abc");
+    assert_eq!(draw[0], 74);
+    assert_eq!(read_u16(&draw, 2), Some(6));
+    assert_eq!(&draw[16..21], &[3, 0, b'a', b'b', b'c']);
+}
+
+pub fn run() {
+    local_display_uses_the_unix_socket();
+    cookie_matches_the_display_number();
+    setup_request_is_padded_and_little_endian();
+    setup_reply_yields_the_root_window();
+    window_requests_have_their_x11_lengths();
+    welcome_places_the_mark_and_the_icon_keeps_its_size();
+    icon_property_keeps_supported_sizes_within_the_server_limit();
+    interactive_state_toggles_sidebar_panel_theme_and_startup();
+    welcome_layout_renders_vscode_dark_modern_regions();
+    keyboard_map_reads_shifted_symbols();
+    workspace_search_filters_paths_and_opens_a_file();
+    editor_font_keeps_monospace_columns_and_tab_stops();
+    editor_font_uses_x11_poly_text();
+}

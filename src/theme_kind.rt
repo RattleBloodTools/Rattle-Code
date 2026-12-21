@@ -1,0 +1,20 @@
+// Adapted from RSCode: native/crates/app/src/theme.rs
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum ThemeKind {
+    Dark,
+    Light,
+    HighContrastDark,
+    HighContrastLight,
+}
+
+impl ThemeKind {
+    /// `isHighContrast` (platform/theme/common/theme.ts): the `.hc-black` and `.hc-light` CSS rules.
+    pub fn is_high_contrast(self) -> bool {
+        matches!(self, ThemeKind::HighContrastDark | ThemeKind::HighContrastLight)
+    }
+
+    /// `isDark` negated: the light variant of an icon path applies.
+    pub fn is_light(self) -> bool {
+        matches!(self, ThemeKind::Light | ThemeKind::HighContrastLight)
+    }
+}
