@@ -1,0 +1,56 @@
+
+
+use super::*;
+
+fn answer(decorations: &mut Decorations, replies: &[(&str, Value)]) {
+    for (handle, requests) in decorations.take_requests() {
+        let mut reply = crate::json_value::Map::new();
+        for (id, path) in &requests {
+            if let Some((_, data)) = replies.iter().find(|(reply_path, _)| reply_path == path) {
+                reply.insert(id.to_string(), data.clone());
+            }
+        }
+        decorations.answered(handle, &requests, &Value::Object(reply));
+    }
+}
+
+fn a_file_shows_its_letter_and_its_folder_the_bubble() {
+    let mut decorations = Decorations::default();
+    decorations.register(1);
+    assert_eq!(decorations.decoration("/w/src/a.ts", false), None, "asked, not answered yet");
+    answer(&mut decorations, &[("/w/src/a.ts", crate::json_value::Value::Array(vec![crate::json_value::Value::from((true).clone()), crate::json_value::Value::from(("Modified").clone()), crate::json_value::Value::from(("M").clone()), crate::json_value::Value::Object(vec![("id".to_owned(), crate::json_value::Value::from(("gitDecoration.modifiedResourceForeground").clone()))].into_iter().collect())]))]);
+    let file = decorations.decoration("/w/src/a.ts", false).unwrap();
+    assert_eq!((file.letter.as_deref(), file.tooltip.as_deref(), file.color.as_deref()), (Some("M"), Some("Modified"), Some("gitDecoration.modifiedResourceForeground")));
+    assert!(decorations.take_requests().is_empty(), "cached");
+    let folder = decorations.decoration("/w/src", true).unwrap();
+    assert!(folder.bubbled);
+    assert_eq!((folder.letter, folder.tooltip.as_deref(), folder.color.as_deref()), (None, Some("Contains emphasized items"), Some("gitDecoration.modifiedResourceForeground")));
+    let _pack = crate::nls::test_pack::set(crate::json_value::Value::Object(vec![("vs/workbench/services/decorations/browser/decorationsService".to_owned(), crate::json_value::Value::Object(vec![("bubbleTitle".to_owned(), crate::json_value::Value::from(("Zawiera wyróżnione elementy").clone()))].into_iter().collect()))].into_iter().collect()));
+    assert_eq!(decorations.decoration("/w/src", true).unwrap().tooltip.as_deref(), Some("Zawiera wyróżnione elementy"));
+    assert_eq!(decorations.decoration("/w/src/a.ts", false).unwrap().tooltip.as_deref(), Some("Modified"));
+}
+
+fn providers_merge_newest_first_and_a_change_asks_again() {
+    let mut decorations = Decorations::default();
+    decorations.register(1);
+    decorations.register(2);
+    decorations.decoration("/w/a.ts", false);
+    let mut requests = decorations.take_requests();
+    requests.sort();
+    assert_eq!(requests.iter().map(|(handle, _)| *handle).collect::<Vec<_>>(), [1, 2]);
+    for (handle, requests) in &requests {
+        let data = if *handle == 1 { crate::json_value::Value::Array(vec![crate::json_value::Value::from((false).clone()), crate::json_value::Value::from(("Untracked").clone()), crate::json_value::Value::from(("U").clone()), crate::json_value::Value::Object(vec![("id".to_owned(), crate::json_value::Value::from(("one").clone()))].into_iter().collect())]) } else { crate::json_value::Value::Array(vec![crate::json_value::Value::from((false).clone()), crate::json_value::Value::from(("Other").clone()), crate::json_value::Value::from(("O").clone()), crate::json_value::Value::Null]) };
+        decorations.answered(*handle, requests, &crate::json_value::Value::Object(vec![(requests[0].0.to_string().to_owned(), crate::json_value::Value::from((data).clone()))].into_iter().collect()));
+    }
+    let merged = decorations.decoration("/w/a.ts", false).unwrap();
+    assert_eq!((merged.letter.as_deref(), merged.tooltip.as_deref(), merged.color.as_deref()), (Some("O, U"), Some("Other \u{2022} Untracked"), Some("one")));
+    decorations.changed(1, Some(vec!["/w/a.ts".into()]));
+    assert_eq!(decorations.take_requests().len(), 1);
+    decorations.unregister(2);
+    assert_eq!(decorations.decoration("/w/a.ts", false), None, "provider 1 is pending again");
+}
+
+pub fn run() {
+    a_file_shows_its_letter_and_its_folder_the_bubble();
+    providers_merge_newest_first_and_a_change_asks_again();
+}

@@ -1,0 +1,111 @@
+//! Logical word and line selection. Syntax-aware block double click and visual wrapping remain pending.
+//! coreCommands.ts mouse commands on the cursor state's `selectionStart`: a double or triple click selects a word
+//! or a line, and its drag goes on by whole words or lines (`_wordSelect`, `_lineSelect`, their `Drag` and
+//! `lastCursor` forms, `_moveToSelect`).
+
+use crate::cursor_engine as cursor;
+use crate::cursor_engine::{ Position, Selection};
+use crate::word_operations::{self, WordClassifier};
+use crate::document_editor::Editor;
+
+impl Editor {
+    /// `_moveToSelect`: the primary cursor alone, from its selection start to `position`.
+    pub fn move_to_select(&mut self, position: Position) {
+        let position=self.clamp_position(position);
+        let start = self.selection_start(0);
+        self.set_primary_from(start, position);
+    }
+
+    /// `_lastCursorMoveToSelect`: the cursor added last, from its selection start to `position`.
+    pub fn last_cursor_move_to_select(&mut self, position: Position) {
+        let position=self.clamp_position(position);
+        let index = self.last_added();
+        let start = self.selection_start(index);
+        self.set_last_from(index, start, position);
+    }
+
+    /// `_wordSelect` (a press) and `_wordSelectDrag` on the primary cursor, which stays alone.
+    pub fn word_select(&mut self, classifier: &WordClassifier, position: Position, in_selection_mode: bool) {
+        let position=self.clamp_position(position);
+        let start = in_selection_mode.then(|| self.selection_start(0));
+        let (start, head) = word_operations::word(classifier, &self.document().lines, start, position);
+        self.set_primary_from(start, head);
+    }
+
+    /// `lastCursorWordSelect`: the cursor added last selects the word at `position`, or extends by words while it
+    /// has a selection.
+    pub fn last_cursor_word_select(&mut self, classifier: &WordClassifier, position: Position) {
+        let position=self.clamp_position(position);
+        let index = self.last_added();
+        let start = self.selection_start(index);
+        let has_selection = !self.selections[index].is_empty() || start.0 != start.1;
+        let (start, head) = word_operations::word(classifier, &self.document().lines, has_selection.then_some(start), position);
+        self.set_last_from(index, start, head);
+    }
+
+    /// `_lineSelect` (a press) and `_lineSelectDrag` on the primary cursor, which stays alone.
+    pub fn line_select(&mut self, position: Position, in_selection_mode: bool) {
+        let position=self.clamp_position(position);
+        let start = in_selection_mode.then(|| self.selection_start(0));
+        let (start, head) = self.line(start, position);
+        self.set_primary_from(start, head);
+    }
+
+    /// `lastCursorLineSelect` and `lastCursorLineSelectDrag`: the same on the cursor added last.
+    pub fn last_cursor_line_select(&mut self, position: Position, in_selection_mode: bool) {
+        let position=self.clamp_position(position);
+        let index = self.last_added();
+        let start = in_selection_mode.then(|| self.selection_start(index));
+        let (start, head) = self.line(start, position);
+        self.set_last_from(index, start, head);
+    }
+
+    /// `CursorMoveCommands.line`: a press selects the line with its break; a drag from the line it started on
+    /// selects to the start of the view line under `position` above it, or past the view line below it.
+    fn line(&self, selection_start: Option<(Position, Position)>, position: Position) -> ((Position, Position), Position) {
+        let lines = &self.document().lines;
+        let Some(start) = selection_start else {
+            let end = if position.line + 1 < lines.len() { Position::new(position.line + 1, 0) } else { cursor::line_end(lines, position) };
+            return ((Position::new(position.line, 0), end), end);
+        };
+        // Logical line boundaries; wrapped segments are a view concern.
+        let head=match position.line.cmp(&start.0.line){
+            std::cmp::Ordering::Less=>Position::new(position.line,0),
+            std::cmp::Ordering::Greater if position.line+1<lines.len()=>Position::new(position.line+1,0),
+            std::cmp::Ordering::Greater=>cursor::line_end(lines,position),
+            std::cmp::Ordering::Equal=>start.1,
+        };
+        (start,head)
+    }
+
+    /// `SingleCursorState.selectionStart` of cursor `index`: the word or line a mouse command started from while
+    /// that cursor still holds the selection made from it, else the empty range at its anchor.
+    fn selection_start(&self, index: usize) -> (Position, Position) {
+        let selection = self.selections[index];
+        match self.selection_start {
+            Some((start, made)) if made == selection => start,
+            _ => (selection.anchor, selection.anchor),
+        }
+    }
+
+    fn set_primary_from(&mut self, start: (Position, Position), head: Position) {
+        let selection = compute_selection(start, head);
+        self.set_selections(vec![selection]);
+        self.selection_start = Some((start, selection));
+    }
+
+    fn set_last_from(&mut self, index: usize, start: (Position, Position), head: Position) {
+        let selection = compute_selection(start, head);
+        self.set_last_cursor(index, selection);
+        self.selection_start = Some((start, selection));
+    }
+}
+
+
+/// `SingleCursorState._computeSelection`: a head before a non-empty start range selects from the range's end.
+fn compute_selection(start: (Position, Position), head: Position) -> Selection {
+    match start.0 != start.1 && head <= start.0 {
+        true => Selection { anchor: start.1, head },
+        false => Selection { anchor: start.0, head },
+    }
+}

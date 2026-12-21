@@ -1,0 +1,70 @@
+use super::*;
+use crate::document_editor::Editor;
+use crate::editor_coords::{Position, Selection};
+use crate::ghost_text::Replacement;
+use crate::json_value::Value;
+use crate::snippet_parser::Indentation;
+
+fn at(line: usize, column: usize) -> Position {
+    Position::new(line, column)
+}
+
+fn obj(pairs: &[(&str, Value)]) -> Value {
+    Value::Object(pairs.iter().map(|(key, value)| ((*key).to_owned(), value.clone())).collect())
+}
+
+fn item(text: &str, edit: Replacement) -> Completion {
+    let _ = text;
+    Completion { handle: 1, pid: 1, idx: 1, edit: edit.clone(), original: (edit.start, edit.end), forward_stable: false, snippet: None, additional: Vec::new() }
+}
+
+pub fn run() {
+    assert_eq!(next_word("  foo bar"), "  ");
+    assert_eq!(next_word("foo bar"), "foo");
+    assert_eq!(next_word("(x)"), "(");
+    assert_eq!(next_word("\" + \"world\""), "\" ");
+    assert_eq!(next_word("bar"), "bar");
+    assert_eq!(next_word(");"), ");");
+    assert_eq!(debounce_delay_ms(false, &[Some(80), Some(20)]), 80);
+    assert_eq!(debounce_delay_ms(true, &[Some(80)]), 0);
+    assert_eq!(debounce_delay_ms(false, &[]), 50);
+    assert!(!debounce_elapsed(1000, 950, 80));
+    assert!(debounce_elapsed(1030, 950, 80));
+    let lines = vec!["let co".to_owned()];
+    let indent = Indentation { tab_size: 4, indent_size: None, insert_spaces: true };
+    let plain = completion_from_dto(&lines, (at(0, 4), at(0, 6)), indent, 1, 2, &obj(&[("insertText", Value::from("console")), ("idx", Value::from(3u64))])).unwrap();
+    assert_eq!((plain.edit.start, plain.edit.end, plain.edit.text.as_str(), plain.idx), (at(0, 4), at(0, 6), "console", 3));
+    let snippet = obj(&[("insertText", obj(&[("snippet", Value::from("co${1:nsole}"))])), ("range", obj(&[("startLineNumber", Value::from(1u64)), ("startColumn", Value::from(5u64)), ("endLineNumber", Value::from(1u64)), ("endColumn", Value::from(7u64))]))]);
+    let parsed = completion_from_dto(&lines, (at(0, 0), at(0, 0)), indent, 1, 2, &snippet).unwrap();
+    assert_eq!((parsed.edit.start, parsed.edit.end, parsed.edit.text.as_str()), (at(0, 4), at(0, 6), "console"));
+    assert_eq!(parsed.snippet.as_deref(), Some("co${1:nsole}"));
+    let reversed = obj(&[("insertText", Value::from("console")), ("range", obj(&[("startLineNumber", Value::from(1u64)), ("startColumn", Value::from(7u64)), ("endLineNumber", Value::from(1u64)), ("endColumn", Value::from(5u64))]))]);
+    let parsed = completion_from_dto(&lines, (at(0, 0), at(0, 0)), indent, 1, 2, &reversed).unwrap();
+    assert_eq!((parsed.edit.start, parsed.edit.end), (at(0, 4), at(0, 6)));
+    let mut editor = Editor::new("ab", "\n", 8).unwrap();
+    editor.set_selections(vec![Selection::caret(at(0, 2))]);
+    let mut session = InlineSession::default();
+    session.set_items(vec![item("abc", Replacement { start: at(0, 0), end: at(0, 2), text: "abc".into() })], editor.document().lines(), at(0, 2), None);
+    assert!(session.accept(&mut editor));
+    assert_eq!(editor.document().text(), "abc");
+    let mut editor = Editor::new("x", "\n", 8).unwrap();
+    editor.set_selections(vec![Selection::caret(at(0, 1))]);
+    let mut session = InlineSession::default();
+    session.set_items(vec![item(" foo", Replacement { start: at(0, 1), end: at(0, 1), text: " foo".into() })], editor.document().lines(), at(0, 1), None);
+    assert!(session.accept_part(&mut editor, PartialKind::Word));
+    assert_eq!(editor.document().text(), "x ");
+    assert!(!session.items.is_empty());
+    let mut session = InlineSession::default();
+    let lines = vec!["ab".to_owned()];
+    session.set_items(vec![
+        item("abc", Replacement { start: at(0, 0), end: at(0, 2), text: "abc".into() }),
+        Completion { idx: 2, edit: Replacement { start: at(0, 0), end: at(0, 2), text: "abd".into() }, ..item("abd", Replacement { start: at(0, 0), end: at(0, 2), text: "abd".into() }) },
+    ], &lines, at(0, 2), None);
+    session.cycle(&lines, at(0, 2), 1);
+    assert_eq!(session.selected_item(&lines, at(0, 2)).unwrap().edit.text, "abd");
+    let key = FetchKey { model_id: 1, version: 2, head: at(0, 1), explicit: true, providers: vec![3], suggest: None };
+    let automatic = FetchKey { explicit: false, providers: vec![3], ..key.clone() };
+    assert!(key.satisfies(&automatic));
+    assert!(!automatic.satisfies(&key));
+    assert_eq!(provider_matchers("pub.ext", Some("ghost")), ["pub.ext:ghost", "pub.ext:*", "pub.ext"]);
+}

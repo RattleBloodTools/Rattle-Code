@@ -1,0 +1,191 @@
+//! Sticky scroll: the scope tree of stickyScrollElement.ts, the candidate lines of stickyScrollProvider.ts and
+//! the widget state of stickyScrollController.ts `findScrollWidgetState`. Line numbers are 1-based like upstream's.
+
+use std::ops::Range;
+
+use crate::folding_engine::FoldingRegions;
+use crate::outline_model::{OutlineChildren, OutlineElement, OutlineModel};
+
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct StickyRange {
+    pub start: usize,
+    pub end: usize,
+}
+
+/// `StickyElement`: a scope and the scopes inside it, sorted by start line.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct StickyElement {
+    pub range: Option<StickyRange>,
+    pub children: Vec<StickyElement>,
+}
+
+/// `StickyLineCandidate`: a scope whose first line may stick, `top` pixels below the widget's top.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct StickyLineCandidate {
+    pub start: usize,
+    pub end: usize,
+    pub top: f32,
+    pub height: f32,
+}
+
+/// `StickyScrollWidgetState`.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct StickyScrollState {
+    pub start_line_numbers: Vec<usize>,
+    pub end_line_numbers: Vec<usize>,
+    pub last_line_relative_position: f32,
+}
+
+/// `StickyModelFromCandidateFoldingProvider._fromFoldingRegions`: each region one scope, ending one line below
+/// the region so its closing line stays covered.
+pub fn from_folding_regions(regions: &FoldingRegions) -> StickyElement {
+    let mut stack: Vec<(Option<usize>, StickyElement)> = vec![(None, StickyElement::default())];
+    for index in 0..regions.len() {
+        let parent = regions.parent(index);
+        while stack.last().expect("the root stays on the stack").0 != parent {
+            close_scope(&mut stack);
+        }
+        let range = regions.get(index);
+        stack.push((Some(index), StickyElement { range: Some(StickyRange { start: range.start, end: range.end + 1 }), children: Vec::new() }));
+    }
+    while stack.len() > 1 {
+        close_scope(&mut stack);
+    }
+    stack.pop().expect("the root stays on the stack").1
+}
+
+/// `StickyModelFromCandidateOutlineProvider._stickyModelFromOutlineModel`: with several providers the group of
+/// `preferred` (the provider of the previous sticky model), else the group whose symbols cover the most lines.
+/// Returns the scopes and the provider id; `None` for an outline without symbols (`isModelValid`).
+pub fn from_outline_model(outline: &OutlineModel, preferred: Option<&str>) -> Option<(StickyElement, Option<String>)> {
+    if outline.groups.is_empty() {
+        return None;
+    }
+    let (elements, provider) = match outline.children {
+        OutlineChildren::Elements => (&outline.groups[0].children, preferred.map(String::from)),
+        OutlineChildren::Groups => {
+            let group = match outline.groups.iter().find(|group| Some(group.id.as_str()) == preferred) {
+                Some(group) => group,
+                None => {
+                    let mut best = &outline.groups[0];
+                    let mut best_sum = None;
+                    for group in &outline.groups {
+                        let sum: usize = group.children.iter().map(sum_of_ranges).sum();
+                        if best_sum.is_none_or(|best_sum| sum > best_sum) {
+                            best = group;
+                            best_sum = Some(sum);
+                        }
+                    }
+                    best
+                }
+            };
+            (&group.children, Some(group.id.clone()))
+        }
+    };
+    let mut sorted: Vec<&OutlineElement> = elements.iter().collect();
+    sorted.sort_by(|a, b| compare_scopes(symbol_scope(a), symbol_scope(b)));
+    let children = sorted.into_iter().map(|element| from_outline_element(element, element.symbol.selection_range.start.0)).collect();
+    Some((StickyElement { range: None, children }, provider))
+}
+
+/// `_stickyModelFromOutlineElement`: a symbol from its selection's line to its range's end; a child on one line is
+/// left out, and a child starting on its parent's line gives its own children in its place.
+fn from_outline_element(element: &OutlineElement, previous_start: usize) -> StickyElement {
+    let mut children = Vec::new();
+    for child in &element.children {
+        let child_start = child.symbol.selection_range.start.0;
+        if child_start == child.symbol.range.end.0 {
+            continue;
+        }
+        if child_start != previous_start {
+            children.push(from_outline_element(child, child_start));
+        } else {
+            children.extend(child.children.iter().map(|subchild| from_outline_element(subchild, child_start)));
+        }
+    }
+    children.sort_by(|a, b| compare_scopes(a.range.expect("symbol scopes have ranges"), b.range.expect("symbol scopes have ranges")));
+    StickyElement { range: Some(symbol_scope(element)), children }
+}
+
+fn symbol_scope(element: &OutlineElement) -> StickyRange {
+    StickyRange { start: element.symbol.selection_range.start.0, end: element.symbol.range.end.0 }
+}
+
+/// `_comparator`: by start line, the longer scope first.
+fn compare_scopes(a: StickyRange, b: StickyRange) -> std::cmp::Ordering {
+    a.start.cmp(&b.start).then(b.end.cmp(&a.end))
+}
+
+/// `_findSumOfRangesOfGroup`: the lines each symbol spans from its selection, children included.
+fn sum_of_ranges(element: &OutlineElement) -> usize {
+    let children: usize = element.children.iter().map(sum_of_ranges).sum();
+    children + element.symbol.range.end.0 - element.symbol.selection_range.start.0
+}
+
+fn close_scope(stack: &mut Vec<(Option<usize>, StickyElement)>) {
+    let (_, element) = stack.pop().expect("a scope above the root");
+    stack.last_mut().expect("the root stays on the stack").1.children.push(element);
+}
+
+/// `getCandidateStickyLinesIntersecting`: the scopes around `range`, outermost first, without the ones a fold
+/// hides. `hidden` holds 0-based hidden model lines; a scope is valid only if its end is a line of the model.
+pub fn candidates_intersecting(root: &StickyElement, range: StickyRange, line_count: usize, line_height: f32, hidden: &[Range<usize>]) -> Vec<StickyLineCandidate> {
+    let mut result = Vec::new();
+    collect_candidates(root, range, line_count, line_height, &mut result, 0., None);
+    // hiddenRangeModel areas are 1-based `start + 1 ..= end` of each hidden range.
+    result.retain(|candidate| !hidden.iter().any(|lines| candidate.start >= lines.start + 1 && candidate.end <= lines.end + 1));
+    result
+}
+
+fn collect_candidates(element: &StickyElement, range: StickyRange, line_count: usize, line_height: f32, result: &mut Vec<StickyLineCandidate>, top: f32, last_start: Option<usize>) {
+    let starts: Vec<usize> = element.children.iter().filter_map(|child| child.range.map(|range| range.start)).collect();
+    let lower = search_index(&starts, range.start);
+    let upper = search_index(&starts, range.end);
+    let mut last_line = last_start;
+    for child in element.children.iter().take(upper + 1).skip(lower) {
+        let Some(StickyRange { start, end }) = child.range else { continue };
+        if end > start + 1 && range.start <= end + 1 && start <= range.end + 1 && Some(start) != last_line && start >= 1 && end <= line_count {
+            last_line = Some(start);
+            result.push(StickyLineCandidate { start, end: end - 1, top, height: line_height });
+            collect_candidates(child, range, line_count, line_height, result, top + line_height, Some(start));
+        }
+    }
+}
+
+/// `binarySearch` then `updateIndex`: the index of `key`, else of the last start before it, else 0.
+fn search_index(starts: &[usize], key: usize) -> usize {
+    match starts.binary_search(&key) {
+        Ok(index) => index,
+        Err(insertion) => insertion.saturating_sub(1),
+    }
+}
+
+/// `findScrollWidgetState`: the candidates whose first line scrolled above the widget line they would stick to
+/// while their last line is still below it; the last one pushes up when the scope's end reaches it.
+/// `top_for_line` gives a 1-based model line's top in the editor's content, a hidden line its fold line's.
+pub fn find_widget_state(candidates: &[StickyLineCandidate], scroll_top: f32, max_lines: usize, top_for_line: impl Fn(usize) -> f32, bottom_for_line: impl Fn(usize) -> f32) -> StickyScrollState {
+    let mut state = StickyScrollState::default();
+    for candidate in candidates {
+        let bottom_of_element = candidate.top + candidate.height;
+        let top_of_beginning_line = top_for_line(candidate.start) - scroll_top;
+        let bottom_of_end_line = bottom_for_line(candidate.end) - scroll_top;
+        if candidate.top > top_of_beginning_line && candidate.top <= bottom_of_end_line {
+            state.start_line_numbers.push(candidate.start);
+            state.end_line_numbers.push(candidate.end + 1);
+            if bottom_of_element > bottom_of_end_line {
+                state.last_line_relative_position = bottom_of_end_line - bottom_of_element;
+            }
+        }
+        if state.start_line_numbers.len() == max_lines {
+            break;
+        }
+    }
+    state
+}
+
+/// `_onDidResize`: at most a quarter of the editor's lines, and `maxLineCount`.
+pub fn max_sticky_lines(editor_height: f32, line_height: f32, max_line_count: usize) -> usize {
+    ((editor_height / line_height * 0.25).round() as usize).min(max_line_count)
+}
+

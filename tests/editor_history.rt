@@ -1,0 +1,33 @@
+use super::*;
+
+fn active_editors_move_to_the_front_and_the_history_keeps_200() {
+    let mut history = EditorHistory::default();
+    for index in 0..205 {
+        history.add(Path::new(&format!("/w/{index}.txt")));
+    }
+    assert_eq!(history.entries.len(), 200);
+    assert_eq!(history.entries[0], Path::new("/w/204.txt"));
+    history.add(Path::new("/w/100.txt"));
+    assert_eq!(history.entries[..2], [PathBuf::from("/w/100.txt"), PathBuf::from("/w/204.txt")]);
+    assert_eq!(history.entries.len(), 200);
+    assert!(history.remove(Path::new("/w/100.txt")));
+    assert!(!history.remove(Path::new("/w/100.txt")));
+}
+
+fn stored_entries_round_trip_without_excluded_ones() {
+    let mut stored = EditorHistory::default();
+    stored.entries = vec![PathBuf::from("/w/a b.txt"), PathBuf::from("/w/ü.ts"), PathBuf::from("/w/excluded/x.ts")];
+    let raw = stored.serialize();
+    assert!(raw.contains("\"file:///w/a%20b.txt\""));
+    assert!(raw.contains("\"file:///w/%C3%BC.ts\""));
+    let history = EditorHistory::load(Some(&raw), |path| !path.starts_with("/w/excluded"));
+    assert_eq!(history.entries, [PathBuf::from("/w/a b.txt"), PathBuf::from("/w/ü.ts")]);
+    let legacy = r#"[{"editor":{"resource":{"scheme":"file","path":"/w/old.ts"}}},{"editor":{}},{"editor":{"resource":"untitled:Untitled-1"}}]"#;
+    assert_eq!(EditorHistory::load(Some(legacy), |_| true).entries, [PathBuf::from("/w/old.ts")]);
+    assert!(EditorHistory::load(Some("not json"), |_| true).entries.is_empty());
+}
+
+pub fn run() {
+    active_editors_move_to_the_front_and_the_history_keeps_200();
+    stored_entries_round_trip_without_excluded_ones();
+}

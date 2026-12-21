@@ -1,0 +1,67 @@
+use super::*;
+use crate::content_change::ContentChange;
+use crate::editor_coords::Selection;
+
+fn lines(text: &[&str]) -> Vec<String> {
+    text.iter().map(|line| (*line).to_string()).collect()
+}
+
+fn at(line: usize, column: usize) -> Position {
+    Position::new(line, column)
+}
+
+fn formatter(id: &str) -> Formatter {
+    Formatter { handle: 1, extension_id: id.to_owned(), display_name: id.to_owned(), supports_ranges: true, whole_document: false }
+}
+
+pub fn run() {
+    let model = lines(&["This is line one", "and this is line number two", "it is followed by #3", "and finished with the fourth."]);
+    let edits = more_minimal_edits(&model, vec![(at(0, 0), at(0, 16), "This is line One".into())]);
+    assert_eq!(edits, vec![(at(0, 13), at(0, 14), "O".to_string())]);
+    let model = lines(&["one", "two", "three", "four", "five"]);
+    let edits = more_minimal_edits(&model, vec![
+        (at(0, 0), at(1, 0), "one\ntwo\nthree\n".into()),
+        (at(1, 0), at(2, 0), String::new()),
+        (at(2, 0), at(3, 0), String::new()),
+        (at(3, 1), at(3, 2), "4".into()),
+        (at(4, 2), at(4, 4), "5".into()),
+    ]);
+    assert_eq!(edits.iter().map(|edit| edit.2.as_str()).collect::<Vec<_>>(), ["4", "5"]);
+    let model = lines(&["{", "\t\"a\":1", "}"]);
+    assert!(more_minimal_edits(&model, vec![(at(0, 0), at(2, 1), "{\r\n\t\"a\":1\r\n}".into())]).is_empty());
+    assert_eq!(more_minimal_edits(&model, vec![(at(0, 0), at(2, 1), "{\r\n\t\"b\":1\r\n}".into())]), vec![(at(1, 2), at(1, 3), "b".to_string())]);
+    let model = lines(&["package main", "func foo() {", "}"]);
+    assert_eq!(more_minimal_edits(&model, vec![(at(2, 1), at(2, 1), "\n".into())]), vec![(at(2, 1), at(2, 1), "\n".to_string())]);
+    let original = "abc";
+    let modified = "axc";
+    let chars = original.chars().count();
+    let mut text: Vec<char> = original.chars().collect();
+    for (start, end, replacement) in more_minimal_edits(&lines(&[original]), vec![(at(0, 0), at(0, chars), modified.into())]).into_iter().rev() {
+        text.splice(start.column..end.column, replacement.chars());
+    }
+    assert_eq!(text.into_iter().collect::<String>(), modified);
+    assert_eq!(merge_touching(vec![(at(3, 0), at(3, 4)), (at(0, 0), at(1, 2)), (at(1, 2), at(2, 0))]), vec![(at(0, 0), at(2, 0)), (at(3, 0), at(3, 4))]);
+    let prepared = prepare_edits(&lines(&[""]), &[vec![RawEdit { start: at(0, 0), end: at(0, 0), text: "cd".into(), eol: Some(1) }]]);
+    assert_eq!(prepared.edits, vec![(at(0, 0), at(0, 0), "cd".to_string(), false)]);
+    assert_eq!(prepared.eol, Some(1));
+    let partial = prepare_edits(&lines(&["abcd"]), &[vec![RawEdit { start: at(0, 1), end: at(0, 2), text: "Z".into(), eol: None }]]);
+    assert_eq!(partial.edits[0].3, true);
+    assert_eq!(on_type_trigger(true, "x;", &[OnTypeSupport { handle: 4, triggers: vec![";".into()] }], 1, true), Some((4, ';')));
+    assert_eq!(on_type_trigger(true, "xa", &[OnTypeSupport { handle: 4, triggers: vec![";".into()] }], 1, true), None);
+    let mut request = Some(OnTypeRequest { model_id: 1, line: 3, version_id: 1 });
+    on_type_content_changed(&mut request, &[ContentChange { start_line: 2, start_column: 1, end_line: 2, end_column: 1, range_offset: 0, range_length: 0, text: String::new() }], 8);
+    assert!(request.is_none());
+    let mut request = Some(OnTypeRequest { model_id: 1, line: 1, version_id: 1 });
+    on_type_content_changed(&mut request, &[ContentChange { start_line: 4, start_column: 1, end_line: 4, end_column: 1, range_offset: 0, range_length: 0, text: String::new() }], 9);
+    assert_eq!(request.unwrap().version_id, 9);
+    assert!(analyze_formatter(&[formatter("a"), formatter("b")], None, "Rust", None, FormatTarget::File).is_err());
+    assert_eq!(analyze_formatter(&[formatter("a")], None, "Rust", None, FormatTarget::File).unwrap().extension_id, "a");
+    assert_eq!(format_on_save(true, true, "file", true, false), SaveFormat::Skip);
+    assert_eq!(format_on_save(false, true, "modificationsIfAvailable", false, true), SaveFormat::Document);
+    assert_eq!(format_on_save(false, true, "modifications", true, false), SaveFormat::Ranges);
+    assert_eq!(format_on_save(false, true, "modifications", true, true), SaveFormat::Skip);
+    assert_eq!(format_none_route(2), "editor.action.formatDocument.multiple");
+    assert_eq!(first_non_empty(&[Vec::<u8>::new(), vec![1]]), Some(1));
+    let ranges = selection_ranges(&lines(&["hello"]), &[Selection::caret(at(0, 2))]);
+    assert_eq!(ranges, vec![(at(0, 0), at(0, 5))]);
+}

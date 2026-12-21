@@ -1,0 +1,21 @@
+use super::*;
+use crate::json_value::parse_strict;
+pub fn run(){
+ let config=parse_strict(r#"{"autoClosingPairs":[["(",")"],{"open":"(*","close":"*)","notIn":["string","comment"],"beforeText":"a\\(\\*$"},["", "x"]],"autoCloseBefore":"; ","surroundingPairs":[["[","]"]]}"#).unwrap();
+ let rules=CharacterPairs::new("test",&config,None);
+ assert_eq!(rules.pairs.len(),2);
+ assert_eq!(rules.auto_close_before(false),"; ");
+ assert_eq!(rules.surrounding_pairs()[0].0,"[");
+ let pair=&rules.pairs[1]; assert!(!pair.is_ok(StandardTokenType::String)); assert!(pair.is_ok(StandardTokenType::Other));
+ assert_eq!(contained_pair(&rules.pairs,pair).unwrap().open,"(");
+ assert_eq!(find_pair_open(&rules.pairs,&["a(".to_string()],&[Position::new(0,2)],'*').unwrap().close,"*)");
+ assert!(find_pair_open(&rules.pairs,&["b(".to_string()],&[Position::new(0,2)],'*').is_none());
+ assert!(find_pair_open(&rules.pairs,&[],&[Position::new(0,2)],'*').is_none());
+ assert!(is_before_closing_brace(&rules.pairs,")x")); assert!(!is_before_closing_brace(&rules.pairs,"(x"));
+ assert_eq!(find_auto_closing_pairs(&[(Position::new(0,0),Position::new(0,0),"f(x)".to_string(),false)],&[("(".to_string(),")".to_string())]),Some(vec![(1,3)]));
+ let mut action=AutoClosedAction::new(vec![(Position::new(0,1),Position::new(0,2))],vec![(Position::new(0,0),Position::new(0,2))]);
+ assert!(action.is_valid(&[(Position::new(0,1),Position::new(0,1))]));
+ action.track(Position::new(0,1),Position::new(0,1),Position::new(0,3));
+ assert_eq!(action.characters()[0].0,Position::new(0,3));
+ assert!(AutoClose::BeforeWhitespace.closes_before(";",' ')); assert!(!AutoClose::Never.closes_before(";",' '));
+}

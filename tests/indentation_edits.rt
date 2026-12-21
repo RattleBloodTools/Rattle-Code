@@ -1,0 +1,39 @@
+use super::*;
+    fn trims(lines: &[&str], cursors: &[(usize, usize)]) -> Vec<(usize, usize, usize)> {
+        let lines: Vec<String> = lines.iter().map(|line| line.to_string()).collect();
+        let cursors: Vec<Position> = cursors.iter().map(|&(line, column)| Position::new(line, column)).collect();
+        let edits = trim_trailing_whitespace_edits(&lines, &cursors, |_, _| false);
+        edits.into_iter().map(|(start, end, _)| (start.line, start.column, end.column)).collect()
+    }
+
+    /// trimTrailingWhitespaceCommand.test.ts 'remove trailing whitespace', 0-based: (line, start column, end column).
+    fn remove_trailing_whitespace() {
+        assert_eq!(trims(&[""], &[]), []);
+        assert_eq!(trims(&["text"], &[]), []);
+        assert_eq!(trims(&["text   "], &[]), [(0, 4, 7)]);
+        assert_eq!(trims(&["text\t   "], &[]), [(0, 4, 8)]);
+        assert_eq!(trims(&["\t   "], &[]), [(0, 0, 4)]);
+        assert_eq!(trims(&["text\t"], &[]), [(0, 4, 5)]);
+        let mixed = ["some text\t", "some more text", "\t  ", "even more text  ", "and some mixed\t   \t"];
+        assert_eq!(trims(&mixed, &[]), [(0, 9, 10), (2, 0, 3), (3, 14, 16), (4, 14, 19)]);
+        assert_eq!(trims(&["text   "], &[(0, 0), (0, 1), (0, 2)]), [(0, 4, 7)]);
+        assert_eq!(trims(&["text   "], &[(0, 0), (0, 4)]), [(0, 4, 7)]);
+        assert_eq!(trims(&["text   "], &[(0, 0), (0, 4), (0, 5)]), [(0, 5, 7)]);
+        assert_eq!(trims(&mixed, &[(0, 10), (2, 1), (4, 0), (3, 0), (4, 9)]), [(2, 1, 3), (3, 14, 16), (4, 14, 19)]);
+    }
+
+    /// 'skips strings and regex if configured': the whitespace starting in a string stays.
+    fn skips_trailing_whitespace_that_starts_in_a_string() {
+        let lines: Vec<String> = ["const a = `  ", "  a string  ", "`;  "].iter().map(|line| line.to_string()).collect();
+        let in_string = |line: usize, offset: usize| line == 0 && offset >= 10 || line == 1 || line == 2 && offset < 1;
+        let edits = trim_trailing_whitespace_edits(&lines, &[], in_string);
+        assert_eq!(edits, [(Position::new(2, 2), Position::new(2, 4), String::new())]);
+    }
+
+
+pub fn run(){remove_trailing_whitespace();skips_trailing_whitespace_that_starts_in_a_string();
+let lines=vec!["\t\tfirst\t".to_string()," \tfourth line".to_string(),"fifth".to_string()];
+assert_eq!(indentation_edits(&lines,2,true),vec![(Position::new(0,0),Position::new(0,2),"    ".to_string()),(Position::new(1,0),Position::new(1,2),"   ".to_string())]);
+let lines=vec!["      first   ".to_string(),"   fourth line".to_string()];
+assert_eq!(indentation_edits(&lines,2,false),vec![(Position::new(0,0),Position::new(0,6),"\t\t\t".to_string()),(Position::new(1,0),Position::new(1,3),"\t ".to_string())]);
+}

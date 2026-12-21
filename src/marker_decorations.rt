@@ -1,0 +1,81 @@
+//! Marker decoration ranges. Hint markers are two columns; an empty range grows to the word unless it sits at the line end.
+use std::sync::Arc;
+use crate::editor_coords::{Position, char_column, end_of, tracked};
+use crate::markers::{DEPRECATED, HINT, Marker, UNNECESSARY};
+use crate::word_operations::{WordClassifier, DEFAULT_WORD_SEPARATORS, word_at_position};
+
+pub const MAX_MARKER_DECORATIONS: usize = 5000;
+
+#[derive(Clone, Debug)]
+pub struct MarkerDecoration {
+    pub marker: Arc<Marker>,
+    pub start: Position,
+    pub end: Position,
+}
+
+pub fn update_markers(current: &mut Vec<MarkerDecoration>, markers: &[Arc<Marker>], lines: &[String]) -> bool {
+    let before = current.len();
+    current.retain(|decoration| markers.iter().any(|marker| Arc::ptr_eq(marker, &decoration.marker)));
+    let removed = before != current.len();
+    let mut added = false;
+    for marker in markers {
+        if current.iter().any(|decoration| Arc::ptr_eq(&decoration.marker, marker)) {
+            continue;
+        }
+        if current.len() >= MAX_MARKER_DECORATIONS {
+            break;
+        }
+        let (start, end) = decoration_range(lines, marker);
+        current.push(MarkerDecoration { marker: marker.clone(), start, end });
+        added = true;
+    }
+    removed || added
+}
+
+pub fn track_markers(current: &mut [MarkerDecoration], start: Position, end: Position, text: &str) {
+    let new_end = end_of(start, text);
+    for decoration in current {
+        decoration.start = tracked(decoration.start, start, end, new_end, false);
+        decoration.end = tracked(decoration.end, start, end, new_end, true).max(decoration.start);
+    }
+}
+
+pub fn decoration_range(lines: &[String], marker: &Marker) -> (Position, Position) {
+    let (mut end_line, mut end_column) = (marker.end_line, marker.end_column);
+    if marker.severity == HINT && !marker.has_tag(UNNECESSARY) && !marker.has_tag(DEPRECATED) {
+        (end_line, end_column) = (marker.start_line, marker.start_column + 2);
+    }
+    let start = validate(lines, marker.start_line, marker.start_column);
+    let end = validate(lines, end_line, end_column).max(start);
+    let line = &lines[start.line];
+    if start == end {
+        let chars: Vec<char> = line.chars().collect();
+        let last_non_whitespace = chars.iter().rposition(|c| *c != ' ' && *c != '\t').map_or(chars.len(), |index| index + 1);
+        if last_non_whitespace == 0 || end.column >= last_non_whitespace {
+            return (start, end);
+        }
+        return match word_at_position(&WordClassifier::new(DEFAULT_WORD_SEPARATORS), line, start.column) {
+            Some(word) => (Position::new(start.line, word.start), Position::new(start.line, word.end)),
+            None => (start, end),
+        };
+    }
+    if marker.end_column == usize::MAX && marker.start_column == 1 && start.line == end.line {
+        let first_non_whitespace = line.chars().position(|c| c != ' ' && c != '\t').unwrap_or(0);
+        if first_non_whitespace < end.column {
+            return (Position::new(start.line, first_non_whitespace), end);
+        }
+    }
+    (start, end)
+}
+
+pub fn validate(lines: &[String], line: usize, column: usize) -> Position {
+    if lines.is_empty() {
+        return Position::default();
+    }
+    if line > lines.len() {
+        let last = lines.len() - 1;
+        return Position::new(last, lines[last].chars().count());
+    }
+    let line = line.max(1) - 1;
+    Position::new(line, char_column(&lines[line], column.max(1) - 1))
+}

@@ -1,0 +1,39 @@
+use super::*;
+use crate::editor_coords::Position;
+use crate::json_value::Value;
+
+fn hint(line: usize, column: usize, label: &str) -> Hint {
+    Hint { position: Position::new(line, column), after: false, label: label.to_owned(), padding_left: false, padding_right: false }
+}
+
+fn obj(pairs: &[(&str, Value)]) -> Value {
+    Value::Object(pairs.iter().map(|(key, value)| ((*key).to_owned(), value.clone())).collect())
+}
+
+pub fn run() {
+    let kept = trim_to_lines(&[hint(0, 1, "a"), hint(2, 1, "b"), hint(5, 1, "c")], 1, 3);
+    assert_eq!(kept.iter().map(|hint| hint.label.as_str()).collect::<Vec<_>>(), ["b"]);
+    let moved = move_hints(&[hint(0, 5, "t")], Position::new(0, 0), Position::new(0, 0), Position::new(0, 2));
+    assert_eq!(moved[0].position, Position::new(0, 7));
+    let mut cache = HintCache::default();
+    cache.store(1, 1, vec![hint(0, 1, "old")]);
+    cache.note_version(1, 2);
+    assert!(cache.restore(1, 1).is_none());
+    cache.store(1, 2, vec![hint(0, 1, "new")]);
+    assert_eq!(cache.restore(1, 2).unwrap()[0].label, "new");
+    let line = "let value = f(arg);";
+    assert_eq!(anchor_hint(line, 0, 10, &[]), (Position::new(0, 9), true));
+    assert_eq!(anchor_hint(line, 0, 15, &[]), (Position::new(0, 14), false));
+    assert_eq!(anchor_hint(line, 0, 11, &[]), (Position::new(0, 10), true));
+    let merged = merge_hints(vec![hint(0, 1, "a"), Hint { after: false, label: "b".into(), ..hint(0, 1, "a") }]);
+    assert_eq!(merged.len(), 1);
+    assert_eq!(merged[0].label, "ab");
+    let mut total = 0;
+    let first = rendered_parts(&Value::from("abcdef"), &mut total, 8, None);
+    assert_eq!(first[0].text, "abcdef");
+    let second = rendered_parts(&Value::Array(vec![obj(&[("label", Value::from("gh"))]), obj(&[("label", Value::from("ij"))])]), &mut total, 8, None);
+    assert_eq!(second.iter().map(|part| (part.text.as_str(), part.index)).collect::<Vec<_>>(), [("gh", 0), ("\u{2026}", 1)]);
+    assert_eq!(rendered_parts(&Value::from("string"), &mut 0, 0, Some(3))[0].text, "st\u{2026}");
+    assert!(hints_hidden("off", false, false, false, false));
+    assert_eq!(merge_hint_ranges(&[(10, 12), (40, 42)], 80), vec![(0, 72)]);
+}

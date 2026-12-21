@@ -1,0 +1,77 @@
+use super::*;
+use crate::editor_coords::Position;
+use crate::folding_engine::FoldingMarkers;
+
+fn lines(lines: &[&str]) -> Vec<String> {
+    lines.iter().map(|line| line.to_string()).collect()
+}
+
+fn summary(headers: &[SectionHeader]) -> Vec<(String, usize, usize)> {
+    headers.iter().map(|header| (header.text.clone(), header.start.line + 1, header.end.line + 1)).collect()
+}
+
+pub fn run() {
+    a_wide_label_keeps_its_ends_around_an_ellipsis();
+    default_mark_headers_keep_separators_and_block_comment_ends();
+    region_headers_use_the_text_after_the_prefix();
+    an_edit_over_a_header_collapses_it();
+    an_unsupported_mark_pattern_finds_nothing();
+}
+
+pub fn a_wide_label_keeps_its_ends_around_an_ellipsis() {
+    let measure = |text: &str| text.chars().count() as f64;
+    assert_eq!(fit_section_header("abcdefghij", 10., measure), "abcdefghij");
+    assert_eq!(fit_section_header("abcdefghij", 6., measure), "ab…ij");
+    assert_eq!(fit_section_header("a cdefghij", 6., measure), "a…hij");
+}
+
+pub fn default_mark_headers_keep_separators_and_block_comment_ends() {
+    let model = lines(&["regular line", "MARK: -My Section", "another line", "MARK: - Another Section"]);
+    let headers = find_section_headers(&model, &FindOptions { region_start: None, mark_regex: Some(MARK_SECTION_HEADER_REGEX), block_comment: None });
+    assert_eq!(headers.iter().map(|header| (header.text.as_str(), header.has_separator_line)).collect::<Vec<_>>(), [("My Section", true), ("Another Section", true)]);
+    let commented = lines(&[
+        "<!-- MARK: Html Section -->",
+        "/* MARK: - C Section */",
+        "<!-- MARK: Spaced Section   -->   ",
+        "<!-- MARK: -->",
+        "<!-- MARK: - -->",
+        "// MARK: Line Comment Section */ trailing",
+        "// MARK: Regex /foo.*/",
+        "/* closed */ // MARK: After Closed Comment */",
+    ]);
+    let shown = |comment: (&str, &str)| {
+        find_section_headers(&commented, &FindOptions { region_start: None, mark_regex: Some(MARK_SECTION_HEADER_REGEX), block_comment: Some(comment) })
+            .into_iter()
+            .map(|header| (header.start.line + 1, header.text, header.has_separator_line))
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(shown(("<!--", "-->")), vec![(1, "Html Section".into(), false), (2, "C Section */".into(), true), (3, "Spaced Section".into(), false), (5, String::new(), true), (6, "Line Comment Section */ trailing".into(), false), (7, "Regex /foo.*/".into(), false), (8, "After Closed Comment */".into(), false)]);
+    assert_eq!(shown(("/*", "*/")), vec![(1, "Html Section -->".into(), false), (2, "C Section".into(), true), (3, "Spaced Section   -->   ".into(), false), (4, "->".into(), true), (5, "-->".into(), true), (6, "Line Comment Section */ trailing".into(), false), (7, "Regex /foo.*/".into(), false), (8, "After Closed Comment */".into(), false)]);
+}
+
+pub fn region_headers_use_the_text_after_the_prefix() {
+    let model = lines(&["plain", "\u{2003}// #REGION Title", "begin Alternate", "# region Other"]);
+    let find = |pattern: &str| {
+        let markers = FoldingMarkers::new((pattern, "i"), ("end", "i")).unwrap();
+        summary(&region_headers(&model, &markers))
+    };
+    assert_eq!(find(r"^\s*//\s*#?region\b"), [("Title".into(), 2, 2)]);
+    assert_eq!(find(r"^\s*//\s*#?region\b|^begin"), [("Title".into(), 2, 2), ("Alternate".into(), 3, 3)]);
+    assert_eq!(find(r"^\s*#\s*region\b"), [("Other".into(), 4, 4)]);
+    let typescript = FoldingMarkers::new((r"^\s*//\s*#?region\b", ""), ("end", "")).unwrap();
+    let found = find_section_headers(&lines(&["// #region Ts Section", "// #region"]), &FindOptions { region_start: Some(&typescript), mark_regex: None, block_comment: None });
+    assert_eq!(found[0].text, "Ts Section");
+    assert_eq!((found[0].start.column + 1, found[0].end.column + 1), (11, 22));
+}
+
+pub fn an_edit_over_a_header_collapses_it() {
+    let headers = vec![SectionHeader { start: Position::new(1, 0), end: Position::new(1, 4), text: "Head".into(), has_separator_line: false, should_be_in_comments: false }];
+    let moved = moved_section_headers(&headers, &[(Position::new(1, 0), Position::new(1, 4), Position::new(1, 0))]);
+    assert_eq!(moved[0].start, moved[0].end);
+}
+
+pub fn an_unsupported_mark_pattern_finds_nothing() {
+    let model = lines(&["// TODO Setup", "MARK: Kept"]);
+    assert!(find_section_headers(&model, &FindOptions { region_start: None, mark_regex: Some(r"TODO (?<label>.*)$"), block_comment: None }).is_empty());
+    assert!(find_section_headers(&model, &FindOptions { region_start: None, mark_regex: Some("   "), block_comment: None }).is_empty());
+}

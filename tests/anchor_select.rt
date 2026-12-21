@@ -1,0 +1,38 @@
+use super::*;
+use crate::document_editor::Editor;
+use crate::editor_coords::{Position, Selection};
+
+pub fn run() {
+    the_anchor_never_grows_when_typing_at_its_edges();
+    go_and_select_use_the_stored_anchor();
+}
+
+fn moved(anchor: (usize, usize), start: (usize, usize), end: (usize, usize), text: &str) -> (usize, usize) {
+    let lines = vec!["hello world".to_string(), "second".to_string()];
+    let position = anchor_after_edit(Position::new(anchor.0, anchor.1), &lines, Position::new(start.0, start.1), Position::new(end.0, end.1), text);
+    (position.line, position.column)
+}
+
+pub fn the_anchor_never_grows_when_typing_at_its_edges() {
+    assert_eq!(moved((0, 5), (0, 5), (0, 5), "ab"), (0, 7));
+    assert_eq!(moved((0, 5), (0, 0), (0, 0), "a\nb"), (1, 6));
+    assert_eq!(moved((0, 5), (0, 6), (0, 6), "x"), (0, 5));
+    assert_eq!(moved((0, 5), (0, 5), (0, 8), ""), (0, 5));
+    assert_eq!(moved((0, 5), (0, 2), (0, 8), ""), (0, 2));
+    assert_eq!(moved((0, 5), (0, 2), (0, 8), "abcdef"), (0, 5));
+    assert_eq!(moved((0, 5), (0, 2), (0, 8), "ab"), (0, 4));
+    assert_eq!(moved((1, 0), (0, 9), (1, 3), "abcdef"), (0, 12));
+}
+
+pub fn go_and_select_use_the_stored_anchor() {
+    let mut editor = Editor::new("hello", "\n", 1 << 20).unwrap();
+    editor.set_selections(vec![Selection::caret(Position::new(0, 2))]);
+    let mut anchor = SelectionAnchor::default();
+    anchor.set(&editor);
+    editor.set_selections(vec![Selection::caret(Position::new(0, 5))]);
+    anchor.select_to_cursor(&mut editor);
+    assert_eq!(editor.selection(), Selection { anchor: Position::new(0, 2), head: Position::new(0, 5) });
+    anchor.set(&editor);
+    anchor.go_to(&mut editor);
+    assert_eq!(editor.selection(), Selection::caret(Position::new(0, 5)));
+}

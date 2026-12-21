@@ -1,0 +1,15 @@
+use super::*;
+use crate::editor_coords::Position;
+fn caret(column:usize)->Vec<Selection>{vec![Selection::caret(Position::new(0,column))]}
+pub fn run(){
+    let mut s=CursorStates::default();let z=Scroll::default(); let a=Scroll{top:5.,left:10.};
+    s.record_cursor_state(caret(0),z); s.record_cursor_state(caret(1),a);
+    assert_eq!(s.cursor_undo(caret(2),z),Some((caret(1),a)));
+    assert_eq!(s.cursor_redo(caret(1),a),Some((caret(2),z)));
+    assert_eq!(s.cursor_undo(caret(2),z),Some((caret(1),a)));
+    s.record_cursor_state(caret(1),a); assert!(s.cursor_redo(caret(3),z).is_none());
+    s.clear_cursor_states(); assert!(s.cursor_undo(caret(3),z).is_none());
+    for i in 0..55 {s.record_cursor_state(caret(i),z);}
+    for i in (5..55).rev(){assert_eq!(s.cursor_undo(caret(i+1),z),Some((caret(i),z)));}
+    assert!(s.cursor_undo(caret(5),z).is_none());
+}

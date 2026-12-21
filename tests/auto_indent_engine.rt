@@ -1,0 +1,51 @@
+use super::*;
+use crate::json_value::parse_strict;
+const SPACES: Indentation=Indentation{tab_size:4,indent_size:None,insert_spaces:true};
+fn evaluate(config:&str, lines:&[&str], start:Position,end:Position, strategy:Strategy,indentation:Indentation)->Edit {
+    let mut languages=Languages::default(); languages.configure("test",&parse_strict(config).unwrap());
+    let lines:Vec<String>=lines.iter().map(|s|s.to_string()).collect();let tokens:Vec<LineTokens>=lines.iter().map(|s|LineTokens::plain(s,"test")).collect();
+    let model=Model::new(&lines,&tokens,"test",&languages,strategy,indentation).unwrap();
+    model.enter_edit(start,end)
+}
+pub fn run(){
+    // Cursor cases from auto_indent/tests.rs, adapted to compare the actual text edit and final caret.
+    for (action, text, expected) in [("indent","\thello","\n        "),("none","\thello","\n    "),("indentOutdent","\thell()","\n        \n    ")] {
+        let cfg=format!(r#"{{"onEnterRules":[{{"beforeText":".*","action":{{"indent":"{action}"}}}}]}}"#);
+        assert_eq!(evaluate(&cfg,&[text],Position::new(0,6),Position::new(0,6),Strategy::Full,SPACES).2,expected);
+    }
+    let edit=evaluate("{}",&["  \t"],Position::new(0,3),Position::new(0,3),Strategy::Full,SPACES);
+    assert_eq!(edit.2,"\n    ");
+    let tabs=Indentation{insert_spaces:false,..SPACES};
+    assert_eq!(evaluate("{}",&["  \t"],Position::new(0,3),Position::new(0,3),Strategy::Full,tabs).2,"\n\t");
+    let cfg=r#"{"onEnterRules":[{"beforeText":".*","action":{"indent":"indent","appendText":"x"}}]}"#;
+    let edit=evaluate(cfg,&["text"],Position::new(0,4),Position::new(0,4),Strategy::Full,SPACES);
+    assert_eq!((edit.2,edit.3),("\n    x".to_owned(),Position::new(1,5)));
+    let cfg=r#"{"brackets":[["{","}"]]}"#;
+    let edit=evaluate(cfg,&["{}"],Position::new(0,1),Position::new(0,1),Strategy::Full,SPACES);
+    assert_eq!((edit.2,edit.3),("\n    \n".to_owned(),Position::new(1,4)));
+    assert_eq!(evaluate(cfg,&["  {"],Position::new(0,3),Position::new(0,3),Strategy::Keep,SPACES).2,"\n  ");
+    assert_eq!(evaluate(cfg,&["  {"],Position::new(0,3),Position::new(0,3),Strategy::None,SPACES).2,"\n");
+    // Language rule subset: use regexes that are supported by the native NFA.
+    let config=parse_strict(r#"{"brackets":[["{","}"]],"indentationRules":{"increaseIndentPattern":"\\{\\s*$","decreaseIndentPattern":"^\\s*\\}","indentNextLinePattern":"^\\s*if x$"}}"#).unwrap();
+    let mut languages=Languages::default(); languages.configure("test",&config);
+    let lines=vec!["if x {".to_owned(),"bad".to_owned(),"}".to_owned()];
+    let tokens:Vec<LineTokens>=lines.iter().map(|s|LineTokens::plain(s,"test")).collect();
+    let model=Model::new(&lines,&tokens,"test",&languages,Strategy::Full,SPACES).unwrap();
+    assert_eq!(model.reindent_edits(0,2),vec![(1,0,"    ".to_owned())]);
+    assert_eq!(model.good_indent("test",1),Some("    ".to_owned()));
+    let lines=vec!["if x {".to_owned(),"    ".to_owned()];let tokens:Vec<LineTokens>=lines.iter().map(|s|LineTokens::plain(s,"test")).collect();
+    let model=Model::new(&lines,&tokens,"test",&languages,Strategy::Full,SPACES).unwrap();
+    assert_eq!(model.electric_bracket(Position::new(1,4),"}"),Some("}".to_owned()));
+    let edit=model.electric_edit(Position::new(1,4),"}",|lang,bracket,line,_|{assert_eq!((lang,bracket,line),("test","}",1));Some(0)}).unwrap();
+    assert_eq!(edit.2,"}");
+    let lines=vec!["// {".to_owned(),"x".to_owned()];
+    let tokens=vec![LineTokens{spans:vec![(0,4,StandardTokenType::Comment,"test".to_owned())],cheap:true,continued_string:false},LineTokens::plain("x","test")];
+    let model=Model::new(&lines,&tokens,"test",&languages,Strategy::Full,SPACES).unwrap();
+    assert_eq!(model.processed_line(0),"// ");
+    assert!(model.reindent_edits(0,1).is_empty());
+    assert!(Model::new(&lines,&tokens[..1],"test",&languages,Strategy::Full,SPACES).is_err());
+    assert!(Model::new(&lines,&tokens,"test",&languages,Strategy::Full,Indentation{tab_size:0,..SPACES}).is_err());
+    // Unsupported optional regex must not silently become a condition matching everything.
+    let cfg=r#"{"onEnterRules":[{"beforeText":".*","afterText":"(?=x)","action":{"indent":"indent"}}]}"#;
+    assert_eq!(evaluate(cfg,&["x"],Position::new(0,0),Position::new(0,0),Strategy::Full,SPACES).2,"\n");
+}

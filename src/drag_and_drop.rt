@@ -1,0 +1,66 @@
+//! Move or copy a selection to a drop point, and collapse a press that never leaves the selection.
+use crate::document_editor::{Command, ContentChanged, EditReason, Editor, Replace};
+use crate::editor_coords::{Position, Selection, text_between};
+
+pub fn contains(selection: Selection, position: Position) -> bool {
+    selection.start() <= position && position <= selection.end()
+}
+
+impl Editor {
+    pub fn dragged_selection_at(&self, position: Position) -> Option<Selection> {
+        let mut containing = self.selections().iter().filter(|selection| contains(**selection, position));
+        let first = containing.next().copied();
+        if containing.next().is_some() {
+            return None;
+        }
+        first
+    }
+
+    pub fn release_press_on_selection(&mut self, position: Position, shift: bool) {
+        let selections = match shift {
+            true => vec![Selection { anchor: self.selection().anchor, head: position }],
+            false => self.selections().iter().map(|&selection| if contains(selection, position) { Selection::caret(position) } else { selection }).collect(),
+        };
+        self.set_selections(selections);
+    }
+
+    pub fn drop_dragged_text(&mut self, dragged: Selection, target: Position, copy: bool) -> Option<ContentChanged> {
+        let primary = self.selection();
+        self.set_selections(vec![primary]);
+        let lines = self.document().lines().to_vec();
+        let text = text_between(&lines, dragged.start(), dragged.end());
+        let mut edits = Vec::new();
+        if !copy {
+            edits.push(Replace::new(dragged.start(), dragged.end(), ""));
+        }
+        edits.push(Replace::new(target, target, text));
+        let selection = target_selection(dragged, target, copy);
+        let command = Command { edits, tracked: None, cursor_state: Box::new(move |_, _| selection) };
+        self.execute_commands(vec![command], EditReason::Cursor { kind: "executeCommand", detailed_source: "editor.contrib.dragAndDrop" })
+    }
+}
+
+fn target_selection(dragged: Selection, target: Position, copy: bool) -> Selection {
+    let (start, end) = (dragged.start(), dragged.end());
+    let at = |line, column| Position::new(line, column);
+    let selection = |anchor, head| Selection { anchor, head };
+    let one_line = start.line == end.line;
+    let end_column = |from: usize| if one_line { from + end.column - start.column } else { end.column };
+    if contains(dragged, target) && !(copy && (target == end || target == start)) {
+        return dragged;
+    }
+    if copy {
+        return selection(target, at(end.line - start.line + target.line, end_column(target.column)));
+    }
+    if target.line > end.line {
+        return selection(at(target.line - end.line + start.line, target.column), at(target.line, end_column(target.column)));
+    }
+    if target.line < end.line {
+        return selection(target, at(target.line + end.line - start.line, end_column(target.column)));
+    }
+    if end.column <= target.column {
+        let head_column = if one_line { target.column } else { end.column };
+        return selection(at(target.line - end.line + start.line, target.column - end.column + start.column), at(target.line, head_column));
+    }
+    selection(at(target.line - end.line + start.line, target.column), at(target.line, target.column + end.column - start.column))
+}

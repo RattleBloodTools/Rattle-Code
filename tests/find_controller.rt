@@ -1,0 +1,377 @@
+use super::*;
+use std::ops::Range;
+use crate::find_state::NewFindState;
+use crate::document_editor::{EditReason, Editor};
+use crate::editor_coords::{Position, Selection};
+use crate::word_operations::{WordClassifier, DEFAULT_WORD_SEPARATORS};
+
+const NO_DASH: &str = "`~!@#$%^&*()=+[{]}\\|;:'\",.<>/?";
+const BUDGET: usize = 8 * 1024 * 1024;
+
+fn editor(text: &str, eol: &'static str) -> Editor {
+    Editor::new(text, eol, BUDGET).expect("editor")
+}
+
+fn position(line: usize, column: usize) -> Position {
+    Position::new(line - 1, column - 1)
+}
+
+fn select(editor: &mut Editor, range: [usize; 4]) {
+    editor.set_selections(vec![Selection { anchor: position(range[0], range[1]), head: position(range[2], range[3]) }]);
+}
+
+fn from_selection(selection: &Selection) -> [usize; 4] {
+    let (start, end) = (selection.start(), selection.end());
+    [start.line + 1, start.column + 1, end.line + 1, end.column + 1]
+}
+
+fn selections(editor: &Editor) -> Vec<[usize; 4]> {
+    editor.selections().iter().map(from_selection).collect()
+}
+
+fn range(start_line: usize, start_column: usize, end_line: usize, end_column: usize) -> Range<Position> {
+    position(start_line, start_column)..position(end_line, end_column)
+}
+
+fn search(search_string: &str) -> NewFindState {
+    NewFindState { search_string: Some(search_string.into()), ..Default::default() }
+}
+
+fn start_find(controller: &mut FindController, editor: &mut Editor) {
+    controller.find_input_focused = controller.start_find(editor) == FocusAction::FocusFindInput;
+}
+
+fn start_options(update_search_scope: bool) -> StartOptions {
+    StartOptions { force_reveal_replace: false, seed_search_string_from_selection: Seed::None, seed_search_string_from_non_empty_selection: false, seed_search_string_from_global_clipboard: false, should_focus: FocusAction::NoFocusChange, update_search_scope, is_loop: true }
+}
+
+fn new_controller(query: QueryOptions) -> FindController {
+    FindController::new(FindOptions::default(), query)
+}
+
+fn classifier() -> WordClassifier {
+    WordClassifier::new(DEFAULT_WORD_SEPARATORS)
+}
+
+fn regex() -> QueryOptions {
+    QueryOptions { is_regex: true, ..Default::default() }
+}
+
+fn search_string_at_position() {
+    let mut opened = editor("ABC DEF\n0123 456", "\n");
+    assert_eq!(selection_search_string(&opened, &classifier(), Seed::Single, false).as_deref(), Some("ABC"));
+    select(&mut opened, [1, 3, 1, 3]);
+    assert_eq!(selection_search_string(&opened, &classifier(), Seed::Single, false).as_deref(), Some("ABC"));
+    select(&mut opened, [1, 5, 1, 5]);
+    assert_eq!(selection_search_string(&opened, &classifier(), Seed::Single, false).as_deref(), Some("DEF"));
+}
+
+fn search_string_at_position_takes_the_word_separators() {
+    let mut opened = editor("foo-bar = 3.14", "\n");
+    assert_eq!(selection_search_string(&opened, &classifier(), Seed::Single, false).as_deref(), Some("foo"));
+    assert_eq!(selection_search_string(&opened, &WordClassifier::new(NO_DASH), Seed::Single, false).as_deref(), Some("foo-bar"));
+    select(&mut opened, [1, 12, 1, 12]);
+    assert_eq!(selection_search_string(&opened, &classifier(), Seed::Single, false).as_deref(), Some("3"));
+}
+
+fn whole_word_search_takes_the_word_separators() {
+    let mut opened = editor("foo-bar foo", "\n");
+    let mut controller = FindController::new(FindOptions { word_separators: NO_DASH.into(), ..FindOptions::default() }, QueryOptions { whole_word: true, ..Default::default() });
+    start_find(&mut controller, &mut opened);
+    controller.change(&mut opened, search("foo"), true);
+    assert_eq!(controller.state.matches_count, 1);
+    assert_eq!(selections(&opened), [[1, 9, 1, 12]]);
+}
+
+fn search_string_with_selection() {
+    let mut opened = editor("ABC DEF\n0123 456", "\n");
+    for (selection, expected) in [([1, 1, 1, 2], "A"), ([1, 2, 1, 4], "BC"), ([1, 2, 1, 7], "BC DE")] {
+        select(&mut opened, selection);
+        assert_eq!(selection_search_string(&opened, &classifier(), Seed::Single, false).as_deref(), Some(expected));
+    }
+}
+
+fn search_string_with_multiline_selection() {
+    let mut opened = editor("ABC DEF\n0123 456", "\n");
+    for selection in [[1, 1, 2, 1], [1, 1, 2, 4], [1, 7, 2, 4]] {
+        select(&mut opened, selection);
+        assert_eq!(selection_search_string(&opened, &classifier(), Seed::Single, false), None);
+    }
+}
+
+fn a_multiline_seed_takes_the_model_eol() {
+    let mut opened = editor("ab\ncd\nab\ncd", "\r\n");
+    select(&mut opened, [3, 1, 4, 3]);
+    assert_eq!(selection_search_string(&opened, &classifier(), Seed::Multiple, false).as_deref(), Some("ab\r\ncd"));
+    let mut controller = new_controller(QueryOptions::default());
+    controller.start_find_with_selection(&mut opened);
+    assert_eq!(controller.state.search_string, "ab\r\ncd");
+    assert_eq!(controller.state.matches_count, 0);
+}
+
+fn global_find_clipboard_controller() -> FindController {
+    FindController::new(FindOptions { global_find_clipboard: true, ..Default::default() }, QueryOptions::default())
+}
+
+fn reads_from_the_global_clipboard_buffer_on_next_find_action() {
+    let mut opened = editor("ABC\nABC\nXYZ\nABC", "\n");
+    write_find_text("ABC");
+    let mut controller = global_find_clipboard_controller();
+    controller.match_find_action(&mut opened, true);
+    assert_eq!(controller.state.search_string, "ABC");
+    assert_eq!(selections(&opened), [[1, 1, 1, 4]]);
+}
+
+fn writes_to_the_global_clipboard_buffer_when_text_changes() {
+    let mut opened = editor("ABC\nABC\nXYZ\nABC", "\n");
+    write_find_text("");
+    let mut controller = global_find_clipboard_controller();
+    controller.change(&mut opened, search("ABC"), true);
+    assert_eq!(read_find_text(), "ABC");
+    let mut controller = new_controller(QueryOptions::default());
+    controller.change(&mut opened, search("XYZ"), true);
+    assert_eq!(read_find_text(), "ABC");
+}
+
+fn issue_151311_find_with_args_respects_search_string() {
+    for global_find_clipboard in [false, true] {
+        for search_string in [None, Some(""), Some("explicit")] {
+            let mut opened = editor("needle", "\n");
+            let options = FindOptions { global_find_clipboard, seed_search_string_from_selection: if global_find_clipboard { SeedFromSelection::Never } else { SeedFromSelection::Always }, ..Default::default() };
+            let mut controller = FindController::new(options, QueryOptions::default());
+            select(&mut opened, [1, 1, 1, 7]);
+            for _ in 0..3 {
+                write_find_text("clipboard");
+                let new = NewFindState { search_string: search_string.map(str::to_string), is_regex: Some(true), ..Default::default() };
+                controller.start_find_with_args(&mut opened, new, false);
+                let seed = if global_find_clipboard { "clipboard" } else { "needle" };
+                assert_eq!(controller.state.search_string, search_string.unwrap_or(seed));
+            }
+        }
+    }
+}
+
+fn issue_1857_f3_find_next_acts_like_find_under_cursor() {
+    let mut opened = editor("ABC\nABC\nXYZ\nABC", "\n");
+    let mut controller = new_controller(QueryOptions::default());
+    start_find(&mut controller, &mut opened);
+    for typed in ["A", "AB", "ABC"] {
+        controller.change(&mut opened, search(typed), true);
+    }
+    assert_eq!(selections(&opened), [[1, 1, 1, 4]]);
+    controller.close_find_widget(&mut opened);
+    controller.find_input_focused = false;
+    assert_eq!(selections(&opened), [[1, 1, 1, 4]]);
+    opened.execute_edits(vec![(position(1, 1), position(1, 4), String::new(), false)], None, EditReason::Unknown("test"));
+    opened.execute_edits(vec![(position(1, 1), position(1, 1), "XYZ".into(), false)], None, EditReason::Unknown("test"));
+    assert_eq!(opened.document().lines()[0], "XYZ");
+    assert_eq!(selections(&opened), [[1, 4, 1, 4]]);
+    controller.match_find_action(&mut opened, true);
+    assert_eq!(controller.state.search_string, "ABC");
+    assert!(!controller.find_input_focused);
+}
+
+fn issue_3090_f3_does_not_loop_with_two_matches_on_a_single_line() {
+    let mut opened = editor("import nls = require('vs/nls');", "\n");
+    let mut controller = new_controller(QueryOptions::default());
+    select(&mut opened, [1, 9, 1, 9]);
+    controller.match_find_action(&mut opened, true);
+    assert_eq!(selections(&opened), [[1, 26, 1, 29]]);
+    controller.match_find_action(&mut opened, true);
+    assert_eq!(selections(&opened), [[1, 8, 1, 11]]);
+}
+
+fn issue_6149_auto_escape_highlighted_text_for_search_and_replace_regex_mode() {
+    let mut opened = editor("var x = (3 * 5)\nvar y = (3 * 5)\nvar z = (3  * 5)", "\n");
+    let mut controller = new_controller(QueryOptions::default());
+    select(&mut opened, [1, 9, 1, 13]);
+    controller.toggle_regex(&mut opened);
+    start_find(&mut controller, &mut opened);
+    controller.match_find_action(&mut opened, true);
+    assert_eq!(selections(&opened), [[2, 9, 2, 13]]);
+    controller.match_find_action(&mut opened, true);
+    assert_eq!(selections(&opened), [[1, 9, 1, 13]]);
+}
+
+fn issue_41027_dont_replace_find_input_value_on_replace_action_if_find_input_is_active() {
+    let mut opened = editor("test", "\n");
+    let mut controller = new_controller(regex());
+    controller.toggle_regex(&mut opened);
+    controller.set_search_string(&mut opened, "tes.");
+    controller.start(&mut opened, StartOptions { should_focus: FocusAction::FocusFindInput, ..start_options(false) }, NewFindState::default());
+    controller.find_input_focused = true;
+    controller.match_find_action(&mut opened, true);
+    controller.start_find_replace(&mut opened);
+    assert_eq!(controller.state.search_string, "tes.");
+}
+
+fn close_on_result(close_on_result: bool, text: &str, search_string: &str) -> FindController {
+    let mut opened = editor(text, "\n");
+    let mut controller = FindController::new(FindOptions { close_on_result, ..Default::default() }, QueryOptions::default());
+    start_find(&mut controller, &mut opened);
+    assert!(controller.state.is_revealed);
+    controller.change(&mut opened, search(search_string), true);
+    controller.match_find_action(&mut opened, true);
+    controller
+}
+
+fn close_on_result_closes_find_widget_when_a_match_is_found_from_explicit_navigation() {
+    assert!(!close_on_result(true, "ABC\nABC\nXYZ", "ABC").state.is_revealed);
+}
+
+fn close_on_result_keeps_find_widget_open_when_no_match_is_found() {
+    let controller = close_on_result(true, "ABC\nDEF\nXYZ", "NO_MATCH");
+    assert_eq!(controller.state.matches_count, 0);
+    assert!(controller.state.is_revealed);
+}
+
+fn close_on_result_disabled_keeps_find_widget_open_after_navigation() {
+    assert!(close_on_result(false, "ABC\nABC\nXYZ", "ABC").state.is_revealed);
+}
+
+fn issue_9043_clear_search_scope_when_find_widget_is_hidden() {
+    let mut opened = editor("var x = (3 * 5)\nvar y = (3 * 5)\nvar z = (3 * 5)", "\n");
+    let mut controller = new_controller(QueryOptions::default());
+    controller.start(&mut opened, start_options(false), NewFindState::default());
+    assert_eq!(controller.state.search_scope, None);
+    controller.change(&mut opened, NewFindState { search_scope: Some(Some(vec![range(1, 1, 1, 5)])), ..Default::default() }, false);
+    assert_eq!(controller.state.search_scope, Some(vec![range(1, 1, 1, 5)]));
+    controller.close_find_widget(&mut opened);
+    assert_eq!(controller.state.search_scope, None);
+}
+
+fn replace_after_find(text: &str, search_string: &str, replace_string: &str) -> (Editor, FindController) {
+    let mut opened = editor(text, "\n");
+    let mut controller = new_controller(regex());
+    start_find(&mut controller, &mut opened);
+    let new = NewFindState { search_string: Some(search_string.into()), replace_string: Some(replace_string.into()), is_regex: Some(true), ..Default::default() };
+    controller.change(&mut opened, new, false);
+    controller.move_to_match(&mut opened, true);
+    (opened, controller)
+}
+
+fn issue_24714_regular_expression_with_caret_in_search_and_replace() {
+    let (mut opened, mut controller) = replace_after_find("\nline2\nline3", "^", "x");
+    assert_eq!(selections(&opened), [[2, 1, 2, 1]]);
+    controller.replace(&mut opened);
+    assert_eq!(opened.document().lines().join("\n"), "\nxline2\nline3");
+}
+
+fn find_next_selection(open_widget: bool) {
+    let mut opened = editor("([funny]\n\n([funny]", "\n");
+    let mut controller = new_controller(regex());
+    if open_widget {
+        start_find(&mut controller, &mut opened);
+    }
+    controller.change(&mut opened, NewFindState { is_regex: Some(true), ..Default::default() }, false);
+    select(&mut opened, [1, 1, 1, 9]);
+    controller.selection_match_find_action(&mut opened, true);
+    assert_eq!(selections(&opened), [[3, 1, 3, 9]]);
+}
+
+fn issue_38232_find_next_selection_regex_enabled() {
+    find_next_selection(false);
+}
+
+fn issue_38232_find_next_selection_regex_enabled_find_widget_open() {
+    find_next_selection(true);
+}
+
+fn issue_47400_cmd_e_supports_feeding_multiple_line_of_text_into_the_find_widget() {
+    let mut opened = editor("ABC\nABC\nXYZ\nABC\nABC", "\n");
+    let mut controller = new_controller(regex());
+    select(&mut opened, [1, 1, 1, 1]);
+    start_find(&mut controller, &mut opened);
+    select(&mut opened, [1, 1, 2, 4]);
+    controller.start_find_with_selection(&mut opened);
+    assert_eq!(controller.state.search_string.split('\n').collect::<Vec<_>>(), ["ABC", "ABC"]);
+    select(&mut opened, [3, 1, 3, 1]);
+    controller.start_find_with_selection(&mut opened);
+}
+
+fn issue_109756_cmd_e_with_empty_cursor_should_always_work() {
+    let mut opened = editor("ABC\nABC\nXYZ\nABC\nABC", "\n");
+    let mut controller = new_controller(regex());
+    select(&mut opened, [1, 2, 1, 2]);
+    controller.start_find_with_selection(&mut opened);
+    assert_eq!(controller.state.search_string, "ABC");
+}
+
+fn query_options_persistence_match_case() {
+    let mut opened = editor("abc\nABC\nXYZ\nABC", "\n");
+    let mut controller = new_controller(QueryOptions { match_case: true, ..Default::default() });
+    start_find(&mut controller, &mut opened);
+    controller.change(&mut opened, search("ABC"), true);
+    assert_eq!(selections(&opened), [[2, 1, 2, 4]]);
+}
+
+fn query_options_persistence_whole_word() {
+    let mut opened = editor("ABC\nAB\nXYZ\nABC", "\n");
+    let mut controller = new_controller(QueryOptions { whole_word: true, ..Default::default() });
+    start_find(&mut controller, &mut opened);
+    controller.change(&mut opened, search("AB"), true);
+    assert_eq!(selections(&opened), [[2, 1, 2, 3]]);
+}
+
+fn find_in_selection(auto_find_in_selection: AutoFindInSelection, selection: [usize; 4]) -> Option<Vec<Range<Position>>> {
+    let mut opened = editor("var x = (3 * 5)\nvar y = (3 * 5)\nvar z = (3 * 5)", "\n");
+    select(&mut opened, selection);
+    let mut controller = FindController::new(FindOptions { auto_find_in_selection, ..Default::default() }, QueryOptions::default());
+    controller.start(&mut opened, start_options(true), NewFindState::default());
+    controller.state.search_scope
+}
+
+fn issue_27083_update_search_scope_once_find_widget_becomes_visible() {
+    let mut opened = editor("var x = (3 * 5)\nvar y = (3 * 5)\nvar z = (3 * 5)", "\n");
+    let mut controller = FindController::new(FindOptions { auto_find_in_selection: AutoFindInSelection::Always, ..Default::default() }, QueryOptions::default());
+    select(&mut opened, [1, 1, 2, 1]);
+    controller.start(&mut opened, start_options(true), NewFindState::default());
+    assert_eq!(controller.state.search_scope, Some(vec![range(1, 1, 2, 1)]));
+    controller.close_find_widget(&mut opened);
+    opened.set_selections(vec![Selection { anchor: position(1, 1), head: position(2, 1) }, Selection { anchor: position(2, 1), head: position(2, 5) }]);
+    controller.start(&mut opened, start_options(true), NewFindState::default());
+    assert_eq!(controller.state.search_scope, Some(vec![range(1, 1, 2, 1), range(2, 1, 2, 5)]));
+}
+
+fn issue_58604_do_not_update_search_scope_if_it_is_empty() {
+    assert_eq!(find_in_selection(AutoFindInSelection::Always, [1, 2, 1, 2]), None);
+}
+
+fn issue_58604_update_search_scope_if_it_is_not_empty() {
+    assert_eq!(find_in_selection(AutoFindInSelection::Always, [1, 2, 1, 3]), Some(vec![range(1, 2, 1, 3)]));
+}
+
+fn issue_27083_find_in_selection_when_multiple_lines_are_selected() {
+    assert_eq!(find_in_selection(AutoFindInSelection::Multiline, [1, 6, 2, 1]), Some(vec![range(1, 6, 2, 1)]));
+}
+
+pub fn run() {
+    search_string_at_position();
+    search_string_at_position_takes_the_word_separators();
+    whole_word_search_takes_the_word_separators();
+    search_string_with_selection();
+    search_string_with_multiline_selection();
+    a_multiline_seed_takes_the_model_eol();
+    reads_from_the_global_clipboard_buffer_on_next_find_action();
+    writes_to_the_global_clipboard_buffer_when_text_changes();
+    issue_151311_find_with_args_respects_search_string();
+    issue_1857_f3_find_next_acts_like_find_under_cursor();
+    issue_3090_f3_does_not_loop_with_two_matches_on_a_single_line();
+    issue_6149_auto_escape_highlighted_text_for_search_and_replace_regex_mode();
+    issue_41027_dont_replace_find_input_value_on_replace_action_if_find_input_is_active();
+    close_on_result_closes_find_widget_when_a_match_is_found_from_explicit_navigation();
+    close_on_result_keeps_find_widget_open_when_no_match_is_found();
+    close_on_result_disabled_keeps_find_widget_open_after_navigation();
+    issue_9043_clear_search_scope_when_find_widget_is_hidden();
+    issue_24714_regular_expression_with_caret_in_search_and_replace();
+    issue_38232_find_next_selection_regex_enabled();
+    issue_38232_find_next_selection_regex_enabled_find_widget_open();
+    issue_47400_cmd_e_supports_feeding_multiple_line_of_text_into_the_find_widget();
+    issue_109756_cmd_e_with_empty_cursor_should_always_work();
+    query_options_persistence_match_case();
+    query_options_persistence_whole_word();
+    issue_27083_update_search_scope_once_find_widget_becomes_visible();
+    issue_58604_do_not_update_search_scope_if_it_is_empty();
+    issue_58604_update_search_scope_if_it_is_not_empty();
+    issue_27083_find_in_selection_when_multiple_lines_are_selected();
+}

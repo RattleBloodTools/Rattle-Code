@@ -1,0 +1,208 @@
+use super::*;
+
+
+fn random_marker_data(severity: u8) -> Value {
+    crate::json_value::Value::Object(vec![("severity".to_owned(), crate::json_value::Value::from((severity).clone())), ("message".to_owned(), crate::json_value::Value::from((format!("{:x}", rand_message())).clone())), ("startLineNumber".to_owned(), crate::json_value::Value::from((1).clone())), ("startColumn".to_owned(), crate::json_value::Value::from((1).clone())), ("endLineNumber".to_owned(), crate::json_value::Value::from((1).clone())), ("endColumn".to_owned(), crate::json_value::Value::from((1).clone()))].into_iter().collect())
+}
+
+fn rand_message() -> u64 {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static NEXT: AtomicU64 = AtomicU64::new(1);
+    NEXT.fetch_add(1, Ordering::Relaxed)
+}
+
+fn data() -> Value {
+    random_marker_data(ERROR)
+}
+
+fn count(service: &MarkerService, options: ReadOptions) -> usize {
+    service.read(options).len()
+}
+
+fn owner(owner: &str) -> ReadOptions<'_> {
+    ReadOptions { owner: Some(owner), ..Default::default() }
+}
+
+fn resource(resource: &str) -> ReadOptions<'_> {
+    ReadOptions { resource: Some(resource), ..Default::default() }
+}
+
+fn severities(severities: u8) -> ReadOptions<'static> {
+    ReadOptions { severities: Some(severities), ..Default::default() }
+}
+
+fn query() {
+    let mut service = MarkerService::default();
+    let file = "file:///c/test/file.cs";
+    service.change_all("far", &[(file.into(), random_marker_data(ERROR))]);
+    assert_eq!(count(&service, ReadOptions::default()), 1);
+    assert_eq!(count(&service, owner("far")), 1);
+    assert_eq!(count(&service, resource(file)), 1);
+    assert_eq!(count(&service, ReadOptions { owner: Some("far"), resource: Some(file), ..Default::default() }), 1);
+
+    service.change_all("boo", &[(file.into(), random_marker_data(WARNING))]);
+    assert_eq!(count(&service, ReadOptions::default()), 2);
+    assert_eq!(count(&service, owner("far")), 1);
+    assert_eq!(count(&service, owner("boo")), 1);
+    assert_eq!(count(&service, severities(ERROR)), 1);
+    assert_eq!(count(&service, severities(WARNING)), 1);
+    assert_eq!(count(&service, severities(HINT)), 0);
+    assert_eq!(count(&service, severities(ERROR | WARNING)), 2);
+}
+
+fn change_one_override() {
+    let mut service = MarkerService::default();
+    let path = "file:///path/only.cs";
+    service.change_one("far", path, &[data()], false);
+    assert_eq!(count(&service, ReadOptions::default()), 1);
+    assert_eq!(count(&service, owner("far")), 1);
+
+    service.change_one("boo", path, &[data()], false);
+    assert_eq!(count(&service, ReadOptions::default()), 2);
+    assert_eq!(count(&service, owner("far")), 1);
+    assert_eq!(count(&service, owner("boo")), 1);
+
+    service.change_one("far", path, &[data(), data()], false);
+    assert_eq!(count(&service, owner("far")), 2);
+    assert_eq!(count(&service, owner("boo")), 1);
+}
+
+fn change_one_and_all_clear() {
+    let mut service = MarkerService::default();
+    let path = "file:///path/only.cs";
+    service.change_one("far", path, &[data()], false);
+    service.change_one("boo", path, &[data()], false);
+    assert_eq!(count(&service, ReadOptions::default()), 2);
+
+    service.change_one("far", path, &[], false);
+    assert_eq!(count(&service, owner("far")), 0);
+    assert_eq!(count(&service, owner("boo")), 1);
+    assert_eq!(count(&service, ReadOptions::default()), 1);
+
+    service.change_all("boo", &[]);
+    assert_eq!(count(&service, owner("boo")), 0);
+    assert_eq!(count(&service, ReadOptions::default()), 0);
+}
+
+fn change_one_and_all_prune_empty_indexes_and_preserve_remaining_associations() {
+    for change_one in [true, false] {
+        let mut service = MarkerService::default();
+        let (shared, other) = ("file:///path/shared.cs", "file:///path/other.cs");
+        service.change_one("first", shared, &[data()], false);
+        service.change_one("first", other, &[data()], false);
+        service.change_one("second", shared, &[data()], false);
+        let clear = |service: &mut MarkerService, owner: &str, resource: &str| match change_one {
+            true => drop(service.change_one(owner, resource, &[], false)),
+            false => drop(service.change_all(owner, &[])),
+        };
+        let snapshot = |service: &MarkerService| {
+            let mut markers: Vec<String> = service.read(ReadOptions::default()).iter().map(|marker| format!("{}:{}", marker.owner, marker.resource)).collect();
+            markers.sort();
+            (service.by_resource.len(), markers)
+        };
+        clear(&mut service, "first", other);
+        let after_first_clear = snapshot(&service);
+        clear(&mut service, "first", shared);
+        let after_owner_clear = snapshot(&service);
+        clear(&mut service, "second", shared);
+        let expected_first = match change_one {
+            true => vec!["first:file:///path/shared.cs".to_string(), "second:file:///path/shared.cs".to_string()],
+            false => vec!["second:file:///path/shared.cs".to_string()],
+        };
+        assert_eq!(after_first_clear, (1, expected_first));
+        assert_eq!(after_owner_clear, (1, vec!["second:file:///path/shared.cs".to_string()]));
+        assert_eq!(snapshot(&service), (0, Vec::new()));
+    }
+}
+
+fn change_all_sends_event_for_cleared() {
+    let mut service = MarkerService::default();
+    service.change_all("far", &[("file:///d/path".into(), data()), ("file:///d/path".into(), data())]);
+    assert_eq!(count(&service, owner("far")), 2);
+    assert_eq!(service.change_all("far", &[]), ["file:///d/path"]);
+    assert_eq!(count(&service, owner("far")), 0);
+}
+
+fn change_all_must_not_break_integrity_issue_12635() {
+    let mut service = MarkerService::default();
+    service.change_all("far", &[("scheme:path1".into(), data()), ("scheme:path2".into(), data())]);
+    service.change_all("boo", &[("scheme:path1".into(), data())]);
+    service.change_all("far", &[("scheme:path1".into(), data()), ("scheme:path2".into(), data())]);
+    assert_eq!(count(&service, owner("far")), 2);
+    assert_eq!(count(&service, resource("scheme:path1")), 2);
+}
+
+fn invalid_marker_data() {
+    let mut service = MarkerService::default();
+    let mut marker = data();
+    marker["message"] = Value::Null;
+    service.change_one("far", "some:uri/path", &[marker.clone()], false);
+    assert_eq!(count(&service, owner("far")), 0);
+    marker["message"] = crate::json_value::Value::from(("null").clone());
+    service.change_one("far", "some:uri/path", &[marker], false);
+    assert_eq!(count(&service, owner("far")), 1);
+}
+
+fn map_map_remove_returns_bad_values_issue_13548() {
+    let mut service = MarkerService::default();
+    service.change_one("o", "some:uri/1", &[data()], false);
+    assert!(service.change_one("o", "some:uri/2", &[], false).is_empty());
+}
+
+fn error_code_of_zero_in_markers_get_removed_31275() {
+    let mut service = MarkerService::default();
+    let marker = crate::json_value::Value::Object(vec![("code".to_owned(), crate::json_value::Value::from(("0").clone())), ("startLineNumber".to_owned(), crate::json_value::Value::from((1).clone())), ("startColumn".to_owned(), crate::json_value::Value::from((2).clone())), ("endLineNumber".to_owned(), crate::json_value::Value::from((1).clone())), ("endColumn".to_owned(), crate::json_value::Value::from((5).clone())), ("message".to_owned(), crate::json_value::Value::from(("test").clone())), ("severity".to_owned(), crate::json_value::Value::from((0).clone())), ("source".to_owned(), crate::json_value::Value::from(("me").clone()))].into_iter().collect());
+    service.change_one("far", "some:thing", &[marker], false);
+    let markers = service.read(resource("some:thing"));
+    assert_eq!(markers.len(), 1);
+    assert_eq!(markers[0].code, "0");
+}
+
+fn model_version_id_is_preserved_on_marker_when_present_in_marker_data() {
+    let mut service = MarkerService::default();
+    let file = "file:///path/file.ts";
+    let mut with_version = data();
+    with_version["modelVersionId"] = crate::json_value::Value::from((42).clone());
+    service.change_one("owner", file, &[with_version], false);
+    assert_eq!(service.read(resource(file))[0].model_version_id, Some(42));
+    service.change_one("owner", file, &[data()], false);
+    assert_eq!(service.read(resource(file))[0].model_version_id, None);
+}
+
+fn tracks_diagnostic_truncation_per_resource_across_owners() {
+    let mut service = MarkerService::default();
+    let (file, other) = ("file:///path/file.ts", "file:///path/other.ts");
+    service.change_one("first", file, &[data()], true);
+    service.change_one("second", file, &[data()], false);
+    service.change_one("first", file, &[data()], false);
+    service.change_one("first", other, &[data()], true);
+    let after_change_all = [service.is_source_truncated(file), service.is_source_truncated(other)];
+    service.change_all("first", &[]);
+    assert_eq!(after_change_all, [false, true]);
+    assert_eq!([service.is_source_truncated(file), service.is_source_truncated(other)], [false, false]);
+}
+
+fn sanitizes_positions_and_counts_statistics() {
+    let mut service = MarkerService::default();
+    let marker = crate::json_value::Value::Object(vec![("severity".to_owned(), crate::json_value::Value::from((WARNING).clone())), ("message".to_owned(), crate::json_value::Value::from(("m").clone())), ("startLineNumber".to_owned(), crate::json_value::Value::from((0).clone())), ("startColumn".to_owned(), crate::json_value::Value::from((-3).clone())), ("endLineNumber".to_owned(), crate::json_value::Value::from((0).clone())), ("endColumn".to_owned(), crate::json_value::Value::from((0).clone()))].into_iter().collect());
+    service.change_one("o", "file:///a", &[marker, random_marker_data(ERROR), random_marker_data(INFO)], false);
+    service.change_one("o", "inmemory://model/1", &[data()], false);
+    let read = service.read(resource("file:///a"));
+    assert_eq!((read[0].start_line, read[0].start_column, read[0].end_line, read[0].end_column), (1, 1, 1, 1));
+    assert_eq!(service.statistics(), MarkerStatistics { errors: 1, warnings: 1, infos: 1, unknowns: 0 });
+}
+
+pub fn run() {
+    query();
+    change_one_override();
+    change_one_and_all_clear();
+    change_one_and_all_prune_empty_indexes_and_preserve_remaining_associations();
+    change_all_sends_event_for_cleared();
+    change_all_must_not_break_integrity_issue_12635();
+    invalid_marker_data();
+    map_map_remove_returns_bad_values_issue_13548();
+    error_code_of_zero_in_markers_get_removed_31275();
+    model_version_id_is_preserved_on_marker_when_present_in_marker_data();
+    tracks_diagnostic_truncation_per_resource_across_owners();
+    sanitizes_positions_and_counts_statistics();
+}

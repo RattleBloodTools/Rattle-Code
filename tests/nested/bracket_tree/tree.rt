@@ -1,0 +1,89 @@
+#[allow(dead_code)]
+mod checks {
+
+    use super::*;
+
+    fn text(columns: usize) -> Arc<Node> {
+        Arc::new(Node::Text(Length::new(1, columns)))
+    }
+
+    /// `flattenLists`: lists of lists as one list of the other nodes.
+    fn flatten(node: &Arc<Node>) -> Vec<Length> {
+        match &**node {
+            Node::List { children, .. } => children.iter().flat_map(flatten).collect(),
+            _ => vec![node.length()],
+        }
+    }
+
+    /// The (2,3) tree invariant: each list holds two or three children of one height.
+    fn assert_balanced(node: &Arc<Node>) {
+        if let Node::List { children, height, .. } = &**node {
+            assert!((2..=3).contains(&children.len()), "{} children", children.len());
+            for child in children {
+                assert_eq!(child.height() + 1, *height);
+                assert_balanced(child);
+            }
+        }
+    }
+
+    /// concat23Trees.test.ts `testMerge`: the merged tree holds the leaves of the lists in order.
+    fn test_merge(lists: Vec<Arc<Node>>) {
+        let expected: Vec<Length> = lists.iter().flat_map(flatten).collect();
+        let Some(merged) = concat23_trees(lists) else { return assert!(expected.is_empty()) };
+        assert_eq!(flatten(&merged), expected);
+        assert_balanced(&merged);
+        assert_eq!(merged.length(), expected.iter().fold(Length::ZERO, |sum, length| sum + *length));
+    }
+
+    /// Numbered leaves, so a merge out of order fails.
+    fn tree(height: usize, first: &mut usize) -> Arc<Node> {
+        if height == 0 {
+            *first += 1;
+            return text(*first);
+        }
+        list(vec![tree(height - 1, first), tree(height - 1, first)])
+    }
+
+    
+    fn empty_list() {
+        test_merge(Vec::new());
+    }
+
+    
+    fn same_height_lists() {
+        let mut leaf = 0;
+        test_merge((0..5).map(|_| tree(1, &mut leaf)).collect());
+    }
+
+    
+    fn different_height_lists_1() {
+        let mut leaf = 0;
+        test_merge(vec![tree(1, &mut leaf), tree(2, &mut leaf)]);
+    }
+
+    
+    fn different_height_lists_2() {
+        let mut leaf = 0;
+        test_merge(vec![tree(2, &mut leaf), tree(1, &mut leaf)]);
+    }
+
+    
+    fn different_height_lists_3() {
+        let mut leaf = 0;
+        test_merge(vec![tree(2, &mut leaf), tree(1, &mut leaf), tree(1, &mut leaf), tree(2, &mut leaf), tree(2, &mut leaf)]);
+    }
+
+    
+    fn appending_to_full_levels_splits_them() {
+        let mut leaf = 0;
+        let mut items = vec![tree(3, &mut leaf)];
+        items.extend((0..7).map(|_| tree(0, &mut leaf)));
+        items.push(tree(2, &mut leaf));
+        items.extend((0..5).map(|_| tree(0, &mut leaf)));
+        test_merge(items);
+    }
+
+pub fn run(){empty_list();same_height_lists();different_height_lists_1();different_height_lists_2();different_height_lists_3();appending_to_full_levels_splits_them();}
+
+}
+pub fn run_checks(){checks::run();}

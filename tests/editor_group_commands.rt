@@ -1,0 +1,96 @@
+use super::*;
+use crate::editor_grid::Direction;
+
+fn order(groups: &EditorGroups) -> Vec<String> {
+    groups.tabs().iter().map(|tab| format!("{}{}", tab.uri, if tab.pinned { "*" } else { "" })).collect()
+}
+
+fn index_of(groups: &EditorGroups, uri: &str) -> usize {
+    groups.tabs().iter().position(|tab| tab.uri == uri).unwrap()
+}
+
+fn previews_replace_and_close_activates_the_recent_editor() {
+    let mut groups = EditorGroups::new();
+    groups.activate(0);
+    assert_eq!(groups.active_uri(), None);
+    groups.open("a", false);
+    groups.open("b", true);
+    groups.open("c", true);
+    assert_eq!(order(&groups), ["a", "c"]);
+    groups.activate(0);
+    groups.open("d", false);
+    assert_eq!(order(&groups), ["a", "d", "c"]);
+    groups.close(1);
+    assert_eq!(groups.active_uri(), Some("a"));
+    groups.open("e", true);
+    groups.pin(index_of(&groups, "e"));
+    assert_eq!(groups.tabs()[index_of(&groups, "e")].preview, false);
+    assert_eq!(groups.tabs()[index_of(&groups, "e")].pinned, false);
+}
+
+fn sticky_editors_move_in_and_out_of_the_sticky_range() {
+    let mut groups = EditorGroups::new();
+    groups.open("1", false);
+    groups.open("2", false);
+    groups.open("3", true);
+    assert_eq!(groups.tabs().iter().take_while(|tab| tab.pinned).count(), 0);
+    groups.stick(index_of(&groups, "3"));
+    assert_eq!(order(&groups), ["3*", "1", "2"]);
+    assert_eq!(groups.tabs()[0].preview, false);
+    assert_eq!(groups.stick(0), 0);
+    groups.stick(index_of(&groups, "2"));
+    assert_eq!(order(&groups), ["3*", "2*", "1"]);
+    groups.stick(index_of(&groups, "1"));
+    assert_eq!(groups.tabs().iter().take_while(|tab| tab.pinned).count(), 3);
+    groups.unstick(index_of(&groups, "3"));
+    assert_eq!(order(&groups), ["2*", "1*", "3"]);
+    groups.unstick(index_of(&groups, "1"));
+    groups.unstick(index_of(&groups, "2"));
+    assert_eq!(groups.tabs().iter().take_while(|tab| tab.pinned).count(), 0);
+    groups.move_editor(index_of(&groups, "1"), 0);
+    groups.move_editor(index_of(&groups, "2"), 1);
+    groups.move_editor(index_of(&groups, "3"), 2);
+    groups.stick(0);
+    groups.stick(1);
+    groups.activate(0);
+    groups.open("4", false);
+    assert_eq!(index_of(&groups, "4"), 2);
+    groups.close(2);
+    groups.move_editor(index_of(&groups, "1"), 1);
+    assert_eq!(order(&groups), ["2*", "1*", "3"]);
+    groups.move_editor(index_of(&groups, "1"), 2);
+    assert_eq!(order(&groups), ["2*", "3", "1"]);
+    groups.move_editor(index_of(&groups, "1"), 0);
+    assert_eq!(order(&groups), ["1*", "2*", "3"]);
+    groups.close(0);
+    assert_eq!(groups.tabs().iter().take_while(|tab| tab.pinned).count(), 1);
+}
+
+fn close_others_and_move_across_the_grid() {
+    let mut groups = EditorGroups::new();
+    groups.open("a", false);
+    groups.stick(0);
+    groups.open("b", false);
+    groups.open("c", true);
+    groups.activate(index_of(&groups, "b"));
+    groups.close_others();
+    assert_eq!(order(&groups), ["a*", "b"]);
+    groups.move_active_to(Direction::Right);
+    assert_eq!(groups.grid_groups(), vec![0, 1]);
+    assert_eq!(groups.active_uri(), Some("b"));
+    groups.close_empty = true;
+    groups.move_active_to(Direction::Right);
+    assert_eq!(groups.grid_groups(), vec![0, 2]);
+    assert_eq!(groups.group_ids_mru()[0], 2);
+    assert_eq!(groups.active_uri(), Some("b"));
+    assert_eq!(groups.tabs().iter().any(|tab| tab.uri == "a"), false);
+    assert_eq!(copies_into_split("file"), true);
+    assert_eq!(copies_into_split("webview-panel"), false);
+    assert_eq!(copies_into_split("search-editor"), false);
+}
+
+pub fn run() {
+    previews_replace_and_close_activates_the_recent_editor();
+    sticky_editors_move_in_and_out_of_the_sticky_range();
+    close_others_and_move_across_the_grid();
+}

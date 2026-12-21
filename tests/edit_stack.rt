@@ -1,0 +1,23 @@
+use super::*;
+use crate::editor_coords::{Position, Selection};
+
+pub fn run() {
+    issue_118041_unicode_character_counts_in_utf16();
+    an_open_element_takes_another_change_until_it_is_closed();
+}
+
+pub fn issue_118041_unicode_character_counts_in_utf16() {
+    let mut element = SingleModelEditStackElement::new(ModelResource::new("file:///a.txt".into(), "file", "/a.txt"), 1, "\n", vec![Selection::caret(Position::new(9, 1))]);
+    element.append(vec![AppliedEdit { start: Position::new(0, 428), removed: "\u{feff}".into(), inserted: String::new() }], "\n", 2, vec![Selection::caret(Position::new(9, 0))]);
+    assert_eq!(element.heap_size(), 4 + 4 + 1 + 1 + 20 + 20 + 4 + (4 + 4 + 4 + 2 + 4) + 168);
+    assert_eq!(element.versions(), (1, 2));
+    assert_eq!(element.eol(), ("\n", "\n"));
+}
+
+pub fn an_open_element_takes_another_change_until_it_is_closed() {
+    let mut multi = MultiModelEditStackElement::new(vec![SingleModelEditStackElement::new(ModelResource::new("file:///a.txt".into(), "file", "/a.txt"), 1, "\n", Vec::new())]);
+    assert!(multi.append_target("file:///a.txt").is_some());
+    multi.close();
+    assert!(multi.append_target("file:///a.txt").is_none());
+    assert_eq!(multi.split().len(), 1);
+}

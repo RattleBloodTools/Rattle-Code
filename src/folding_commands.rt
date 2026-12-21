@@ -1,0 +1,224 @@
+//! Folding commands over a FoldingModel and the editor lines and selections.
+use crate::context_regex::ContextRegex;
+use crate::cursor_engine::line_len;
+use crate::editor_coords::{Position, Selection};
+use crate::editor_search::escape_regexp_characters;
+use crate::folding_engine::{self, FoldRange, FoldSource, FoldingMarkers, FoldingModel, FoldingRegions, MAX_FOLDING_REGIONS_FOR_INDENT, compute_ranges_limited, last_shown_line, next_fold_line, parent_fold_line, previous_fold_line, set_collapse_state_at_level, set_collapse_state_for_matching_lines, set_collapse_state_for_rest, set_collapse_state_for_type, set_collapse_state_levels_down, set_collapse_state_up, toggle_collapse_state};
+
+pub struct FoldingCommands {
+    pub lines: Vec<String>,
+    pub selections: Vec<Selection>,
+    pub folding: FoldingModel,
+    pub tab_size: usize,
+    pub off_side: bool,
+    pub markers: Option<FoldingMarkers>,
+    pub folding_limit: usize,
+    pub too_large: bool,
+    pub syntax_folding: bool,
+    pub folded_imports: bool,
+    pub folding_limited: Option<usize>,
+    pub block_comment: Option<(String, String)>,
+    pub last_reveal: Option<Position>,
+}
+
+impl FoldingCommands {
+    pub fn from_text(text: &str) -> Self {
+        let mut commands = FoldingCommands {
+            lines: text.split('\n').map(String::from).collect(),
+            selections: vec![Selection::caret(Position::default())],
+            folding: FoldingModel::default(),
+            tab_size: 4,
+            off_side: false,
+            markers: None,
+            folding_limit: MAX_FOLDING_REGIONS_FOR_INDENT,
+            too_large: false,
+            syntax_folding: false,
+            folded_imports: false,
+            folding_limited: None,
+            block_comment: None,
+            last_reveal: None,
+        };
+        commands.refresh_folding_ranges();
+        commands
+    }
+
+    pub fn refresh_folding_ranges(&mut self) {
+        if self.too_large {
+            return;
+        }
+        if self.syntax_folding {
+            return self.adjust_selections_to_folds();
+        }
+        let regions = compute_ranges_limited(&self.lines, self.tab_size, self.off_side, self.markers.as_ref(), self.folding_limit);
+        self.folding_limited = regions.limited;
+        let lines = self.selection_start_lines();
+        self.folding.update(regions, self.lines.len(), Some(&lines));
+        self.adjust_selections_to_folds();
+    }
+
+    pub fn apply_syntax_folding(&mut self, regions: Option<FoldingRegions>, fold_imports: bool) {
+        if self.too_large {
+            return;
+        }
+        let Some(mut regions) = regions else {
+            self.syntax_folding = false;
+            return self.refresh_folding_ranges();
+        };
+        self.syntax_folding = true;
+        self.folding_limited = regions.limited;
+        if fold_imports && !self.folded_imports {
+            for index in 0..regions.len() {
+                if regions.get(index).kind.as_deref() == Some("imports") {
+                    regions.set_collapsed(index, true);
+                    self.folded_imports = true;
+                }
+            }
+        }
+        let lines = self.selection_start_lines();
+        self.folding.update(regions, self.lines.len(), Some(&lines));
+        self.adjust_selections_to_folds();
+    }
+
+    pub fn adjust_selections_to_folds(&mut self) {
+        let mut selections = self.selections.clone();
+        if self.folding.adjust_selections(&self.lines, &mut selections) {
+            self.selections = selections;
+        }
+    }
+
+    pub fn unfold_at_hidden_cursors(&mut self) {
+        let mut to_toggle = Vec::new();
+        for selection in &self.selections {
+            let line = selection.anchor.line + 1;
+            if self.folding.is_hidden(selection.anchor.line) {
+                to_toggle.extend(self.folding.all_regions_at_line(line, |range, _| range.collapsed && line > range.start));
+            }
+        }
+        self.folding.toggle_collapse_state(to_toggle);
+    }
+
+    fn selection_start_lines(&self) -> Vec<usize> {
+        self.selections.iter().map(|selection| selection.start().line + 1).collect()
+    }
+
+    fn selection(&self) -> Selection {
+        self.selections[0]
+    }
+
+    pub fn run(&mut self, command: &str) -> Option<Position> {
+        let lines = self.selection_start_lines();
+        match command {
+            "editor.unfold" => set_collapse_state_levels_down(&mut self.folding, false, 1, Some(&lines)),
+            "editor.unfoldRecursively" => set_collapse_state_levels_down(&mut self.folding, false, usize::MAX, Some(&lines)),
+            "editor.fold" => set_collapse_state_up(&mut self.folding, true, &lines),
+            "editor.foldRecursively" => set_collapse_state_levels_down(&mut self.folding, true, usize::MAX, Some(&lines)),
+            "editor.toggleFold" => toggle_collapse_state(&mut self.folding, 1, &lines),
+            "editor.toggleFoldRecursively" => toggle_collapse_state(&mut self.folding, usize::MAX, &lines),
+            "editor.foldAll" => set_collapse_state_levels_down(&mut self.folding, true, usize::MAX, None),
+            "editor.unfoldAll" => set_collapse_state_levels_down(&mut self.folding, false, usize::MAX, None),
+            "editor.foldAllExcept" => set_collapse_state_for_rest(&mut self.folding, true, &lines),
+            "editor.unfoldAllExcept" => set_collapse_state_for_rest(&mut self.folding, false, &lines),
+            "editor.foldAllBlockComments" => self.fold_block_comments(),
+            "editor.foldAllMarkerRegions" => self.set_marker_regions_collapsed(true),
+            "editor.unfoldAllMarkerRegions" => self.set_marker_regions_collapsed(false),
+            "editor.gotoParentFold" => self.go_to_fold_line(parent_fold_line),
+            "editor.gotoPreviousFold" => self.go_to_fold_line(previous_fold_line),
+            "editor.gotoNextFold" => self.go_to_fold_line(next_fold_line),
+            "editor.createFoldingRangeFromSelection" => self.fold_selections(),
+            "editor.removeManualFoldingRanges" => {
+                let selections = self.selections.clone();
+                self.folding.remove_manual_ranges(&selections);
+                self.refresh_folding_ranges();
+            }
+            "editor.toggleImportFold" => {
+                let imports: Vec<usize> = (0..self.folding.regions.len()).rev().filter(|&index| self.folding.regions.get(index).kind.as_deref() == Some("imports")).collect();
+                self.folding.toggle_collapse_state(imports);
+            }
+            _ => {
+                let level = command.strip_prefix("editor.foldLevel")?.parse::<usize>().ok().filter(|level: &usize| (1..=7).contains(level))?;
+                set_collapse_state_at_level(&mut self.folding, level, true, &lines);
+            }
+        }
+        self.adjust_selections_to_folds();
+        let reveal = self.selection().start();
+        self.last_reveal = Some(reveal);
+        Some(reveal)
+    }
+
+    fn fold_block_comments(&mut self) {
+        if self.folding.regions.has_types() {
+            return set_collapse_state_for_type(&mut self.folding, "comment", true);
+        }
+        let Some(token) = self.block_comment.as_ref().map(|(token, _)| token.clone()) else { return };
+        let source = format!(r"^\s*{}", escape_regexp_characters(&token));
+        let Some(regex) = ContextRegex::new(&source, false, false, false) else { return };
+        set_collapse_state_for_matching_lines(&mut self.folding, &self.lines, &regex, true);
+    }
+
+    fn set_marker_regions_collapsed(&mut self, collapse: bool) {
+        if self.folding.regions.has_types() {
+            return set_collapse_state_for_type(&mut self.folding, "region", collapse);
+        }
+        let Some(regex) = self.markers.as_ref().map(|markers| markers.start.clone()) else { return };
+        set_collapse_state_for_matching_lines(&mut self.folding, &self.lines, &regex, collapse);
+    }
+
+    fn go_to_fold_line(&mut self, find: fn(usize, &folding_engine::FoldingModel) -> Option<usize>) {
+        if let Some(line) = find(self.selection().start().line + 1, &self.folding) {
+            self.selections = vec![Selection::caret(Position::new(line - 1, 0))];
+        }
+    }
+
+    fn fold_selections(&mut self) {
+        let mut collapse = Vec::new();
+        let mut caret = None;
+        for selection in &self.selections {
+            let (start, end) = (selection.start(), selection.end());
+            let end_line = if end.column == 0 { end.line } else { end.line + 1 };
+            if end_line > start.line + 1 {
+                collapse.push(FoldRange { start: start.line + 1, end: end_line, kind: None, collapsed: true, source: FoldSource::UserDefined });
+                caret = Some(Position::new(start.line, 0));
+            }
+        }
+        let Some(caret) = caret else { return };
+        self.selections = vec![Selection::caret(caret)];
+        collapse.sort_by_key(|range| range.start);
+        let merged = FoldingRegions::sanitize_and_merge(self.folding.regions.ranges(), &collapse, self.lines.len(), None);
+        self.folding.update_post(FoldingRegions::new(merged));
+    }
+
+    pub fn click_fold_control(&mut self, line: usize, icon: bool, surrounding: bool, recursive: bool) -> bool {
+        let Some(region) = self.folding.region_at_line(line + 1).filter(|&region| self.folding.regions.get(region).start == line + 1) else {
+            return false;
+        };
+        let collapsed = self.folding.regions.is_collapsed(region);
+        if !icon && !collapsed {
+            return false;
+        }
+        let range = self.folding.regions.get(region).clone();
+        let mut to_toggle = Vec::new();
+        if surrounding {
+            let outside = self.folding.regions_inside(None, |other, _| !other.contained_by(&range) && !range.contained_by(other));
+            to_toggle = outside.iter().copied().filter(|&index| self.folding.regions.is_collapsed(index)).collect();
+            if to_toggle.is_empty() {
+                to_toggle = outside;
+            }
+        } else {
+            if recursive {
+                let collapsed = collapsed;
+                to_toggle = self.folding.regions_inside(Some(region), |other, _| other.collapsed == collapsed);
+            }
+            if collapsed || !recursive || to_toggle.is_empty() {
+                to_toggle.push(region);
+            }
+        }
+        self.folding.toggle_collapse_state(to_toggle);
+        self.adjust_selections_to_folds();
+        true
+    }
+
+    pub fn last_shown_position(&self) -> Position {
+        let line = last_shown_line(self.lines.len(), self.folding.hidden());
+        Position::new(line, line_len(&self.lines, line))
+    }
+}

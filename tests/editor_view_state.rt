@@ -1,0 +1,84 @@
+use super::*;
+use crate::editor_coords::{Position, Selection};
+use crate::folding_engine::{MAX_FOLDING_REGIONS_FOR_INDENT, compute_ranges_limited};
+use crate::json_value::{parse_strict, Map, Value};
+
+fn object(entries: &[(&str, Value)]) -> Value {
+    let mut map = Map::new();
+    for (key, value) in entries {
+        map.insert((*key).to_string(), value.clone());
+    }
+    Value::Object(map)
+}
+
+fn long_text() -> String {
+    let mut text = String::new();
+    for block in 0..40 {
+        text.push_str(&format!("block {block}\n    a\n    b\n"));
+    }
+    text
+}
+
+fn viewport(beyond: bool) -> Viewport {
+    Viewport { width: 800., height: 200., char_width: 8., line_height: 18., top_whitespace: 0., vertical_scrollbar_width: 14., horizontal_scrollbar_height: 12., scroll_beyond_last_line: beyond }
+}
+
+fn with_indent_folds(text: &str) -> EditorView {
+    let mut view = EditorView::from_text(text);
+    let regions = compute_ranges_limited(&view.lines, 4, false, None, MAX_FOLDING_REGIONS_FOR_INDENT);
+    view.folding.update(regions, view.lines.len(), Some(&[1]));
+    view
+}
+
+fn a_saved_view_comes_back_with_its_cursors_folds_and_scroll() {
+    let mut view = with_indent_folds(&long_text());
+    let folded = view.folding.region_at_line(4).filter(|&region| view.folding.regions.get(region).start == 4).expect("fold");
+    view.folding.toggle_collapse_state(vec![folded]);
+    view.selections = vec![Selection { anchor: Position::new(30, 1), head: Position::new(31, 3) }];
+    let area = viewport(true);
+    view.set_scroll(10. * area.line_height + 5., 0., area);
+    let (folding, scroll, selections) = (view.folding.get_memento(&view.lines), view.scroll_top, view.selections.clone());
+    assert!(folding.is_some());
+    let state = view.view_state(area);
+    let mut again = with_indent_folds(&long_text());
+    again.restore_view_state(&state, area);
+    assert_eq!(again.selections, selections);
+    assert_eq!(again.folding.get_memento(&again.lines), folding);
+    assert_eq!(again.scroll_top, scroll);
+}
+
+fn view_states_round_trip_through_the_memento_oldest_first() {
+    let mut states = ViewStates::default();
+    for index in 0..LIMIT + 1 {
+        states.save(&format!("file:///{index}"), object(&[("n", Value::from(index))]));
+    }
+    assert_eq!(states.load("file:///0"), None);
+    assert_eq!(states.load("file:///1"), Some(object(&[("n", Value::from(1usize))])));
+    let raw = states.to_memento();
+    let mut restored = ViewStates::from_memento(&raw);
+    let memento = parse_strict(&raw).expect("memento");
+    let newest = Value::from(vec![Value::from("file:///1"), object(&[("0", object(&[("n", Value::from(1usize))]))])]);
+    assert_eq!(memento["textEditorViewState"][LIMIT - 1], newest);
+    assert_eq!(restored.load("file:///2"), Some(object(&[("n", Value::from(2usize))])));
+}
+
+fn scroll_clamps_with_and_without_scroll_beyond() {
+    let mut view = EditorView::from_text(&long_text());
+    let beyond = viewport(true);
+    view.set_scroll(1e9, 0., beyond);
+    let unclamped = view.scroll_top;
+    let off = viewport(false);
+    let clamped = (view.scroll_height(off).trunc() - off.height.trunc()).max(0.);
+    assert!(unclamped > clamped);
+    assert_eq!(unclamped, 2160.);
+    assert_eq!(clamped, 1978.);
+    assert!(!scroll_beyond_last_line_enabled(Some(&Value::from("false"))));
+    assert!(!scroll_beyond_last_line_enabled(Some(&Value::from(false))));
+    assert!(scroll_beyond_last_line_enabled(None));
+}
+
+pub fn run() {
+    a_saved_view_comes_back_with_its_cursors_folds_and_scroll();
+    view_states_round_trip_through_the_memento_oldest_first();
+    scroll_clamps_with_and_without_scroll_beyond();
+}

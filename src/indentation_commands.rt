@@ -1,0 +1,78 @@
+//! Native indentation commands adapted from RSCode editor/indentation.rs.
+//! The keep predicate must be true for strings, regexes, or unknown token state
+//! if trimming those areas is disabled. The caller supplies an accurate snapshot.
+use crate::document_editor::{Editor,ContentChanged,command};
+use crate::editor_coords::Position;
+use crate::snippet_parser::Indentation;
+use crate::indentation_edits::indentation_edits;
+use crate::indentation_guess::guess_indentation;
+impl Editor {
+    /// `TextModel.detectIndentation`: the guess sets the indent size to the guessed tab size.
+    pub fn detect_indentation(&mut self, insert_spaces: bool, tab_size: usize) {
+        let lines:Vec<_>=self.document().lines.iter().map(String::as_str).collect();
+        let (tab_size,insert_spaces)=guess_indentation(&lines,tab_size.max(1),insert_spaces);
+        self.set_indentation(Indentation{tab_size,indent_size:Some(tab_size),insert_spaces});
+    }
+
+    /// `IndentationToSpacesAction` and `IndentationToTabsAction`: every line's indentation converted between
+    /// tabs and `tabSize` spaces between undo stops, the primary selection tracked, then `insertSpaces` set.
+    pub fn convert_indentation(&mut self, to_spaces: bool) -> Option<ContentChanged> {
+        let id = if to_spaces { "editor.action.indentationToSpaces" } else { "editor.action.indentationToTabs" };
+        let document = self.document();
+        let edits = indentation_edits(&document.lines, document.indentation.tab_size, to_spaces);
+        self.push_undo_stop();
+        let change = self.execute_edits_tracking_primary(edits,command(id));
+        self.push_undo_stop();
+        let indentation = self.document().indentation;
+        self.set_indentation(Indentation { insert_spaces: to_spaces, ..indentation });
+        change
+    }
+
+    /// `TrimTrailingWhitespaceAction` without `reason: 'auto-save'`: no cursor keeps its whitespace.
+    pub fn trim_trailing_whitespace(&mut self, trim_in_regex_and_strings: bool, keep: impl Fn(usize,usize)->bool) -> Option<ContentChanged> {
+        let document = self.document();
+        let lines=&document.lines;
+        let edits = trim_trailing_whitespace_edits(lines, &[], |line, offset| !trim_in_regex_and_strings && keep(line,offset));
+        self.push_undo_stop();
+        let change = self.execute_edits_tracking_primary(edits,command("editor.action.trimTrailingWhitespace"));
+        self.push_undo_stop();
+        change
+    }
+
+    /// insertFinalNewLineCommand.ts: the EOL appended to the last line whether or not it is empty, between undo stops.
+    pub fn insert_final_new_line(&mut self) -> Option<ContentChanged> {
+        let document = self.document();
+        let last = document.lines.len() - 1;
+        let end = Position::new(last, document.lines[last].chars().count());
+        let eol = document.eol.to_string();
+        self.push_undo_stop();
+        let change = self.execute_edits(vec![(end,end,eol,false)],Some(self.selections.clone()),command("editor.action.insertFinalNewLine"));
+        self.push_undo_stop();
+        change
+    }
+}
+
+/// `trimTrailingWhitespace`: deletes each line's trailing whitespace, not left of a cursor on the line (the last
+/// cursor of a line counts), and not where `keep(line, byte offset)` holds.
+pub(crate) fn trim_trailing_whitespace_edits(lines: &[String], cursors: &[Position], keep: impl Fn(usize, usize) -> bool) -> Vec<(Position, Position, String)> {
+    let mut edits = Vec::new();
+    for (line, text) in lines.iter().enumerate() {
+        let length = text.chars().count();
+        let cursor = cursors.iter().filter(|cursor| cursor.line == line).map(|cursor| cursor.column).max();
+        if cursor == Some(length) || text.is_empty() {
+            continue;
+        }
+        let content_end = text.trim_end_matches([' ', '\t']).len();
+        if content_end == text.len() {
+            continue;
+        }
+        // Upstream looks up the token at the 1-based start column as a 0-based offset: one char into the whitespace.
+        if keep(line, content_end + 1) {
+            continue;
+        }
+        let from = text[..content_end].chars().count().max(cursor.unwrap_or(0));
+        edits.push((Position::new(line, from), Position::new(line, length), String::new()));
+    }
+    edits
+}
+

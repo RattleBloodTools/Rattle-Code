@@ -1,0 +1,247 @@
+//! Auto-closing on type: cursorTypeEditOperations.ts `AutoClosingOpenCharTypeOperation` with its
+//! `TypeWithAutoClosingCommand`, the pairs of a language configuration (characterPair.ts, languageConfiguration.ts
+//! `StandardAutoClosingPairConditional`), and the auto-closed characters the cursors track (cursor.ts `AutoClosedAction`).
+
+use crate::{json_value::Value, bracket_tree::StandardTokenType, editor_coords::{Position,tracked}, word_operations::DEFAULT_WORD_SEPARATORS, context_regex::ContextRegex};
+/// characterPair.ts `DEFAULT_AUTOCLOSE_BEFORE_LANGUAGE_DEFINED_QUOTES` and `..._BRACKETS`.
+const AUTO_CLOSE_BEFORE_QUOTES: &str = ";:.,=}])> \n\t";
+const AUTO_CLOSE_BEFORE_BRACKETS: &str = "'\"`;:.,=}])> \n\t";
+
+/// `EditorAutoClosingStrategy`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AutoClose {
+    Always,
+    LanguageDefined,
+    BeforeWhitespace,
+    Never,
+}
+
+impl AutoClose {
+    /// `editor.autoClosingBrackets`, `editor.autoClosingQuotes` and `editor.autoClosingComments`: "languageDefined"
+    /// unless set to one of the other values.
+    pub fn from_setting(value: Option<&Value>) -> Self {
+        match value.and_then(Value::as_str) {
+            Some("always") => AutoClose::Always,
+            Some("beforeWhitespace") => AutoClose::BeforeWhitespace,
+            Some("never") => AutoClose::Never,
+            _ => AutoClose::LanguageDefined,
+        }
+    }
+
+    /// `CursorConfiguration.shouldAutoCloseBefore`: whether a pair auto-closes before `next`.
+    pub fn closes_before(self, language_defined: &str, next: char) -> bool {
+        match self {
+            AutoClose::Always => true,
+            AutoClose::LanguageDefined => language_defined.contains(next),
+            AutoClose::BeforeWhitespace => next == ' ' || next == '\t',
+            AutoClose::Never => false,
+        }
+    }
+}
+
+/// The auto-closing options of `CursorConfiguration`.
+#[derive(Clone, Copy)]
+pub struct Options<'a> {
+    pub brackets: AutoClose,
+    pub quotes: AutoClose,
+    pub comments: AutoClose,
+    /// `editor.autoClosingOvertype`: "always", "auto" or "never".
+    pub overtype: &'a str,
+    /// `editor.autoSurround`: "languageDefined", "quotes", "brackets" or "never".
+    pub surround: &'a str,
+    pub word_separators: &'a str,
+}
+
+impl Default for Options<'_> {
+    fn default() -> Self {
+        Options { brackets: AutoClose::LanguageDefined, quotes: AutoClose::LanguageDefined, comments: AutoClose::LanguageDefined, overtype: "auto", surround: "languageDefined", word_separators: DEFAULT_WORD_SEPARATORS }
+    }
+}
+
+/// `StandardAutoClosingPairConditional`.
+pub struct Pair {
+    pub open: String,
+    pub close: String,
+    /// The token types of `notIn`, where the pair does not auto-close.
+    not_in: Vec<StandardTokenType>,
+    before_text: Option<ContextRegex>,
+}
+
+impl Pair {
+    pub fn is_ok(&self, token_type: StandardTokenType) -> bool {
+        !self.not_in.contains(&token_type)
+    }
+
+    /// `findNeutralCharacter`: the first of 0-9, a-z, A-Z in neither the open nor the close.
+    pub fn neutral_character(&self) -> Option<char> {
+        ('0'..='9').chain('a'..='z').chain('A'..='Z').find(|&c| !self.open.contains(c) && !self.close.contains(c))
+    }
+}
+
+/// `CharacterPairSupport`: the `autoClosingPairs`, else the brackets, `autoCloseBefore`, and the `surroundingPairs`, else
+/// the auto-closing pairs.
+#[derive(Default)]
+pub struct CharacterPairs {
+    pub pairs: Vec<Pair>,
+    auto_close_before: Option<String>,
+    surrounding: Vec<(String, String)>,
+}
+
+impl CharacterPairs {
+    pub fn new(language: &str, config: &Value, brackets: Option<&[(String, String)]>) -> Self {
+        let pairs: Vec<Pair> = match config["autoClosingPairs"].as_array() {
+            Some(pairs) => pairs.iter().enumerate().filter_map(|(i, pair)| auto_closing_pair(language, i, pair)).collect(),
+            None => brackets.unwrap_or_default().iter().filter(|(open,close)| !open.is_empty() && !close.is_empty()).map(|(open, close)| Pair { open: open.clone(), close: close.clone(), not_in: Vec::new(), before_text: None }).collect(),
+        };
+        let surrounding = match config["surroundingPairs"].as_array() {
+            Some(surrounding) => surrounding.iter().filter_map(|pair| Some((pair[0].as_str().or(pair["open"].as_str())?.to_string(), pair[1].as_str().or(pair["close"].as_str())?.to_string()))).collect(),
+            None => pairs.iter().map(|pair| (pair.open.clone(), pair.close.clone())).collect(),
+        };
+        CharacterPairs { pairs, auto_close_before: config["autoCloseBefore"].as_str().map(str::to_string), surrounding }
+    }
+
+    pub fn surrounding_pairs(&self) -> &[(String,String)] { &self.surrounding }
+
+    /// `getAutoCloseBeforeSet`.
+    pub fn auto_close_before(&self, quotes: bool) -> &str {
+        match &self.auto_close_before {
+            Some(chars) => chars,
+            None if quotes => AUTO_CLOSE_BEFORE_QUOTES,
+            None => AUTO_CLOSE_BEFORE_BRACKETS,
+        }
+    }
+}
+
+/// One entry of `autoClosingPairs`: `[open, close]` or `{ open, close, notIn, beforeText }`.
+fn auto_closing_pair(_language: &str, _i: usize, pair: &Value) -> Option<Pair> {
+    let open = pair[0].as_str().or(pair["open"].as_str())?.to_string();
+    let close = pair[1].as_str().or(pair["close"].as_str())?.to_string();
+    let not_in = match &pair["notIn"] {
+        Value::String(scope) => vec![scope.as_str()],
+        Value::Array(scopes) => scopes.iter().filter_map(Value::as_str).collect(),
+        _ => Vec::new(),
+    };
+    let not_in = not_in
+        .into_iter()
+        .filter_map(|scope| match scope {
+            "string" => Some(StandardTokenType::String),
+            "comment" => Some(StandardTokenType::Comment),
+            "regex" => Some(StandardTokenType::RegEx),
+            _ => None,
+        })
+        .collect();
+    // Unsupported regular expressions fail closed rather than auto-insert a pair unexpectedly.
+    let before_text = if pair["beforeText"].is_null() { None } else {
+        let source = pair["beforeText"].as_str().or(pair["beforeText"]["pattern"].as_str())?;
+        Some(ContextRegex::new(source,false,false,false)?)
+    };
+    if open.is_empty() || close.is_empty() { return None; }
+    Some(Pair { open, close, not_in, before_text })
+}
+
+pub fn is_quote(ch: char) -> bool {
+    matches!(ch, '\'' | '"' | '`')
+}
+
+pub fn byte_offset(line: &str, column: usize) -> usize {
+    line.char_indices().nth(column).map_or(line.len(), |(offset, _)| offset)
+}
+
+/// cursor.ts `AutoClosedAction`: the close chars one auto-closing typed, and the ranges from each typed open char to
+/// its close, moved by later edits as decorations that never grow.
+#[derive(Clone, Debug, Default)]
+pub struct AutoClosedAction {
+    characters: Vec<(Position, Position)>,
+    enclosing: Vec<(Position, Position)>,
+}
+
+impl AutoClosedAction {
+    pub fn new(characters: Vec<(Position,Position)>, enclosing: Vec<(Position,Position)>) -> Self { Self { characters, enclosing } }
+    pub fn characters(&self) -> &[(Position,Position)] { &self.characters }
+    /// `isValid`: each cursor, in order, sits strictly inside one of the enclosing ranges, all still on one line.
+    pub fn is_valid(&self, selections: &[(Position, Position)]) -> bool {
+        if self.enclosing.iter().any(|(start, end)| start.line != end.line) {
+            return false;
+        }
+        let mut enclosing = self.enclosing.clone();
+        enclosing.sort();
+        selections.iter().enumerate().all(|(i, &(start, end))| enclosing.get(i).is_some_and(|&(open, close)| open < start && end < close))
+    }
+
+    /// The ranges move with the edit of `start..end` into text ending at `new_end`, never growing at their edges.
+    pub fn track(&mut self, start: Position, end: Position, new_end: Position) {
+        for range in self.characters.iter_mut().chain(&mut self.enclosing) {
+            range.0 = tracked(range.0, start, end, new_end, false);
+            range.1 = tracked(range.1, start, end, new_end, true);
+        }
+    }
+}
+
+pub fn find_pair_open<'p>(pairs: &'p [Pair], lines: &[String], positions: &[Position], ch: char) -> Option<&'p Pair> {
+    let mut result: Option<&Pair> = None;
+    for candidate in pairs.iter().filter(|pair| pair.open.ends_with(ch)) {
+        let open_len = candidate.open.chars().count();
+        if result.is_some_and(|result| open_len <= result.open.chars().count()) {
+            continue;
+        }
+        let completes = positions.iter().all(|position| {
+            let Some(line) = lines.get(position.line) else { return false; };
+            if position.column > line.chars().count() { return false; }
+            let before: String = line.chars().take(position.column).collect();
+            let typed: String = before.chars().skip(position.column.saturating_sub(open_len - 1)).chain([ch]).collect();
+            typed == candidate.open && candidate.before_text.as_ref().is_none_or(|regex| regex.is_match(&format!("{before}{ch}")))
+        });
+        if completes {
+            result = Some(candidate);
+        }
+    }
+    result
+}
+
+/// `_findContainedAutoClosingPair`: the longest other pair inside `pair`, as `(` and `)` are in `(*` and `*)`.
+pub fn contained_pair<'p>(pairs: &'p [Pair], pair: &Pair) -> Option<&'p Pair> {
+    if pair.open.chars().count() <= 1 {
+        return None;
+    }
+    let last = pair.close.chars().last()?;
+    let mut result: Option<&Pair> = None;
+    for candidate in pairs.iter().filter(|candidate| candidate.close.ends_with(last)) {
+        if candidate.open != pair.open && pair.open.contains(&candidate.open) && pair.close.ends_with(&candidate.close) && result.is_none_or(|result| candidate.open.len() > result.open.len()) {
+            result = Some(candidate);
+        }
+    }
+    result
+}
+
+/// `_isBeforeClosingBrace`: the text after the cursor starts with a close and no open.
+pub fn is_before_closing_brace(pairs: &[Pair], after: &str) -> bool {
+    let starts_with = |token: &str| !token.is_empty() && after.starts_with(token);
+    !pairs.iter().any(|pair| starts_with(&pair.open)) && pairs.iter().any(|pair| starts_with(&pair.close))
+}
+
+
+/// `_findAutoClosingPairs`: per edit, the char indices of the open and the close of the one-char pair whose close is
+/// the text's last closing char, or nothing when one edit has no such pair or a line break.
+pub fn find_auto_closing_pairs(edits: &[(Position, Position, String, bool)], pairs: &[(String, String)]) -> Option<Vec<(usize, usize)>> {
+    if edits.is_empty() {
+        return None;
+    }
+    let mut indices = Vec::new();
+    for (_, _, text, _) in edits {
+        if text.is_empty() || text.contains('\n') {
+            return None;
+        }
+        let chars: Vec<char> = text.chars().collect();
+        let close_index = chars.iter().rposition(|c| ")]}>'\"`".contains(*c))?;
+        let close = chars[close_index];
+        let mut candidates = pairs.iter().filter(|(open, pair_close)| open.chars().count() == 1 && pair_close.chars().eq([close]));
+        let (open, _) = candidates.next()?;
+        if candidates.next().is_some() {
+            return None;
+        }
+        let open = open.chars().next().expect("a one-char open");
+        let open_index = chars[..close_index].iter().rposition(|&c| c == open)?;
+        indices.push((open_index, close_index));
+    }
+    Some(indices)
+}

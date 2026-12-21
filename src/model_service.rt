@@ -1,0 +1,188 @@
+//! Closed-file undo cache and the one edit that turns old lines into new lines.
+use std::collections::HashMap;
+use crate::document_editor::{EditReason, Editor};
+use crate::editor_coords::Position;
+
+const MAX_MEMORY_FOR_CLOSED_FILES_UNDO_STACK: usize = 20 * 1024 * 1024;
+const MAX_MODEL_SIZE: usize = 10 * 1024 * 1024;
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Replace {
+    pub start: Position,
+    pub end: Position,
+    pub text: String,
+}
+
+struct DisposedModel {
+    editor: Editor,
+    digest: [u8; 32],
+    time: u64,
+    heap_size: usize,
+}
+
+pub struct DisposedModels {
+    models: HashMap<String, DisposedModel>,
+    heap_size: usize,
+    pub restore_undo: bool,
+    clock: u64,
+}
+
+impl Default for DisposedModels {
+    fn default() -> Self {
+        DisposedModels { models: HashMap::new(), heap_size: 0, restore_undo: true, clock: 0 }
+    }
+}
+
+fn scheme_of(resource: &str) -> &str {
+    resource.split(':').next().unwrap_or("")
+}
+
+impl DisposedModels {
+    pub fn insert(&mut self, resource: &str, editor: Editor) {
+        self.clock += 1;
+        let time = self.clock;
+        let mut heap_size = None;
+        if self.restore_undo && matches!(scheme_of(resource), "file" | "vscode-userdata" | "fake-fs") {
+            let size = editor.history_bytes();
+            if size > 0 {
+                heap_size = Some(size);
+            }
+        }
+        let text = editor.document().lines().join(editor.document().eol());
+        let Some(heap_size) = heap_size.filter(|&size| size <= MAX_MEMORY_FOR_CLOSED_FILES_UNDO_STACK && text.len() <= MAX_MODEL_SIZE) else {
+            return;
+        };
+        self.ensure_heap_size(MAX_MEMORY_FOR_CLOSED_FILES_UNDO_STACK - heap_size);
+        let disposed = DisposedModel { editor, digest: digest(&text), time, heap_size };
+        self.heap_size += heap_size;
+        if let Some(replaced) = self.models.insert(resource.to_string(), disposed) {
+            self.heap_size -= replaced.heap_size;
+        }
+    }
+
+    pub fn restore(&mut self, resource: &str, editor: &mut Editor) {
+        let Some(disposed) = self.models.remove(resource) else { return };
+        self.heap_size -= disposed.heap_size;
+        let text = editor.document().lines().join(editor.document().eol());
+        if text.len() > MAX_MODEL_SIZE || digest(&text) != disposed.digest {
+            return;
+        }
+        let mut kept = disposed.editor;
+        kept.mark_saved();
+        *editor = kept;
+    }
+
+    fn ensure_heap_size(&mut self, max_heap_size: usize) {
+        while self.heap_size > max_heap_size {
+            let oldest = self.models.iter().min_by_key(|(_, model)| model.time).map(|(uri, _)| uri.clone()).expect("a heap size above 0 has entries");
+            let removed = self.models.remove(&oldest).expect("just found");
+            self.heap_size -= removed.heap_size;
+        }
+    }
+}
+
+pub fn compute_edits(old: &[String], new: &[String], eol: &str) -> Option<Replace> {
+    let prefix = old.iter().zip(new).take_while(|(a, b)| a == b).count();
+    if old.len() == new.len() && prefix == old.len() {
+        return None;
+    }
+    let max_suffix = (old.len() - prefix).min(new.len() - prefix);
+    let suffix = old[prefix..].iter().rev().zip(new[prefix..].iter().rev()).take(max_suffix).take_while(|(a, b)| a == b).count();
+    let chars = |line: &String| line.chars().count();
+    if suffix > 0 {
+        let mut text = String::new();
+        for line in &new[prefix..new.len() - suffix] {
+            text.push_str(line);
+            text.push_str(eol);
+        }
+        return Some(Replace { start: Position::new(prefix, 0), end: Position::new(old.len() - suffix, 0), text });
+    }
+    if prefix > 0 {
+        let text = match new.len() > prefix {
+            true => format!("{eol}{}", new[prefix..].join(eol)),
+            false => String::new(),
+        };
+        return Some(Replace { start: Position::new(prefix - 1, chars(&old[prefix - 1])), end: Position::new(old.len() - 1, chars(&old[old.len() - 1])), text });
+    }
+    Some(Replace { start: Position::new(0, 0), end: Position::new(old.len() - 1, chars(&old[old.len() - 1])), text: new.join(eol) })
+}
+
+pub fn apply_edit_marker(editor: &mut Editor) {
+    editor.execute_edits(vec![(Position::new(0, 4), Position::new(0, 4), "1".into(), false)], None, EditReason::Unknown("test"));
+    editor.mark_saved();
+}
+
+fn digest(text: &str) -> [u8; 32] {
+    sha256(text.as_bytes())
+}
+
+fn rotr(value: u32, bits: u32) -> u32 {
+    (value >> bits) | (value << (32 - bits))
+}
+
+fn wadd(left: u32, right: u32) -> u32 {
+    ((left as u64) + (right as u64)) as u32
+}
+
+fn sha256(message: &[u8]) -> [u8; 32] {
+    const K: [u32; 64] = [
+        0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5, 0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe, 0x9bdc06a7, 0xc19bf174,
+        0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f, 0x4a7484aa, 0x5cb0a9dc, 0x76f988da, 0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7, 0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967,
+        0x27b70a85, 0x2e1b2138, 0x4d2c6dfc, 0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85, 0xa2bfe8a1, 0xa81a664b, 0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070,
+        0x19a4c116, 0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3, 0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7, 0xc67178f2,
+    ];
+    let mut hash = [0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19];
+    let bit_len = (message.len() as u64).saturating_mul(8);
+    let mut data = message.to_vec();
+    data.push(0x80);
+    while data.len() % 64 != 56 {
+        data.push(0);
+    }
+    data.extend_from_slice(&bit_len.to_be_bytes());
+    for chunk in data.chunks(64) {
+        let mut words = [0u32; 64];
+        for index in 0..16 {
+            words[index] = u32::from_be_bytes([chunk[index * 4], chunk[index * 4 + 1], chunk[index * 4 + 2], chunk[index * 4 + 3]]);
+        }
+        for index in 16..64 {
+            let s0 = rotr(words[index - 15], 7) ^ rotr(words[index - 15], 18) ^ (words[index - 15] >> 3);
+            let s1 = rotr(words[index - 2], 17) ^ rotr(words[index - 2], 19) ^ (words[index - 2] >> 10);
+            words[index] = wadd(wadd(wadd(words[index - 16], s0), words[index - 7]), s1);
+        }
+        let (mut a, mut b, mut c, mut d) = (hash[0], hash[1], hash[2], hash[3]);
+        let (mut e, mut f, mut g, mut h) = (hash[4], hash[5], hash[6], hash[7]);
+        for index in 0..64 {
+            let s1 = rotr(e, 6) ^ rotr(e, 11) ^ rotr(e, 25);
+            let choose = (e & f) ^ (!e & g);
+            let t1 = wadd(wadd(wadd(wadd(h, s1), choose), K[index]), words[index]);
+            let s0 = rotr(a, 2) ^ rotr(a, 13) ^ rotr(a, 22);
+            let majority = (a & b) ^ (a & c) ^ (b & c);
+            let t2 = wadd(s0, majority);
+            h = g;
+            g = f;
+            f = e;
+            e = wadd(d, t1);
+            d = c;
+            c = b;
+            b = a;
+            a = wadd(t1, t2);
+        }
+        hash[0] = wadd(hash[0], a);
+        hash[1] = wadd(hash[1], b);
+        hash[2] = wadd(hash[2], c);
+        hash[3] = wadd(hash[3], d);
+        hash[4] = wadd(hash[4], e);
+        hash[5] = wadd(hash[5], f);
+        hash[6] = wadd(hash[6], g);
+        hash[7] = wadd(hash[7], h);
+    }
+    let mut out = [0u8; 32];
+    for (index, value) in hash.iter().enumerate() {
+        let at = index * 4;
+        out[at] = (value >> 24) as u8;
+        out[at + 1] = (value >> 16) as u8;
+        out[at + 2] = (value >> 8) as u8;
+        out[at + 3] = *value as u8;
+    }
+    out
+}

@@ -1,0 +1,32 @@
+use undo_redo::{UndoRedoService, Split, Next, Direction};
+struct Edit(u64);
+impl Split for Edit {
+    fn split(&self) -> Vec<((String,String), Self)> { Vec::new() }
+}
+fn main() {
+    let mut service = UndoRedoService::default();
+    let n = 512usize;
+    let resources: Vec<String> = (0..n).map(|i| format!("file-{i}.txt")).collect();
+    for (i, key) in resources.iter().enumerate() {
+        service.push("typing".into(), vec![(key.clone(), key.clone())], 0, 0, false, Edit(i as u64));
+    }
+    for (i, key) in resources.iter().enumerate() {
+        assert!(service.can_undo(key));
+        match service.undo(key) {
+            Next::Run(work) => { assert!(work.direction == Direction::Undo); assert_eq!(work.work.0, i as u64); assert!(matches!(service.finish(work), Next::Done)); }
+            _ => panic!("expected undo"),
+        }
+        assert!(service.can_redo(key));
+        assert!(!service.can_undo(key));
+    }
+    for (i, key) in resources.iter().enumerate() {
+        match service.redo(key) {
+            Next::Run(work) => { assert!(work.direction == Direction::Redo); assert_eq!(work.work.0, i as u64); assert!(matches!(service.finish(work), Next::Done)); }
+            _ => panic!("expected redo"),
+        }
+        assert!(service.can_undo(key));
+        assert!(!service.can_redo(key));
+    }
+    assert!(service.warnings.is_empty());
+    println!("OK {n} 1024");
+}

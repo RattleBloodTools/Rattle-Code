@@ -1,0 +1,18 @@
+use super::*;
+use crate::editor_coords::Position;
+pub fn run() {
+    let mut state = FindState::default();
+    assert!(state.change(NewFindState::default(), false, false).is_none());
+    let changed = state.change(NewFindState { search_string: Some("needle".into()), is_regex: Some(true), ..Default::default() }, true, true).unwrap();
+    assert!(changed.search_string && changed.is_regex && changed.move_cursor && changed.update_history);
+    state.change(NewFindState { override_options: true, ..Default::default() }, false, false);
+    assert_eq!((state.is_regex,state.whole_word,state.match_case),(false,true,true));
+    assert_eq!(state.actual_options(),(true,false,false));
+    state.change(NewFindState { is_loop: Some(false), ..Default::default() }, false, false);
+    assert_eq!(state.actual_options(),(true,false,false));
+    state.change_match_info(99, 3, Some(Position::new(0,1)..Position::new(0,2)));
+    assert_eq!(state.matches_position,3); assert!(!state.can_navigate_forward()); assert!(state.can_navigate_back());
+    state.change_match_info(1, 3, None); assert!(!state.can_navigate_back()); assert!(state.current_match.is_some());
+    state.change_match_info(1, MATCHES_LIMIT, None); assert!(state.can_navigate_back());
+    state.change_match_info(4, 0, None); assert_eq!(state.matches_position,0);
+}
