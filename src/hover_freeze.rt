@@ -1,0 +1,206 @@
+//! Hover held still while a wheel scrolls content under a still pointer.
+//!
+//! A wheel moves what is under the pointer without the pointer moving: every
+//! frame of the scroll finds another row hovered, renders the row it leaves
+//! and the row it enters again, and each may start an animation (a hover
+//! card fading in, a toolbar showing) that keeps the list off its layer. A
+//! frame of a long transcript scrolled by the wheel then costs about what it
+//! costs without layers.
+//!
+//! So for [`HOVER_FREEZE`] after a wheel event, while the pointer stays where
+//! the event was, hover is held still: while a frame is drawn,
+//! [`crate::HitboxId::is_hovered`] is false and the hit test a list foretells
+//! for its rows is empty, and hover listeners of either [`HoverListenerMode`]
+//! hear nothing, as a frame is drawn or as the pointer moves. Nothing else is
+//! held. The frame's hit test stays the geometry under the pointer, so the
+//! cursor follows it, and events dispatched between frames read it: a click at
+//! the spot the wheel scrolled under reaches its handler. When the wheel stops
+//! the window is drawn again, and hover follows the pointer as before. A
+//! pointer moved away, or moved with a button held as a drag is, ends the
+//! freeze at once.
+//!
+//! A pointer on a trackpad drifts while fingers swipe and while momentum
+//! scrolls on: moves of a point or less, often fractional, that add up to
+//! about a dozen points between two wheel events and to far more over a
+//! gesture. So the pointer counts as still while it stays within
+//! [`HOVER_FREEZE_SLOP`] of where it was at the last wheel event, measured
+//! afresh at each event rather than over the whole scroll.
+//!
+//! A pointer moved farther than that between two wheel events is moved on
+//! purpose, and the freeze ends for the rest of the scroll: the wheel events
+//! that keep coming do not bring it back while the pointer keeps moving, or
+//! hover would flash on and off with each move. Once the pointer stays within
+//! the slop for a whole interval between wheel events, the next one holds
+//! hover still again, as does the first of a scroll that starts after the
+//! hold lapsed.
+//!
+//! A trackpad swipe holds the freeze until its fingers lift, however long they
+//! pause: a finger that stops sends nothing, and content that keeps moving on
+//! its own (an edge stretched past the end and springing back) would draw the
+//! frames after [`HOVER_FREEZE`] with the row under the pointer hovered, then
+//! hide it again at the next packet, so the row flickers.
+//!
+//! A listener that was hovered may not be painted again: a wheel can scroll its
+//! row out of a list while it hears nothing, and only painting asks it. So the
+//! listeners that last heard `true` are tracked, and the first frame drawn
+//! without the freeze tells those no longer under the pointer. See
+//! [`HoveredListener`].
+
+use crate::{layout_geometry::{Point,Pixels},touch_gestures::{TouchPhase,ScrollDelta}};
+
+/// Caller timestamps are monotonic milliseconds (same clock for each window).
+pub const HOVER_FREEZE: u64 = 100;
+/// How far, in logical pixels, the pointer may drift between two wheel events
+/// and still count as still.
+pub const HOVER_FREEZE_SLOP: f32 = 16.;
+
+/// When the window last got a wheel event, where the pointer was, and whether
+/// it has moved since.
+pub struct HoverFreeze {
+    last_wheel: Option<u64>,
+    /// Where the pointer was at the last wheel event.
+    anchor: Option<Point<Pixels>>,
+    /// Whether the pointer has moved farther than [`HOVER_FREEZE_SLOP`] from
+    /// the anchor since the last wheel event.
+    moved: bool,
+    /// Whether a moved pointer ended the freeze for this scroll.
+    released: bool,
+    fingers: Fingers,
+    /// Off in the crate's own tests, which scroll under a still pointer to
+    /// test what hover does as rows move; see `Window::set_hover_freeze`.
+    enabled: bool,
+    /// The hover listeners that last heard `true`.
+    hovered: Vec<u64>,
+}
+
+/// Where the fingers of a trackpad swipe are, as its wheel events tell.
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+enum Fingers {
+    /// No swipe is under way: a wheel, momentum after a swipe, or nothing.
+    #[default]
+    Lifted,
+    /// Down on the trackpad, not yet moved.
+    Resting,
+    /// Down, and they have scrolled: the freeze holds until they lift.
+    Scrolling,
+}
+
+impl Fingers {
+    /// Where the fingers are after a wheel event in `phase` that moved by `delta`.
+    ///
+    /// The platform reports a touch as `Started` before it knows a swipe
+    /// follows, and a touch that lifts without moving as a `Moved` of
+    /// nothing, never `Ended`; momentum after a lift is `Moved` too. So only a
+    /// touch that moved holds the freeze, and nothing else does.
+    fn after(self, phase: TouchPhase, delta: ScrollDelta) -> Self {
+        let moved = match delta {
+            ScrollDelta::Pixels(delta) => delta.x != crate::touch_gestures::Pixels::ZERO || delta.y != crate::touch_gestures::Pixels::ZERO,
+            ScrollDelta::Lines(delta) => delta.x != 0. || delta.y != 0.,
+            // Page ticks never belong to a continuous trackpad gesture.
+            ScrollDelta::Pages(_) => return Self::Lifted,
+        };
+        match phase {
+            TouchPhase::Started if moved => Self::Scrolling,
+            TouchPhase::Started => Self::Resting,
+            TouchPhase::Moved if self == Self::Lifted || !moved => Self::Lifted,
+            TouchPhase::Moved => Self::Scrolling,
+            TouchPhase::Ended | TouchPhase::Cancelled => Self::Lifted,
+        }
+    }
+}
+
+impl Default for HoverFreeze {
+    fn default() -> Self {
+        Self {
+            last_wheel: None,
+            anchor: None,
+            moved: false,
+            released: false,
+            fingers: Fingers::default(),
+            enabled: true,
+            hovered: Vec::new(),
+        }
+    }
+}
+
+
+impl HoverFreeze {
+    /// Notes a wheel at the pointer, preserving a release caused by deliberate movement
+    /// throughout the ongoing gesture. The host should schedule a refresh after the hold expires.
+    pub fn note_wheel(&mut self,now:u64,mouse_position:Point<Pixels>,phase:TouchPhase,delta:ScrollDelta){
+        if !self.enabled{return;}
+        self.released=self.released && self.held(now) && self.moved;
+        self.moved=false;
+        self.anchor=Some(mouse_position);
+        self.last_wheel=Some(now);
+        self.fingers=self.fingers.after(phase,delta);
+    }
+
+    /// A non-wheel pointer event. Returns whether the host needs to refresh immediately.
+    pub fn note_pointer(&mut self,now:u64,mouse_position:Point<Pixels>,dragged:bool)->bool{
+        if self.anchor.is_some_and(|anchor|dragged || !within_slop(anchor,mouse_position)){
+            let ended=self.held(now) && !self.released && !self.hovered.is_empty();
+            self.moved=true;
+            self.released=true;
+            return ended;
+        }
+        false
+    }
+
+    /// Hover holds while the wheel is active, or a continuous trackpad swipe remains down.
+    pub fn held(&self,now:u64)->bool{
+        self.last_wheel.is_some_and(|at|self.fingers==Fingers::Scrolling || now.saturating_sub(at)<HOVER_FREEZE)
+    }
+
+    pub fn frozen(&self,now:u64,position:Point<Pixels>)->bool{
+        self.held(now) && !self.released && self.anchor.is_some_and(|anchor|within_slop(anchor,position))
+    }
+
+    /// Event dispatch must still receive clicks even while drawing suppresses hover.
+    pub fn hides_hover(&self,drawing:bool,now:u64,position:Point<Pixels>)->bool{
+        drawing && self.frozen(now,position)
+    }
+
+    pub fn holds_listeners(&self,drawing:bool,now:u64,position:Point<Pixels>)->bool{
+        self.hides_hover(drawing,now,position)
+    }
+
+    /// Stable listener IDs replace Rc identities in the model; the host owns callbacks.
+    pub fn heard(&mut self,id:u64,is_hovered:bool){
+        if is_hovered {
+            if !self.hovered.contains(&id){self.hovered.push(id);}
+        } else { self.hovered.retain(|listener|*listener!=id); }
+    }
+
+    /// After the unfrozen frame, tell listeners that disappeared from the hit test
+    /// that they are no longer hovered. The supplied predicate must include active
+    /// captured presses on painted elements, as in GPUI's still_hovered.
+    /// Returned IDs are removed atomically from the tracked set before host callbacks.
+    pub fn release_unhovered(&mut self,now:u64,position:Point<Pixels>,still_hovered:impl Fn(u64)->bool)->Vec<u64>{
+        let mut released=Vec::new();
+        if !self.frozen(now,position){
+            self.hovered.retain(|id|{
+                if still_hovered(*id){true}else{released.push(*id);false}
+            });
+        }
+        released
+    }
+
+    pub fn set_enabled(&mut self,enabled:bool){
+        self.enabled=enabled;
+        self.last_wheel=None;
+        self.anchor=None;
+        self.moved=false;
+        self.released=false;
+        self.fingers=Fingers::default();
+    }
+
+    pub fn hovered_listeners(&self)->usize{self.hovered.len()}
+}
+
+/// Drift is measured relative to the last wheel event, in logical pixels.
+fn within_slop(anchor:Point<Pixels>,position:Point<Pixels>)->bool{
+    let x=(anchor.x-position.x).0;
+    let y=(anchor.y-position.y).0;
+    x*x+y*y<=HOVER_FREEZE_SLOP*HOVER_FREEZE_SLOP
+}

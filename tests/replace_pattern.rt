@@ -1,0 +1,100 @@
+//! replacePattern.test.ts.
+
+use super::*;
+use ReplacePiece::{Group, Static};
+
+fn s(value: &str) -> ReplacePiece {
+    Static(value.to_string())
+}
+
+fn group(index: usize) -> ReplacePiece {
+    Group(index, Vec::new())
+}
+
+fn test_parse(input: &str, expected: Vec<ReplacePiece>) {
+    assert_eq!(parse_replace_string(input), ReplacePattern::new(expected), "Parsing {input}");
+}
+
+
+fn parse_replace_string_() {
+    test_parse("hello", vec![s("hello")]);
+    test_parse("\\thello", vec![s("\thello")]);
+    test_parse("h\\tello", vec![s("h\tello")]);
+    test_parse("hello\\t", vec![s("hello\t")]);
+    test_parse("\\nhello", vec![s("\nhello")]);
+    test_parse("\\\\thello", vec![s("\\thello")]);
+    test_parse("h\\\\tello", vec![s("h\\tello")]);
+    test_parse("hello\\\\t", vec![s("hello\\t")]);
+    test_parse("\\\\\\thello", vec![s("\\\thello")]);
+    test_parse("\\\\\\\\thello", vec![s("\\\\thello")]);
+    test_parse("hello\\", vec![s("hello\\")]);
+    test_parse("hello\\x", vec![s("hello\\x")]);
+    test_parse("hello\\0", vec![s("hello\\0")]);
+    test_parse("hello$&", vec![s("hello"), group(0)]);
+    test_parse("hello$0", vec![s("hello"), group(0)]);
+    test_parse("hello$02", vec![s("hello"), group(0), s("2")]);
+    test_parse("hello$1", vec![s("hello"), group(1)]);
+    test_parse("hello$2", vec![s("hello"), group(2)]);
+    test_parse("hello$9", vec![s("hello"), group(9)]);
+    test_parse("$9hello", vec![group(9), s("hello")]);
+    test_parse("hello$12", vec![s("hello"), group(12)]);
+    test_parse("hello$99", vec![s("hello"), group(99)]);
+    test_parse("hello$99a", vec![s("hello"), group(99), s("a")]);
+    test_parse("hello$1a", vec![s("hello"), group(1), s("a")]);
+    test_parse("hello$100", vec![s("hello"), group(10), s("0")]);
+    test_parse("hello$100a", vec![s("hello"), group(10), s("0a")]);
+    test_parse("hello$10a0", vec![s("hello"), group(10), s("a0")]);
+    test_parse("hello$$", vec![s("hello$")]);
+    test_parse("hello$$0", vec![s("hello$0")]);
+    test_parse("hello$`", vec![s("hello$`")]);
+    test_parse("hello$'", vec![s("hello$'")]);
+}
+
+fn case_preserved_cases() -> Vec<(Vec<&'static str>, &'static str, &'static str)> {
+    vec![
+        (vec!["abc"], "Def", "def"),
+        (vec!["Abc"], "Def", "Def"),
+        (vec!["ABC"], "Def", "DEF"),
+        (vec!["abc", "Abc"], "Def", "def"),
+        (vec!["Abc", "abc"], "Def", "Def"),
+        (vec!["ABC", "abc"], "Def", "DEF"),
+        (vec!["aBc", "abc"], "Def", "def"),
+        (vec!["AbC"], "Def", "Def"),
+        (vec!["aBC"], "Def", "def"),
+        (vec!["aBc"], "DeF", "deF"),
+        (vec!["Foo-Bar"], "newfoo-newbar", "Newfoo-Newbar"),
+        (vec!["Foo-Bar-Abc"], "newfoo-newbar-newabc", "Newfoo-Newbar-Newabc"),
+        (vec!["Foo-Bar-abc"], "newfoo-newbar", "Newfoo-newbar"),
+        (vec!["foo-Bar"], "newfoo-newbar", "newfoo-Newbar"),
+        (vec!["foo-BAR"], "newfoo-newbar", "newfoo-NEWBAR"),
+        (vec!["foO-BAR"], "NewFoo-NewBar", "newFoo-NEWBAR"),
+        (vec!["Foo_Bar"], "newfoo_newbar", "Newfoo_Newbar"),
+        (vec!["Foo_Bar_Abc"], "newfoo_newbar_newabc", "Newfoo_Newbar_Newabc"),
+        (vec!["Foo_Bar_abc"], "newfoo_newbar", "Newfoo_newbar"),
+        (vec!["Foo_Bar-abc"], "newfoo_newbar-abc", "Newfoo_newbar-abc"),
+        (vec!["foo_Bar"], "newfoo_newbar", "newfoo_Newbar"),
+    ]
+}
+
+
+fn build_replace_string_with_case_preserved() {
+    let mut cases = case_preserved_cases();
+    cases.push((vec!["Foo_BAR"], "newfoo_newbar", "Newfoo_NEWBAR"));
+    for (target, replace, expected) in cases {
+        let target: Vec<String> = target.into_iter().map(String::from).collect();
+        assert_eq!(replace_with_case_preserved(Some(&target), replace), expected, "{target:?} {replace}");
+    }
+}
+
+// Capture inputs supplied explicitly; this tests replacement, not the unavailable regex capture engine.
+fn capture_substitution(){
+    for (replacement,expected) in [("func \u{005c}U$1(","func PRIVATEFUNC("),("func \u{005c}u$1(","func PrivateFunc("),("$0","func privateFunc("),("$10","privateFunc0"),("$20","$20")] {
+        let captures=vec!["func privateFunc(".to_string(),"privateFunc".to_string()];
+        assert_eq!(parse_replace_string(replacement).build(Some(&captures),false),expected);
+    }
+    let captures=vec!["a".to_string(),"".to_string()];
+    assert_eq!(parse_replace_string("a{$1}").build(Some(&captures),false),"a{}");
+    let captures=vec!["this".to_string(),"th".to_string()];
+    assert_eq!(parse_replace_string("$0$1").build(Some(&captures),false),"thisth");
+}
+pub fn run(){parse_replace_string_();build_replace_string_with_case_preserved();capture_substitution();}

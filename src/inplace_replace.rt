@@ -1,0 +1,150 @@
+//! Replace the value under the primary cursor with the next or previous number or keyword in its set.
+use std::ops::Range;
+use crate::config_variables::js_number;
+use crate::document_editor::{Command, Editor};
+use crate::editor_coords::{Position, Selection, text_between};
+
+const SEPARATORS: &str = "`~!@#$%^&*()-=+[{]}\\|;:'\",.<>/?";
+
+pub fn next_value(text: &str, up: bool) -> Option<String> {
+    number_replace(text, up).or_else(|| text_replace(text, up))
+}
+
+fn number_replace(value: &str, up: bool) -> Option<String> {
+    let number = js_parse(value)?;
+    if number == 0. && !up {
+        return None;
+    }
+    let decimals = value.len() as f64 - value.rfind('.').map_or(0., |dot| dot as f64 + 1.);
+    let precision = 10f64.powf(decimals);
+    let stepped = (number * precision).floor() + if up { precision } else { -precision };
+    Some(js_number(stepped / precision))
+}
+
+fn js_parse(value: &str) -> Option<f64> {
+    let unsigned = value.strip_prefix(['+', '-']).unwrap_or(value);
+    if unsigned == "Infinity" {
+        return Some(if value.starts_with('-') { f64::NEG_INFINITY } else { f64::INFINITY });
+    }
+    if !value.chars().all(|c| c.is_ascii_digit() || matches!(c, '.' | 'e' | 'E' | '+' | '-')) {
+        return None;
+    }
+    value.parse().ok()
+}
+
+const VALUE_SETS: [&[&str]; 4] = [
+    &["true", "false"],
+    &["True", "False"],
+    &["Private", "Public", "Friend", "ReadOnly", "Partial", "Protected", "WriteOnly"],
+    &["public", "protected", "private"],
+];
+
+fn text_replace(value: &str, up: bool) -> Option<String> {
+    for set in VALUE_SETS {
+        if let Some(index) = set.iter().position(|item| *item == value) {
+            let next = if up { (index + 1) % set.len() } else { (index + set.len() - 1) % set.len() };
+            return Some(set[next].to_string());
+        }
+    }
+    None
+}
+
+fn word_char(c: char) -> bool {
+    !c.is_whitespace() && !SEPARATORS.contains(c)
+}
+
+/// Default word pattern: a decimal literal, otherwise a run that is not a separator.
+pub fn default_word_at(line: &str, column: usize) -> Option<Range<usize>> {
+    let chars: Vec<char> = line.chars().collect();
+    let mut index = 0;
+    let mut found = None;
+    while index < chars.len() {
+        if let Some(end) = number_match(&chars, index) {
+            if index <= column && column < end {
+                found = Some(index..end);
+            }
+            index = end;
+            continue;
+        }
+        if word_char(chars[index]) {
+            let start = index;
+            while index < chars.len() && word_char(chars[index]) {
+                index += 1;
+            }
+            if start <= column && column < index {
+                found = Some(start..index);
+            }
+            continue;
+        }
+        index += 1;
+    }
+    found
+}
+
+fn number_match(chars: &[char], start: usize) -> Option<usize> {
+    let mut index = start;
+    if chars.get(index) == Some(&'-') {
+        index += 1;
+    }
+    let digits = index;
+    while chars.get(index).is_some_and(|c| c.is_ascii_digit()) {
+        index += 1;
+    }
+    if chars.get(index) != Some(&'.') {
+        return None;
+    }
+    index += 1;
+    if !chars.get(index).is_some_and(|c| c.is_ascii_digit()) {
+        return None;
+    }
+    while chars.get(index).is_some_and(|c| c.is_ascii_alphanumeric() || *c == '_') {
+        index += 1;
+    }
+    (index > digits).then_some(index)
+}
+
+fn navigate(lines: &[String], selection: Selection, up: bool) -> Option<(Position, Position, String)> {
+    let (start, mut end) = (selection.start(), selection.end());
+    let line = &lines[start.line];
+    if start == end {
+        end = Position::new(end.line, (end.column + 1).min(line.chars().count()));
+    }
+    let word = default_word_at(line, start.column)?;
+    if let Some(value) = Some(text_between(lines, start, end)).filter(|text| !text.is_empty()).and_then(|text| next_value(&text, up)) {
+        return Some((start, end, value));
+    }
+    let word_text: String = line.chars().skip(word.start).take(word.end - word.start).collect();
+    let value = next_value(&word_text, up)?;
+    Some((Position::new(start.line, word.start), Position::new(start.line, word.end), value))
+}
+
+impl Editor {
+    pub fn in_place_replace(&mut self, up: bool) -> Option<(crate::document_editor::ContentChanged, (usize, Range<usize>))> {
+        let mut selection = self.selection();
+        if selection.start().line != selection.end().line {
+            return None;
+        }
+        let (start, end, value) = navigate(self.document().lines(), selection, up)?;
+        let value_len = value.chars().count();
+        let diff = value_len as isize - (selection.end().column - selection.start().column) as isize;
+        if diff > 1 {
+            let extended = Position::new(selection.end().line, selection.end().column + diff as usize - 1);
+            selection = Selection { anchor: selection.start(), head: extended };
+        }
+        let highlight = (start.line, start.column..start.column + value_len);
+        let cursor_state = Box::new(move |_: Option<Selection>, ranges: &[(Position, Position)]| {
+            let inserted_end = ranges[0].1;
+            if !selection.is_empty() {
+                return Selection { anchor: Position::new(inserted_end.line, inserted_end.column.saturating_sub(value_len)), head: inserted_end };
+            }
+            Selection::caret(Position::new(inserted_end.line, selection.head.column.min(inserted_end.column)))
+        });
+        let mut commands = vec![Command { edits: vec![crate::document_editor::Replace::new(start, end, value)], tracked: None, cursor_state }];
+        while commands.len() < self.selections().len() {
+            commands.push(Command { edits: Vec::new(), tracked: None, cursor_state: Box::new(|_, _| unreachable!("a command without edits keeps its selection")) });
+        }
+        let id = if up { "editor.action.inPlaceReplace.down" } else { "editor.action.inPlaceReplace.up" };
+        let change = self.execute_commands(commands, crate::document_editor::command(id))?;
+        Some((change, highlight))
+    }
+}

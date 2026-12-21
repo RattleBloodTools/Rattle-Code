@@ -1,0 +1,37 @@
+use super::*;
+
+    /// smallImmutableSet.test.ts "Basic".
+    pub fn sets_of_the_same_ids_are_equal_whatever_the_order() {
+        let empty = BracketIds::default();
+        let items1 = empty.clone().add(key("set test:::item1"));
+        let items12 = items1.clone().add(key("set test:::item2"));
+        let items2 = empty.clone().add(key("set test:::item2"));
+        let items21 = items2.clone().add(key("set test:::item1"));
+        let items3 = empty.add(key("set test:::item3"));
+
+        assert!(items12.intersects(&items1));
+        assert!(items12.has(key("set test:::item1")));
+        assert!(!items12.intersects(&items3));
+        assert!(!items12.has(key("set test:::item3")));
+        assert_eq!(items21, items12);
+        assert_ne!(items21, items2);
+    }
+
+    /// smallImmutableSet.test.ts "Many Elements".
+    pub fn a_set_holds_more_ids_than_one_word() {
+        let mut set = BracketIds::default();
+        for i in 0..100 {
+            let key = key(&format!("many test:::item{i}"));
+            if i % 2 == 0 {
+                set = set.add(key);
+            }
+        }
+        for i in 0..100 {
+            assert_eq!(set.has(key(&format!("many test:::item{i}"))), i % 2 == 0);
+        }
+    }
+
+pub fn run() {
+    sets_of_the_same_ids_are_equal_whatever_the_order();
+    a_set_holds_more_ids_than_one_word();
+}

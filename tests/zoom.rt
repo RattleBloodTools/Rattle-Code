@@ -1,0 +1,58 @@
+use super::*;
+
+    pub fn the_level_stays_between_minus_five_and_twenty() {
+        let mut zoom = EditorZoom::default();
+        assert!(zoom.set_level(1.));
+        assert_eq!(zoom.multiplier(), 1.1);
+        assert!(!zoom.set_level(1.));
+        zoom.set_level(-9.);
+        assert_eq!(zoom.level(), -5.);
+        zoom.set_level(30.);
+        assert_eq!(zoom.level(), 20.);
+    }
+
+    pub fn a_mouse_notch_zooms_one_level_only_with_the_modifier() {
+        let mut zoom = EditorZoom::default();
+        let now = Instant::now();
+        assert!(!zoom.wheel(1., true, false, now));
+        assert!(zoom.wheel(1., true, true, now));
+        assert!(zoom.wheel(3., true, true, now));
+        assert!(zoom.wheel(-0.5, true, true, now));
+        assert_eq!(zoom.level(), 1.);
+    }
+
+    pub fn a_pinch_is_a_scaled_trackpad_tick_independent_of_nearby_scrolls() {
+        let mut zoom = EditorZoom::default();
+        let now = Instant::now();
+        assert!(zoom.wheel(5., false, true, now));
+        assert!(zoom.pinch(0.1, 2.));
+        assert_eq!(zoom.level(), 1.1);
+        assert!(!zoom.wheel(2., false, false, now));
+        assert!(zoom.pinch(-0.02, 2.));
+        assert_eq!(zoom.level(), 1.);
+        assert!(!zoom.pinch(0., 1.));
+        assert!(!zoom.pinch(f32::NAN, 1.));
+        zoom.set_level(20.);
+        assert!(!zoom.pinch(0.1, 1.));
+        assert_eq!(zoom.level(), 20.);
+    }
+
+    pub fn a_trackpad_gesture_zooms_by_a_fifth_of_its_delta_from_where_it_started() {
+        let mut zoom = EditorZoom::default();
+        let start = Instant::now();
+        assert!(zoom.wheel(2., false, true, start));
+        assert!(zoom.wheel(3., false, false, start + Duration::from_millis(40)));
+        assert_eq!(zoom.level(), 1.);
+        // A gesture that began without the modifier keeps scrolling even once it is held.
+        let later = start + Duration::from_millis(200);
+        assert!(!zoom.wheel(5., false, false, later));
+        assert!(!zoom.wheel(5., false, true, later + Duration::from_millis(10)));
+        assert_eq!(zoom.level(), 1.);
+    }
+
+pub fn run() {
+    the_level_stays_between_minus_five_and_twenty();
+    a_mouse_notch_zooms_one_level_only_with_the_modifier();
+    a_pinch_is_a_scaled_trackpad_tick_independent_of_nearby_scrolls();
+    a_trackpad_gesture_zooms_by_a_fifth_of_its_delta_from_where_it_started();
+}

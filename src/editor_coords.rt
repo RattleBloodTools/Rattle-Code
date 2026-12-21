@@ -1,0 +1,94 @@
+// Partial extracts of editor/edit.rs and editor/cursor.rs
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord)]
+pub struct Position {
+    pub line: usize,
+    pub column: usize,
+}
+
+impl Position {
+    pub fn new(line: usize, column: usize) -> Self {
+        Position { line, column }
+    }
+}
+
+/// The anchor stays where the selection started; the head is the cursor.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Selection {
+    pub anchor: Position,
+    pub head: Position,
+}
+
+impl Selection {
+    pub fn caret(position: Position) -> Self {
+        Selection { anchor: position, head: position }
+    }
+
+    pub fn start(&self) -> Position {
+        self.anchor.min(self.head)
+    }
+
+    pub fn end(&self) -> Position {
+        self.anchor.max(self.head)
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.anchor == self.head
+    }
+
+    /// The head moved to `position`; with `select` the anchor stays, else the selection collapses.
+    pub fn moved(&self, position: Position, select: bool) -> Self {
+        if select { Selection { anchor: self.anchor, head: position } } else { Selection::caret(position) }
+    }
+}
+
+pub fn char_column(line: &str, utf16: usize) -> usize {
+    let mut units = 0;
+    for (index, c) in line.chars().enumerate() {
+        if units >= utf16 {
+            return index;
+        }
+        units += c.len_utf16();
+    }
+    line.chars().count()
+}
+
+pub fn utf16_column(line: &str, column: usize) -> usize {
+    line.chars().take(column).map(char::len_utf16).sum()
+}
+
+
+pub fn text_between(lines: &[String], start: Position, end: Position) -> String {
+    if start.line == end.line {
+        return lines[start.line].chars().skip(start.column).take(end.column - start.column).collect();
+    }
+    let mut text: String = lines[start.line].chars().skip(start.column).collect();
+    for line in &lines[start.line + 1..end.line] {
+        text.push('\n');
+        text.push_str(line);
+    }
+    text.push('\n');
+    text.extend(lines[end.line].chars().take(end.column));
+    text
+}
+
+pub fn end_of(start: Position, text: &str) -> Position {
+    match text.rsplit_once('\n') {
+        Some((before, last)) => Position::new(start.line + before.matches('\n').count() + 1, last.chars().count()),
+        None => Position::new(start.line, start.column + text.chars().count()),
+    }
+}
+
+
+// Adapted from editor/folding.rs; shared anchor tracking.
+pub fn tracked(marker: Position, start: Position, end: Position, new_end: Position, stick_to_previous: bool) -> Position {
+    if marker < start || (marker == start && (start != end || stick_to_previous)) {
+        return marker;
+    }
+    if marker <= end {
+        return new_end;
+    }
+    if marker.line == end.line {
+        return Position::new(new_end.line, new_end.column + marker.column - end.column);
+    }
+    Position::new(marker.line + new_end.line - end.line, marker.column)
+}

@@ -1,0 +1,379 @@
+//! suggestController.ts: trigger characters, retrigger, overwrite and accept order. Sorting stays in suggest.rt.
+use crate::document_editor::{EditReason, Editor};
+use crate::editor_coords::{Position, char_column};
+use crate::filters::FuzzyScoreOptions;
+use crate::json_value::Value;
+use crate::suggest::{CompletionItem, CompletionModel, INSERT_AS_SNIPPET, KIND_PROPERTY, KIND_SNIPPET, LineContext, SnippetSort, compare_provided};
+use crate::word_operations::{DEFAULT_WORD_SEPARATORS, WordClassifier, word_at_position};
+
+pub const INVOKE: u64 = 0;
+pub const TRIGGER_CHARACTER: u64 = 1;
+pub const TRIGGER_FOR_INCOMPLETE: u64 = 2;
+pub const WORD_BASED_PROVIDER: u64 = u64::MAX;
+pub const WORD_SUGGESTIONS_LIMIT: usize = 10000;
+pub const QUICK_SUGGEST_DELAY_MS: u64 = 10;
+pub const INLINE_WAIT_MS: u64 = 750;
+const QUICK_SUGGESTIONS_VALUES: [&str; 4] = ["on", "inline", "off", "offWhenInlineCompletions"];
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TriggerOptions {
+    pub auto: bool,
+    pub retrigger: bool,
+    pub refilter: bool,
+    pub trigger_kind: u64,
+    pub trigger_character: Option<String>,
+    pub provider_filter: Vec<u64>,
+    pub clipboard: Option<String>,
+    pub no_kind_filter: bool,
+}
+
+impl TriggerOptions {
+    pub fn new(auto: bool) -> Self {
+        Self { auto, retrigger: false, refilter: false, trigger_kind: INVOKE, trigger_character: None, provider_filter: Vec::new(), clipboard: None, no_kind_filter: false }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ProviderTriggers {
+    pub handle: u64,
+    pub triggers: Vec<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TriggerDecision {
+    pub options: TriggerOptions,
+    pub requested: Vec<u64>,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct InsertFlags {
+    pub no_before_undo_stop: bool,
+    pub no_after_undo_stop: bool,
+    pub alternative_overwrite: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PendingEdits {
+    pub id: u64,
+    pub model_id: u64,
+    pub did_type: bool,
+    pub undo_stop_after: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct WaitInline {
+    pub model_id: u64,
+    pub version: u64,
+    pub head: Position,
+    pub issued_ms: u64,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct SuggestSession {
+    pub options: TriggerOptions,
+    pub requested: Vec<u64>,
+    pub line_suffix: usize,
+    pub commit_characters: Vec<char>,
+    pub focused: Option<usize>,
+    pub pending: Vec<PendingEdits>,
+    pub next_pending_id: u64,
+    pub model_id: u64,
+    pub version: u64,
+    pub head: Position,
+    pub wait: Option<WaitInline>,
+    pub showed_items: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum QuickDecision {
+    Skip,
+    Wait,
+    Trigger,
+}
+
+pub fn should_auto_trigger(line: &str, column: usize) -> bool {
+    let classifier = WordClassifier::new(DEFAULT_WORD_SEPARATORS);
+    let Some(word) = word_at_position(&classifier, line, column) else { return false };
+    if word.end != column && word.start + 1 != column {
+        return false;
+    }
+    let text: String = line.chars().skip(word.start).take(word.end - word.start).collect();
+    text.trim().parse::<f64>().is_err()
+}
+
+pub fn trigger_character_decision(text: &str, providers: &[ProviderTriggers], model_present: bool, requested: &[u64]) -> Option<TriggerDecision> {
+    let last = text.chars().next_back()?.to_string();
+    let supports: Vec<u64> = providers.iter().filter(|provider| provider.triggers.iter().any(|trigger| trigger == &last)).map(|provider| provider.handle).collect();
+    if supports.is_empty() {
+        return None;
+    }
+    let mut requested = requested.to_vec();
+    if model_present && !requested.is_empty() {
+        for handle in &supports {
+            if !requested.contains(handle) {
+                requested.push(*handle);
+            }
+        }
+    }
+    let options = TriggerOptions { trigger_kind: TRIGGER_CHARACTER, trigger_character: Some(last), retrigger: model_present, provider_filter: supports, ..TriggerOptions::new(true) };
+    Some(TriggerDecision { options, requested })
+}
+
+pub fn suggest_typed_uses_trigger(can_show_trigger: bool, line: &str, column: usize) -> bool {
+    can_show_trigger && !should_auto_trigger(line, column)
+}
+
+pub fn reopen_after_delete(reopen_on_delete: bool, line: usize, closed_line: usize, prefix: &str, leading: &str, leading_word_empty: bool, quick_suggest: bool, providers: &[ProviderTriggers], model_present: bool, requested: &[u64]) -> Option<TriggerDecision> {
+    if !reopen_on_delete {
+        return None;
+    }
+    let Some(text) = leading.strip_prefix(prefix) else { return None };
+    if line != closed_line || text.is_empty() || text.chars().any(char::is_whitespace) {
+        return None;
+    }
+    if leading_word_empty {
+        return trigger_character_decision(leading, providers, model_present, requested);
+    }
+    if quick_suggest {
+        return Some(TriggerDecision { options: TriggerOptions { retrigger: true, provider_filter: requested.to_vec(), ..TriggerOptions::new(true) }, requested: requested.to_vec() });
+    }
+    None
+}
+
+pub fn can_show_trigger_characters(suggest_on_trigger: bool, read_only: bool, quick_suggest: bool) -> bool {
+    suggest_on_trigger && !read_only && quick_suggest
+}
+
+pub fn quick_suggestions_value(config: &Value, key: &str) -> String {
+    let default = if key == "other" { "offWhenInlineCompletions" } else { "off" };
+    let value = match config {
+        Value::Object(_) => &config[key],
+        Value::String(text) if !QUICK_SUGGESTIONS_VALUES.contains(&text.as_str()) => return "offWhenInlineCompletions".to_owned(),
+        value => value,
+    };
+    match value {
+        Value::Bool(true) => "on".to_owned(),
+        Value::Bool(false) => "off".to_owned(),
+        Value::String(text) if QUICK_SUGGESTIONS_VALUES.contains(&text.as_str()) => text.clone(),
+        _ => default.to_owned(),
+    }
+}
+
+pub fn quick_suggestions_all_off(config: &Value) -> bool {
+    ["other", "comments", "strings"].iter().all(|key| quick_suggestions_value(config, key) == "off")
+}
+
+pub fn quick_suggestions_all_on(config: &Value) -> bool {
+    ["other", "comments", "strings"].iter().all(|key| quick_suggestions_value(config, key) == "on")
+}
+
+pub fn quick_suggest_decision(config: &Value, token_key: &str, inline_providers: bool, inline_enabled: bool) -> QuickDecision {
+    if quick_suggestions_all_off(config) {
+        return QuickDecision::Skip;
+    }
+    if quick_suggestions_all_on(config) {
+        return QuickDecision::Trigger;
+    }
+    let value = quick_suggestions_value(config, token_key);
+    if value == "off" || value == "inline" {
+        return QuickDecision::Skip;
+    }
+    if value == "offWhenInlineCompletions" && inline_providers && inline_enabled {
+        return QuickDecision::Wait;
+    }
+    QuickDecision::Trigger
+}
+
+pub fn wait_still_valid(wait: &WaitInline, model_id: u64, version: u64, head: Position, ghost_showing: bool, session_open: bool) -> bool {
+    !ghost_showing && !session_open && (model_id, version, head) == (wait.model_id, wait.version, wait.head)
+}
+
+pub fn inline_wait_elapsed(now_ms: u64, issued_ms: u64) -> bool {
+    now_ms.saturating_sub(issued_ms) >= INLINE_WAIT_MS
+}
+
+pub fn overwrite_info(insert_mode_replace: bool, alternative: bool, head: Position, line_chars: usize, line_suffix: usize, item: &CompletionItem) -> (isize, isize) {
+    let replace = insert_mode_replace != alternative;
+    let overwrite_before = item.position.column as isize - item.edit_start.column as isize + head.column as isize - item.position.column as isize;
+    let suffix_delta = if head.line == item.position.line { (line_chars as isize - line_suffix as isize - head.column as isize).max(0) } else { 0 };
+    let end = if replace { item.edit_replace_end } else { item.edit_insert_end };
+    (overwrite_before, end.column as isize - item.position.column as isize + suffix_delta)
+}
+
+const SHOW_KINDS: &[(&str, u64)] = &[
+    ("showMethods", 0), ("showFunctions", 1), ("showConstructors", 2), ("showFields", 3), ("showVariables", 4), ("showClasses", 5),
+    ("showStructs", 6), ("showInterfaces", 7), ("showModules", 8), ("showProperties", 9), ("showEvents", 10), ("showOperators", 11),
+    ("showUnits", 12), ("showValues", 13), ("showConstants", 14), ("showEnums", 15), ("showEnumMembers", 16), ("showKeywords", 17),
+    ("showWords", 18), ("showColors", 19), ("showFiles", 20), ("showReferences", 21), ("showColors", 22), ("showFolders", 23),
+    ("showTypeParameters", 24), ("showSnippets", 28), ("showUsers", 25), ("showIssues", 26),
+];
+
+pub fn hidden_kinds(disabled: &[&str], snippets_none: bool) -> Vec<u64> {
+    let mut hidden: Vec<u64> = SHOW_KINDS.iter().filter(|(key, _)| disabled.contains(key)).map(|(_, kind)| *kind).collect();
+    if snippets_none {
+        hidden.push(KIND_SNIPPET);
+    }
+    hidden
+}
+
+pub fn provided_sort_key(dto: &Value) -> (bool, String, String, u64) {
+    let label = dto["a"].as_str().or_else(|| dto["a"]["label"].as_str()).unwrap_or_default().to_owned();
+    let sort_text = dto["e"].as_str().filter(|text| !text.is_empty()).unwrap_or(&label).to_lowercase();
+    let kind = dto["b"].as_u64().unwrap_or(KIND_PROPERTY);
+    (kind == KIND_SNIPPET, sort_text, label, kind)
+}
+
+pub fn snippet_sort(value: &Value) -> SnippetSort {
+    match value.as_str() {
+        Some("top") => SnippetSort::Top,
+        Some("bottom") => SnippetSort::Bottom,
+        _ => SnippetSort::Inline,
+    }
+}
+
+pub fn merge_dto(dto: &mut Value, resolved: &Value) {
+    let Some(resolved_map) = resolved.as_object() else { return };
+    if !dto.is_object() {
+        return;
+    }
+    let Some(dto_map) = dto.as_object_mut() else { return };
+    for (key, value) in resolved_map.iter() {
+        if key != "j" && !value.is_null() {
+            dto_map.insert(key.clone(), value.clone());
+        }
+    }
+}
+
+pub fn completion_item_value(dto: &Value, default_ranges: &Value) -> Value {
+    let label = dto["a"].clone();
+    let insert_text = dto["h"].as_str().map(str::to_owned).unwrap_or_else(|| label.as_str().map(str::to_owned).unwrap_or_else(|| label["label"].as_str().unwrap_or_default().to_owned()));
+    let mut item = Value::Object(vec![
+        ("label".to_owned(), label),
+        ("kind".to_owned(), Value::from(dto["b"].as_u64().unwrap_or(KIND_PROPERTY))),
+        ("insertText".to_owned(), Value::from(insert_text)),
+        ("range".to_owned(), if dto["j"].is_object() { dto["j"].clone() } else { default_ranges.clone() }),
+    ].into_iter().collect());
+    let fields = [("c", "detail"), ("d", "documentation"), ("e", "sortText"), ("f", "filterText"), ("g", "preselect"), ("i", "insertTextRules"), ("l", "additionalTextEdits"), ("m", "tags")];
+    for (short, name) in fields {
+        if !dto[short].is_null() {
+            item[name] = dto[short].clone();
+        }
+    }
+    if let Some(chars) = dto["k"].as_str() {
+        item["commitCharacters"] = Value::Array(chars.chars().map(|c| Value::from(c.to_string())).collect());
+    }
+    if let Some(id) = dto["o"].as_str() {
+        item["command"] = Value::Object(vec![("id".to_owned(), Value::from(id)), ("title".to_owned(), Value::from("")), ("arguments".to_owned(), dto["p"].clone())].into_iter().collect());
+    }
+    item
+}
+
+fn lsp_position(lines: &[String], range: &Value, start: bool) -> Position {
+    let (line_key, column_key) = if start { ("startLineNumber", "startColumn") } else { ("endLineNumber", "endColumn") };
+    let line_number = range[line_key].as_u64().unwrap_or(1).max(1) as usize - 1;
+    let line = line_number.min(lines.len().saturating_sub(1));
+    let text = lines.get(line).map(String::as_str).unwrap_or("");
+    Position::new(line, char_column(text, range[column_key].as_u64().unwrap_or(1).max(1) as usize - 1))
+}
+
+pub fn additional_edits(lines: &[String], item: &CompletionItem, head: Position) -> Option<Vec<(Position, Position, String, bool)>> {
+    let edits = item.additional_text_edits.as_array()?;
+    let column_delta = head.column as isize - item.position.column as isize;
+    Some(edits.iter().map(|edit| {
+        let range = if edit["range"].is_object() { &edit["range"] } else { edit };
+        let (mut start, mut end) = (lsp_position(lines, range, true), lsp_position(lines, range, false));
+        if start.line == item.position.line && start.column > item.position.column {
+            start.column = (start.column as isize + column_delta).max(0) as usize;
+            if end.line == start.line {
+                end.column = (end.column as isize + column_delta).max(0) as usize;
+            }
+        }
+        (start, end, edit["text"].as_str().unwrap_or_default().to_owned(), true)
+    }).collect())
+}
+
+pub fn replacement_ranges(lines: &[String], selections: &[(Position, Position)], overwrite_before: isize, overwrite_after: isize) -> Vec<(Position, Position)> {
+    selections.iter().map(|(start, end)| {
+        let start_len = lines.get(start.line).map(|line| line.chars().count()).unwrap_or(0);
+        let end_len = lines.get(end.line).map(|line| line.chars().count()).unwrap_or(0);
+        let from = Position::new(start.line, (start.column as isize - overwrite_before).clamp(0, start_len as isize) as usize);
+        let to = Position::new(end.line, (end.column as isize + overwrite_after).clamp(0, end_len as isize) as usize);
+        (from, to)
+    }).collect()
+}
+
+pub fn accept_text(item: &CompletionItem) -> String {
+    item.insert_text.clone()
+}
+
+pub fn accept_plan(lines: &[String], selections: &[(Position, Position)], item: &CompletionItem, head: Position, overwrite: (isize, isize)) -> (Vec<(Position, Position, String, bool)>, Vec<(Position, Position, String, bool)>) {
+    let additional = additional_edits(lines, item, head).unwrap_or_default();
+    let text = accept_text(item);
+    let ranges = replacement_ranges(lines, selections, overwrite.0, overwrite.1);
+    let inserts = ranges.into_iter().map(|(start, end)| (start, end, text.clone(), false)).collect();
+    (additional, inserts)
+}
+
+pub fn accept_into(editor: &mut Editor, item: &CompletionItem, overwrite: (isize, isize), flags: InsertFlags) -> bool {
+    if !flags.no_before_undo_stop {
+        editor.push_undo_stop();
+    }
+    let head = editor.selection().head;
+    let lines = editor.document().lines().to_vec();
+    let resolve_async = item.additional_text_edits.is_null() && !item.resolved;
+    if let Some(additional) = additional_edits(&lines, item, head) {
+        editor.execute_edits(additional, None, EditReason::Unknown("suggestController.additionalTextEdits.sync"));
+    }
+    let lines = editor.document().lines().to_vec();
+    let selections: Vec<(Position, Position)> = editor.selections().iter().map(|selection| (selection.start(), selection.end())).collect();
+    let text = accept_text(item);
+    let inserts: Vec<_> = replacement_ranges(&lines, &selections, overwrite.0, overwrite.1).into_iter().map(|(start, end)| (start, end, text.clone(), false)).collect();
+    editor.execute_edits(inserts, None, EditReason::Unknown("suggest"));
+    if !flags.no_after_undo_stop && !resolve_async {
+        editor.push_undo_stop();
+    }
+    true
+}
+
+pub fn async_edits_still_apply(log_reaches_version: bool, earliest_end: Option<Position>, edits: &[(Position, Position)]) -> bool {
+    if !log_reaches_version {
+        return false;
+    }
+    !earliest_end.is_some_and(|earliest| edits.iter().any(|(start, _)| earliest < *start))
+}
+
+pub fn will_type_pending(pending: &mut [PendingEdits], model_id: u64) -> bool {
+    let mut pushed = false;
+    for entry in pending.iter_mut() {
+        if entry.did_type || entry.model_id != model_id {
+            continue;
+        }
+        entry.did_type = true;
+        if entry.undo_stop_after {
+            pushed = true;
+        }
+    }
+    pushed
+}
+
+pub fn commit_accepts(text: &str, commit_characters: &[char], session_open: bool, frozen: bool, accept_on_commit: bool) -> bool {
+    let Some(last) = text.chars().next_back() else { return false };
+    accept_on_commit && session_open && !frozen && commit_characters.contains(&last)
+}
+
+pub fn filtered_labels(items: Vec<CompletionItem>, column: usize, leading: &str, delta: isize) -> Vec<String> {
+    let mut model = CompletionModel::new(items, column, LineContext { leading_line_content: leading.to_owned(), character_count_delta: delta }, false, SnippetSort::Inline, FuzzyScoreOptions::default(), None);
+    model.items().iter().map(|item| item.label.clone()).collect()
+}
+
+pub fn ordered_by_provider(mut items: Vec<CompletionItem>, snippet_sort: SnippetSort) -> Vec<CompletionItem> {
+    items.sort_by(|a, b| compare_provided(a, b, snippet_sort));
+    items
+}
+
+pub fn word_based_mode(mode: &str) -> &'static str {
+    match mode {
+        "off" | "currentDocument" | "matchingDocuments" | "allDocuments" => "kept",
+        _ => "matchingDocuments",
+    }
+}

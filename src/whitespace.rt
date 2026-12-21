@@ -1,0 +1,43 @@
+// Adapted from RSCode: native/crates/app/src/editor/whitespace.rs
+//! Which spaces and tabs `editor.renderWhitespace` marks (viewParts/whitespace/whitespace.ts `_applyRenderWhitespace`).
+
+use std::ops::Range;
+
+/// The char indices of the marked spaces and tabs among the first `len` chars of `line`. `selections` holds the
+/// selected char ranges on the line, which `selection` mode needs. The port never wraps, so no line continues.
+pub fn whitespace_marks(line: &str, mode: &str, selections: &[Range<usize>], len: usize) -> Vec<usize> {
+    let only_boundary = mode == "boundary";
+    let only_trailing = mode == "trailing";
+    if !matches!(mode, "all" | "boundary" | "selection" | "trailing") || (mode == "selection" && selections.is_empty()) {
+        return Vec::new();
+    }
+    // Scan the original line for its boundaries, without materializing every Unicode scalar.
+    let mut first_non_whitespace = None;
+    let mut last_non_whitespace = None;
+    if only_boundary || only_trailing {
+        for (index, c) in line.chars().enumerate() {
+            if c != ' ' && c != '\t' {
+                if first_non_whitespace.is_none() { first_non_whitespace = Some(index); }
+                last_non_whitespace = Some(index);
+            }
+        }
+    }
+    let mut marks = Vec::new();
+    let mut chars = line.chars().take(len).peekable();
+    let mut previous = None;
+    let mut index = 0;
+    while let Some(c) = chars.next() {
+        let before = previous;
+        previous = Some(c);
+        let current = index;
+        index += 1;
+        if c != ' ' && c != '\t' { continue; }
+        let inside = first_non_whitespace.is_some_and(|first| first <= current) && last_non_whitespace.is_some_and(|last| current <= last);
+        if only_trailing && first_non_whitespace.is_some() && last_non_whitespace.is_some_and(|last| current <= last) { continue; }
+        if only_boundary && inside && c == ' ' && before != Some(' ') && chars.peek().copied() != Some(' ') { continue; }
+        if mode == "selection" && !selections.iter().any(|selection| selection.contains(&current)) { continue; }
+        marks.push(current);
+    }
+    marks
+}
+

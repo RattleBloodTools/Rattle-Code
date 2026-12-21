@@ -1,0 +1,194 @@
+
+    use super::*;
+
+    /// editorLayoutProvider.test.ts `minimapInput`, without line numbers, glyph margin or scrollbars.
+    fn layout(view_line_count: usize, pixel_ratio: f64, side: MinimapSide, size: MinimapSize, scale: f64) -> MinimapLayoutInfo {
+        compute_minimap_layout(&MinimapLayoutInput {
+            outer_width: 1000.,
+            outer_height: 800.,
+            line_height: 16.,
+            typical_halfwidth_character_width: 10.,
+            pixel_ratio,
+            scroll_beyond_last_line: false,
+            padding_top: 0.,
+            padding_bottom: 0.,
+            vertical_scrollbar_width: 0.,
+            view_line_count,
+            remaining_width: 990.,
+            options: MinimapOptions { size, side, render_characters: true, max_column: 150., scale },
+        })
+    }
+
+    fn info(left: f64, width: f64, height_is_editor_height: bool, is_sampling: bool, scale: usize, line_height: f64, canvas_inner: (f64, f64)) -> MinimapLayoutInfo {
+        MinimapLayoutInfo {
+            render_characters: true,
+            left,
+            width,
+            height_is_editor_height,
+            is_sampling,
+            scale,
+            line_height,
+            canvas_inner_width: canvas_inner.0,
+            canvas_inner_height: canvas_inner.1,
+            canvas_outer_width: width,
+            canvas_outer_height: 800.,
+        }
+    }
+
+        fn editor_layout_provider_minimap_cases() {
+        use MinimapSide::*;
+        use MinimapSize::*;
+        assert_eq!(layout(9, 1., Right, Proportional, 1.), info(903., 97., false, false, 1, 2., (97., 800.)), "9 - render minimap");
+        assert_eq!(layout(9, 2., Right, Proportional, 1.), info(903., 97., false, false, 2, 4., (194., 1600.)), "9 - pixelRatio = 2");
+        assert_eq!(layout(9, 4., Right, Proportional, 1.), info(945., 55., false, false, 2, 4., (220., 3200.)), "9 - pixelRatio = 4");
+        assert_eq!(layout(9, 4., Left, Proportional, 1.), info(0., 55., false, false, 2, 4., (220., 3200.)), "10 - minimap to left");
+        assert_eq!(layout(120, 2., Right, Fill, 1.), info(903., 97., true, false, 3, 13., (291., 1560.)), "11 - cover without sampling");
+        assert_eq!(layout(2500, 2., Right, Fill, 1.), info(945., 55., true, true, 1, 1., (110., 1600.)), "12 - cover with sampling");
+        assert_eq!(layout(120, 2., Right, Fit, 1.), info(903., 97., false, false, 2, 4., (194., 1600.)), "13 - contain without sampling");
+        assert_eq!(layout(2500, 2., Right, Fit, 1.), info(945., 55., true, true, 1, 1., (110., 1600.)), "14 - contain with sampling");
+        // contentLeft is the 10px decorations lane plus the shift, contentWidth the remaining width less the minimap.
+        let content = |minimap: MinimapLayoutInfo| (10. + minimap.margin_shift(), 990. - minimap.width);
+        assert_eq!(content(layout(9, 4., Right, Proportional, 1.)), (10., 935.), "9 - pixelRatio = 4");
+        assert_eq!(content(layout(9, 4., Left, Proportional, 1.)), (65., 935.), "10 - minimap to left");
+    }
+
+        fn issue_31312_when_wrapping_leave_2px_for_the_cursor() {
+        let minimap = compute_minimap_layout(&MinimapLayoutInput {
+            outer_width: 1201.,
+            outer_height: 422.,
+            line_height: 30.,
+            typical_halfwidth_character_width: 12.04296875,
+            pixel_ratio: 2.,
+            scroll_beyond_last_line: false,
+            padding_top: 0.,
+            padding_bottom: 0.,
+            vertical_scrollbar_width: 14.,
+            view_line_count: 1,
+            remaining_width: 1201. - 92.,
+            options: MinimapOptions { max_column: 120., ..MinimapOptions::default() },
+        });
+        let expected = MinimapLayoutInfo { canvas_outer_height: 422., ..info(1096., 91., false, false, 2, 4., (182., 844.)) };
+        assert_eq!(minimap, expected);
+        assert_eq!(1201. - 92. - minimap.width, 1018., "contentWidth");
+    }
+
+        fn sampling_maps_view_lines_to_minimap_lines() {
+        let sampling = MinimapSampling::compute(10, 4, None);
+        assert_eq!(sampling.lines, [1, 4, 6, 10]);
+        assert_eq!((1..=10).map(|line| sampling.minimap_line(line)).collect::<Vec<_>>(), [1, 1, 1, 2, 2, 2, 3, 3, 4, 4]);
+        assert_eq!(sampling.decoration_lines(1, 2), (1, 2));
+        assert_eq!(sampling.decoration_lines(9, 10), (3, 4));
+        assert_eq!(MinimapSampling::compute(5, 1, None).lines, [1]);
+    }
+
+        fn sampling_stays_on_the_same_lines_through_edits() {
+        let mut sampling = MinimapSampling::compute(10, 4, None);
+        sampling.on_lines_inserted(2, 2);
+        assert_eq!(MinimapSampling::compute(11, 4, Some(&sampling)).lines, [1, 5, 7, 11]);
+        assert_eq!(MinimapSampling::compute(11, 4, None).lines, [1, 4, 7, 11]);
+        sampling.on_lines_deleted(4, 5);
+        assert_eq!(sampling.lines, [1, 3, 5, 9]);
+        assert_eq!(MinimapSampling::compute(9, 4, Some(&sampling)).lines, [1, 3, 5, 9]);
+    }
+
+        fn larger_scales_stretch_the_scale_2_table() {
+        let (two, four) = (CharRenderer::create(2), CharRenderer::create(4));
+        let d = ('d' as usize - 32) * 8;
+        assert_eq!(four.normal.len(), CHAR_COUNT as usize * 4 * 8);
+        assert_eq!(&four.normal[d * 4..d * 4 + 4], &[two.normal[d], two.normal[d], two.normal[d + 1], two.normal[d + 1]]);
+    }
+
+        fn issue_236999_minimap_scale_does_not_jump_when_the_pixel_ratio_crosses_2() {
+        let pixel_ratios = [1., 1.25, 1.5, 1.75, 1.96, 1.9999998, 2., 2.5];
+        let actual: Vec<Vec<usize>> = [1., 2., 3.].iter().map(|&scale| pixel_ratios.iter().map(|&ratio| layout(9, ratio, MinimapSide::Right, MinimapSize::Proportional, scale).scale).collect()).collect();
+        assert_eq!(actual, [[1, 1, 1, 1, 2, 2, 2, 2], [2, 2, 3, 3, 4, 4, 4, 4], [3, 3, 4, 5, 6, 6, 6, 6]]);
+    }
+
+    /// minimapLayout.test.ts `scrollDown` over the document without view zones (the editor has none).
+        fn slider_moves_only_forward_when_scrolling_down() {
+        let (line_count, line_height, viewport_height, minimap_line_height) = (1000, 20., 400., 2.);
+        let options = SliderOptions { pixel_ratio: 1., minimap_line_height, canvas_inner_height: 400., line_height, height_is_editor_height: false, minimap_height: 400., padding_top: 0., padding_bottom: 0., scroll_beyond_last_line: false };
+        let scroll_height = line_count as f64 * line_height;
+        let (mut previous, mut previous_slider_line, mut backward_moves, mut min_slider_top, mut max_slider_bottom) = (None::<MinimapLayout>, 0., 0, f64::MAX, 0.);
+        let mut scroll_top = 0.;
+        while scroll_top <= scroll_height - viewport_height {
+            let start_line = (scroll_top / line_height).floor() as usize + 1;
+            let layout = MinimapLayout::create(&options, start_line, viewport_height, line_count, line_count, scroll_top, scroll_height, previous.as_ref());
+            let slider_line = layout.start_line_number as f64 - layout.top_padding_line_count as f64 + layout.slider_top / minimap_line_height;
+            if previous.is_some() && slider_line < previous_slider_line - 1e-9 {
+                backward_moves += 1;
+            }
+            min_slider_top = min_slider_top.min(layout.slider_top);
+            max_slider_bottom = f64::max(max_slider_bottom, (layout.slider_top + layout.slider_height).round());
+            previous = Some(layout);
+            previous_slider_line = slider_line;
+            scroll_top += 10.;
+        }
+        assert_eq!((backward_moves, min_slider_top, max_slider_bottom), (0, 0., 401.));
+    }
+
+    /// minimapCharRenderer.test.ts draws a sampled `d`; the port draws the prebaked tables, so this checks the
+    /// prebaked `d` the same way: its alpha mask blended from the background to the color.
+        fn letter_d_from_the_prebaked_tables() {
+        for scale in [1, 2] {
+            let renderer = CharRenderer::create(scale);
+            assert_eq!(renderer.normal.len(), CHAR_COUNT as usize * scale * scale * BASE_CHAR_HEIGHT);
+            let mut image = MinimapImage::new(scale, 2 * scale, [0, 0, 0, 255]);
+            renderer.render_char(&mut image, 0, 0, 'd' as u32, [255, 255, 255], 255, [0, 0, 0], 255, scale, false, false);
+            let offset = ('d' as usize - 32) * scale * scale * 2;
+            let expected: Vec<u8> = renderer.normal[offset..offset + 2 * scale * scale].iter().flat_map(|&a| [a, a, a, 255]).collect();
+            assert_eq!(image.data, expected);
+        }
+    }
+
+        fn char_index_maps_unknown_characters() {
+        assert_eq!(char_index('a' as u32, 1), 65);
+        assert_eq!(char_index(0x4E00, 1), (0x4E00 - 32 + 96) % 96);
+        assert_eq!(char_index(0x4E00, 3), 95);
+        assert_eq!(char_index(9, 1), 73);
+        // 0x80 (U+0080): 0x80 - 32 = 96 = CHAR_COUNT, so it falls in the out-of-table branch above:
+        // font_scale <= 2 wraps with (96 + 96) % 96 = 0, font_scale > 2 returns CHAR_COUNT - 1 = 95.
+        assert_eq!(char_index(0x80, 1), 0);
+        assert_eq!(char_index(0x80, 3), 95);
+    }
+
+        fn render_line_skips_whitespace_and_expands_tabs() {
+        let renderer = CharRenderer::create(1);
+        let style = LineStyle { renderer: &renderer, render_characters: false, background: [0, 0, 0], background_alpha: 255, foreground_alpha: 255, use_lighter_font: false, font_scale: 1, char_width: 1, minimap_line_height: 2., tab_size: 4 };
+        let mut image = MinimapImage::new(20, 2, [0, 0, 0, 255]);
+        render_line(&mut image, &style, 0, "\ta b", &[(4, [200, 100, 50])]);
+        let painted: Vec<usize> = (0..20).filter(|x| image.data[x * 4] != 0).collect();
+        assert_eq!(painted, [12, 14]);
+        assert_eq!(&image.data[48..52], &[100, 50, 25, 255]);
+    }
+
+        fn rows_copied_from_the_last_frame_match_a_whole_redraw() {
+        let info = info(0., 60., true, false, 1, 2., (60., 40.));
+        let renderer = CharRenderer::create(1);
+        let colors = LinesColors { background: [30, 30, 30, 255], default_background: [30, 30, 30], foreground_alpha: 255, use_lighter_font: false };
+        let lines = ["const a = 1;", "\tlet b = a + 2;", "", "return b;", "// done", "x"];
+        let layout = |start: usize| MinimapLayout { scroll_top: 0., scroll_height: 0., slider_needed: false, computed_slider_ratio: 1., slider_top: 0., slider_height: 0., top_padding_line_count: 1, start_line_number: start, end_line_number: start + 3 };
+        let line = |edited: bool| move |number: usize| {
+            let text = if edited && number == 4 { "return c;" } else { lines[number - 1] };
+            (std::borrow::Cow::Borrowed(text), vec![(4, [200, 100, 50]), (text.len(), [90, 180, 240])])
+        };
+        let first = render_lines(&info, &layout(1), &renderer, &colors, 4, None, line(false));
+        let scrolled = render_lines(&info, &layout(2), &renderer, &colors, 4, Some(&first), line(true));
+        let whole = render_lines(&info, &layout(2), &renderer, &colors, 4, None, line(true));
+        assert!(scrolled.image.data == whole.image.data);
+        assert!(first.image.data != whole.image.data);
+    }
+
+pub fn run(){
+editor_layout_provider_minimap_cases();
+issue_31312_when_wrapping_leave_2px_for_the_cursor();
+sampling_maps_view_lines_to_minimap_lines();
+sampling_stays_on_the_same_lines_through_edits();
+larger_scales_stretch_the_scale_2_table();
+issue_236999_minimap_scale_does_not_jump_when_the_pixel_ratio_crosses_2();
+slider_moves_only_forward_when_scrolling_down();
+letter_d_from_the_prebaked_tables();
+char_index_maps_unknown_characters();
+render_line_skips_whitespace_and_expands_tabs();
+rows_copied_from_the_last_frame_match_a_whole_redraw();
+}

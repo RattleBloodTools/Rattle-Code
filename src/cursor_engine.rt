@@ -1,0 +1,370 @@
+//! Adapted from RSCode editor/cursor.rs: cursor normalization and movement,
+//! grapheme steps, folded/injected lines, line edges, deletion and indentation.
+//! Uses the existing native simplified grapheme rules instead of ICU.
+use std::ops::Range;
+use crate::injected_text::InjectedText;
+use crate::snippet_parser::Indentation;
+use crate::{folding_engine as folding, graphemes};
+pub use crate::editor_coords::{Position,Selection};
+
+fn logical_visible_column(line: &str, column: usize, tab_size: usize) -> usize {
+    let tab_size=tab_size.max(1);
+    line.chars().take(column).fold(0,|visible,c| if c=='\t'{visible+tab_size-visible%tab_size}else{visible+1})
+}
+
+/// `CursorCollection.normalize` with `multiCursorMergeOverlapping`: touching cursors merge when one is
+/// empty, selections only when they overlap. The older cursor wins and keeps its direction, unless the
+/// loser is the last added one. Index 0 is the primary cursor. Returns the indices removed, in order.
+pub fn normalize(selections: &mut Vec<Selection>, last_added: &mut usize) -> Vec<usize> {
+    let mut removed = Vec::new();
+    let mut sorted: Vec<usize> = (0..selections.len()).collect();
+    sorted.sort_by_key(|&index| (selections[index].start(), selections[index].end()));
+    let mut at = 0;
+    while at + 1 < sorted.len() {
+        let (current, next) = (selections[sorted[at]], selections[sorted[at + 1]]);
+        let merge = match current.is_empty() || next.is_empty() {
+            true => next.start() <= current.end(),
+            false => next.start() < current.end(),
+        };
+        if !merge {
+            at += 1;
+            continue;
+        }
+        let (winner_at, loser_at) = if sorted[at] < sorted[at + 1] { (at, at + 1) } else { (at + 1, at) };
+        let (winner, loser) = (sorted[winner_at], sorted[loser_at]);
+        let (winner_selection, loser_selection) = (selections[winner], selections[loser]);
+        if winner_selection != loser_selection {
+            let start = winner_selection.start().min(loser_selection.start());
+            let end = winner_selection.end().max(loser_selection.end());
+            let left_to_right = if loser == *last_added {
+                *last_added = winner;
+                loser_selection.anchor <= loser_selection.head
+            } else {
+                winner_selection.anchor <= winner_selection.head
+            };
+            selections[winner] = if left_to_right { Selection { anchor: start, head: end } } else { Selection { anchor: end, head: start } };
+        }
+        selections.remove(loser);
+        removed.push(loser);
+        sorted.remove(loser_at);
+        for index in &mut sorted {
+            if *index > loser {
+                *index -= 1;
+            }
+        }
+        if *last_added >= loser {
+            *last_added -= 1;
+        }
+    }
+    removed
+}
+
+pub fn line_len(lines: &[String], line: usize) -> usize {
+    lines[line].chars().count()
+}
+
+fn chars(lines: &[String], line: usize) -> Vec<char> {
+    lines[line].chars().collect()
+}
+
+pub fn last_position(lines: &[String]) -> Position {
+    let line = lines.len() - 1;
+    Position::new(line, line_len(lines, line))
+}
+
+pub fn left(lines: &[String], position: Position) -> Position {
+    match position {
+        Position { column: 0, line: 0 } => position,
+        Position { column: 0, line } => Position::new(line - 1, line_len(lines, line - 1)),
+        Position { line, column } => Position::new(line, column - graphemes::prev_char_length(&chars(lines, line), column)),
+    }
+}
+
+pub fn right(lines: &[String], position: Position) -> Position {
+    let text = chars(lines, position.line);
+    if position.column < text.len() {
+        Position::new(position.line, position.column + graphemes::next_char_length(&text, position.column))
+    } else if position.line + 1 < lines.len() {
+        Position::new(position.line + 1, 0)
+    } else {
+        position
+    }
+}
+
+/// `MoveOperations.vertical` on view lines: keeps the visible column, plus what the line could not hold
+/// (`leftover`, negative after a jump to the end of the last line), and moves to the document's
+/// edge when there is no line to go to. Lines in `hidden` are folded away and skipped.
+pub fn vertical(lines: &[String], hidden: &[Range<usize>], position: Position, leftover: isize, down: bool, tab_size: usize) -> (Position, isize) {
+    vertical_over_injections(lines, &[], hidden, position, 0, leftover, down, tab_size)
+}
+
+/// `vertical` where the visible columns count the `injected` chars of the view line (`position` is `past` of the
+/// ones at its column); a column touching injections goes after them down, before them up (`RightOfInjectedText`,
+/// `LeftOfInjectedText`).
+pub fn vertical_over_injections(lines: &[String], injected: &[InjectedText], hidden: &[Range<usize>], position: Position, past: usize, leftover: isize, down: bool, tab_size: usize) -> (Position, isize) {
+    let from = ViewLine::new(lines, injected, position.line);
+    let visible = from.visible(from.view_column(position.column, past), tab_size) + leftover;
+    let last_line = folding::last_shown_line(lines.len(), hidden);
+    let last = Position::new(last_line, line_len(lines, last_line));
+    let was_at_edge = if down { position == last } else { position == Position::default() };
+    // (position, its visible column before the normalization, how many view columns the normalization moved it back)
+    let (moved, moved_visible, normalized_back) = match folding::shown_neighbour(lines.len(), hidden, position.line, down) {
+        None if down => {
+            let to = ViewLine::new(lines, injected, last_line);
+            (last, to.visible(to.view_column(last.column, usize::MAX), tab_size), 0)
+        }
+        None => (Position::default(), 0, 0),
+        Some(line) => {
+            let to = ViewLine::new(lines, injected, line);
+            let view_column = column_from_visible(&to.text, visible.max(0) as usize, tab_size);
+            let (column, normalized) = to.model_column(view_column, down);
+            (Position::new(line, column), to.visible(view_column, tab_size), view_column as isize - normalized as isize)
+        }
+    };
+    let leftover = if was_at_edge { 0 } else { visible - moved_visible };
+    (moved, leftover + normalized_back)
+}
+
+/// A model line as the view model has it: the injected chars before the char at their column.
+struct ViewLine {
+    text: String,
+    /// The view columns the injections at each model column start and end at, `len + 1` entries.
+    bounds: Vec<(usize, usize)>,
+    /// The char count of each injection on the line, by column.
+    injections: Vec<(usize, usize)>,
+}
+
+impl ViewLine {
+    fn new(lines: &[String], injected: &[InjectedText], line: usize) -> Self {
+        let first = injected.partition_point(|injection| injection.position.line < line);
+        let injections: Vec<_> = injected[first..].iter().take_while(|injection| injection.position.line == line).map(|injection| (injection.position.column, &injection.content)).collect();
+        let mut text = String::new();
+        let mut bounds = Vec::new();
+        let mut view = 0;
+        let model: Vec<char> = lines[line].chars().collect();
+        for column in 0..=model.len() {
+            let start = view;
+            for (_, content) in injections.iter().filter(|(at, _)| *at == column) {
+                text.push_str(content);
+                view += content.chars().count();
+            }
+            bounds.push((start, view));
+            if let Some(&c) = model.get(column) {
+                text.push(c);
+                view += 1;
+            }
+        }
+        ViewLine { text, bounds, injections: injections.into_iter().map(|(column, content)| (column, content.chars().count())).collect() }
+    }
+
+    fn visible(&self, view_column: usize, tab_size: usize) -> isize {
+        logical_visible_column(&self.text, view_column, tab_size) as isize
+    }
+
+    /// The view column of model `column` after `past` of the injections there.
+    fn view_column(&self, column: usize, past: usize) -> usize {
+        let passed: usize = self.injections.iter().filter(|(at, _)| *at == column).take(past).map(|(_, chars)| chars).sum();
+        self.bounds[column].0 + passed
+    }
+
+    /// The model column of `view_column` and the view column it normalizes to: after the injections it touches
+    /// going down, before them going up (`getInjectedTextAtOffset` counts both ends).
+    fn model_column(&self, view_column: usize, down: bool) -> (usize, usize) {
+        let column = self.bounds.iter().position(|&(start, end)| start <= view_column && view_column <= end).expect("a view column is in a model column's bounds");
+        let (start, end) = self.bounds[column];
+        (column, if down { end } else { start })
+    }
+}
+
+/// `MoveOperations.translateUp`/`translateDown` for one position: `vertical`, but on the first or last
+/// line the position stays (`allowMoveOnEdgeLine` false).
+pub fn translate(lines: &[String], hidden: &[Range<usize>], position: Position, leftover: isize, down: bool, tab_size: usize) -> (Position, isize) {
+    let last_line = folding::last_shown_line(lines.len(), hidden);
+    let on_edge_line = if down { position.line == last_line } else { position.line == 0 };
+    if !on_edge_line {
+        return vertical(lines, hidden, position, leftover, down, tab_size);
+    }
+    let was_at_edge = if down { position == Position::new(last_line, line_len(lines, last_line)) } else { position == Position::default() };
+    (position, if was_at_edge { 0 } else { leftover })
+}
+
+/// `CursorColumns.visibleColumnFromColumn`: over graphemes, a tab to the next tab stop, a full-width char or emoji
+/// two columns.
+pub fn visible_column_from_column(line: &str, column: usize, tab_size: usize) -> usize {
+    let text: String = line.chars().take(column).collect();
+    grapheme_columns(&text).into_iter().fold(0, |visible, (_, c)| next_visible_column(c, visible, tab_size))
+}
+
+/// `CursorColumns.columnFromVisibleColumn`: the grapheme edge nearest `visible`, the earlier one on a tie.
+pub fn column_from_visible(line: &str, visible: usize, tab_size: usize) -> usize {
+    if visible == 0 {
+        return 0;
+    }
+    let (mut before_visible, mut before_column) = (0, 0);
+    for (after_column, c) in grapheme_columns(line) {
+        let after_visible = next_visible_column(c, before_visible, tab_size);
+        if after_visible >= visible {
+            return if after_visible - visible < visible - before_visible { after_column } else { before_column };
+        }
+        (before_visible, before_column) = (after_visible, after_column);
+    }
+    line.chars().count()
+}
+
+/// The graphemes of `line` as (char column after it, its first code point).
+fn grapheme_columns(line: &str) -> Vec<(usize, char)> {
+    let chars: Vec<char> = line.chars().collect();
+    let mut at = 0;
+    let mut result = Vec::new();
+    while at < chars.len() {
+        let first = chars[at];
+        at += graphemes::next_char_length(&chars, at);
+        result.push((at, first));
+    }
+    result
+}
+
+/// `CursorColumns._nextVisibleColumn`.
+fn next_visible_column(c: char, visible: usize, tab_size: usize) -> usize {
+    match c {
+        '\t' => visible + tab_size - visible % tab_size,
+        c if crate::injected_text::is_full_width_character(c as u32) || is_emoji_imprecise(c) => visible + 2,
+        _ => visible + 1,
+    }
+}
+
+/// strings.ts `isEmojiImprecise`.
+fn is_emoji_imprecise(c: char) -> bool {
+    matches!(c as u32, 0x1F1E6..=0x1F1FF | 8986 | 8987 | 9200 | 9203 | 9728..=10175 | 11088 | 11093 | 127744..=128591 | 128640..=128764 | 128992..=129008 | 129280..=129535 | 129648..=129782)
+}
+
+fn first_non_whitespace(line: &[char]) -> Option<usize> {
+    line.iter().position(|&c| c != ' ' && c != '\t')
+}
+
+/// `moveToBeginningOfLine`: the first non-blank column, or column 0 when already there.
+pub fn line_start(lines: &[String], position: Position) -> Position {
+    let first = first_non_whitespace(&chars(lines, position.line)).unwrap_or(0);
+    Position::new(position.line, if position.column == first { 0 } else { first })
+}
+
+pub fn line_end(lines: &[String], position: Position) -> Position {
+    Position::new(position.line, line_len(lines, position.line))
+}
+
+/// `deleteLeft`: the selection, else back to the previous indent stop inside the indentation, else the
+/// last emoji component or one char (`strings.getLeftDeleteOffset`).
+pub fn delete_left_range(lines: &[String], selection: Selection, indentation: Indentation) -> (Position, Position) {
+    if !selection.is_empty() {
+        return (selection.start(), selection.end());
+    }
+    let position = selection.head;
+    let text = &lines[position.line];
+    let indent_end = first_non_whitespace(&text.chars().collect::<Vec<_>>()).unwrap_or(text.chars().count());
+    if position.column > 0 && position.column <= indent_end {
+        let from = crate::auto_indent_engine::visible_column(text, position.column, indentation.tab_size);
+        let to = (from - 1) - (from - 1) % indentation.indent_size();
+        return (Position::new(position.line, column_from_visible(text, to, indentation.tab_size)), position);
+    }
+    if position.column == 0 {
+        return (left(lines, position), position);
+    }
+    let column = graphemes::left_delete_offset(position.column, &chars(lines, position.line));
+    (Position::new(position.line, column), position)
+}
+
+pub fn delete_right_range(lines: &[String], selection: Selection) -> (Position, Position) {
+    if !selection.is_empty() {
+        return (selection.start(), selection.end());
+    }
+    (selection.head, right(lines, selection.head))
+}
+
+/// `deleteAllLeft`: to the line start, or the line break before it at column 0; a selection widens to its first line start.
+pub fn delete_all_left_range(lines: &[String], selection: Selection) -> (Position, Position) {
+    let (start, end) = (selection.start(), selection.end());
+    if !selection.is_empty() {
+        return (Position::new(start.line, 0), end);
+    }
+    if start.column == 0 {
+        return (left(lines, start), start);
+    }
+    (Position::new(start.line, 0), start)
+}
+
+/// `deleteAllRight`: to the line end, or the line break after it at the line end.
+pub fn delete_all_right_range(lines: &[String], selection: Selection) -> (Position, Position) {
+    if !selection.is_empty() {
+        return (selection.start(), selection.end());
+    }
+    let position = selection.head;
+    if position.column == line_len(lines, position.line) {
+        return (position, right(lines, position));
+    }
+    (position, line_end(lines, position))
+}
+
+/// `normalizeIndentation`: leading whitespace rewritten in the editor's indent unit.
+pub fn normalize_indentation(text: &str, indentation: Indentation) -> String {
+    let rest = text.trim_start_matches([' ', '\t']);
+    let indent = &text[..text.len() - rest.len()];
+    let size = indentation.indent_size();
+    let width = crate::auto_indent_engine::visible_column(indent, indent.chars().count(), size);
+    if indentation.insert_spaces {
+        return " ".repeat(width) + rest;
+    }
+    "\t".repeat(width / size) + &" ".repeat(width % size) + rest
+}
+
+/// `_replaceJumpToNextIndent`: spaces up to the next indent stop, or a tab.
+pub fn tab_text(line: &str, column: usize, indentation: Indentation) -> String {
+    if !indentation.insert_spaces {
+        return "\t".into();
+    }
+    let visible = crate::auto_indent_engine::visible_column(line, column, indentation.tab_size);
+    " ".repeat(indentation.indent_size() - visible % indentation.indent_size())
+}
+
+/// `ShiftCommand.shiftIndent`/`unshiftIndent`: the indentation of a line whose content starts at
+/// visible column `visible`, moved one stop right or left.
+pub fn shifted_indent(visible: usize, indentation: Indentation, unshift: bool) -> String {
+    let size = if indentation.insert_spaces { indentation.indent_size() } else { indentation.tab_size };
+    let stop = match unshift {
+        true if visible == 0 => 0,
+        true => (visible - 1) - (visible - 1) % size,
+        false => visible + size - visible % size,
+    };
+    if indentation.insert_spaces { " ".repeat(stop) } else { "\t".repeat(stop / size) }
+}
+
+/// The lines a shift (Tab or Shift+Tab over a selection) touches: a selection ending at column 0 leaves its last line out.
+pub fn shift_lines(selection: Selection) -> std::ops::RangeInclusive<usize> {
+    let (start, end) = (selection.start(), selection.end());
+    let last = if end.column == 0 && end.line > start.line { end.line - 1 } else { end.line };
+    start.line..=last
+}
+
+/// The indentation edit of one line for a shift, or `None` when the line keeps its indentation. Up to
+/// `extra_spaces` spaces ending the indentation stay as content.
+pub fn shift_line_edit(line: &str, indentation: Indentation, unshift: bool, indent_empty: bool, extra_spaces: usize) -> Option<(usize, String)> {
+    let text: Vec<char> = line.chars().collect();
+    let mut indent_end = first_non_whitespace(&text).unwrap_or(text.len());
+    if unshift && indent_end == 0 {
+        return None;
+    }
+    if !unshift && text.is_empty() && !indent_empty {
+        return None;
+    }
+    for _ in 0..extra_spaces {
+        if indent_end == 0 || text[indent_end - 1] != ' ' {
+            break;
+        }
+        indent_end -= 1;
+    }
+    if unshift && indent_end == 0 {
+        return None;
+    }
+    let visible = crate::auto_indent_engine::visible_column(line, indent_end, indentation.tab_size);
+    Some((indent_end, shifted_indent(visible, indentation, unshift)))
+}
+

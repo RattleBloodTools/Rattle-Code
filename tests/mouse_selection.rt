@@ -1,0 +1,49 @@
+use super::*;
+fn editor(text:&str,eol:&'static str)->Editor{Editor::new(text,eol,1<<20).unwrap()}
+use crate::word_operations::DEFAULT_WORD_SEPARATORS;
+
+fn at(line: usize, column: usize) -> Position {
+    Position::new(line, column)
+}
+
+fn range(anchor: (usize, usize), head: (usize, usize)) -> Selection {
+    Selection { anchor: at(anchor.0, anchor.1), head: at(head.0, head.1) }
+}
+
+fn classifier() -> WordClassifier {
+    WordClassifier::new(DEFAULT_WORD_SEPARATORS)
+}
+
+fn a_double_click_selects_the_word_and_its_drag_goes_on_by_words() {
+    let mut lines = editor("one two three\nfour five", "\n");
+    lines.word_select(&classifier(), at(0, 5), false);
+    assert_eq!(lines.selections, [range((0, 4), (0, 7))]);
+    lines.word_select(&classifier(), at(1, 6), true);
+    assert_eq!(lines.selections, [range((0, 4), (1, 9))], "below, to the end of the word under the pointer");
+    lines.word_select(&classifier(), at(0, 1), true);
+    assert_eq!(lines.selections, [range((0, 7), (0, 0))], "above, from the end of the first word");
+    lines.word_select(&classifier(), at(0, 3), false);
+    assert_eq!(lines.selections, [range((0, 0), (0, 3))], "WordOperations.word takes the word ending at the press");
+}
+
+fn a_triple_click_selects_the_line_and_its_drag_goes_on_by_lines() {
+    let mut lines = editor("a\nb\nc", "\n");
+    lines.line_select(at(1, 0), false);
+    assert_eq!(lines.selections, [range((1, 0), (2, 0))]);
+    lines.line_select(at(0, 0), true);
+    assert_eq!(lines.selections, [range((2, 0), (0, 0))]);
+    lines.line_select(at(2, 0), true);
+    assert_eq!(lines.selections, [range((1, 0), (2, 1))], "the last line to its end");
+}
+
+fn an_alt_double_click_drag_goes_on_by_words_on_the_cursor_added_last() {
+    let mut lines = editor("one two three", "\n");
+    lines.toggle_cursor(at(0, 5));
+    lines.last_cursor_word_select(&classifier(), at(0, 5));
+    assert_eq!(lines.selections, [Selection::caret(at(0, 0)), range((0, 4), (0, 7))]);
+    lines.last_cursor_word_select(&classifier(), at(0, 10));
+    assert_eq!(lines.selections, [Selection::caret(at(0, 0)), range((0, 4), (0, 13))]);
+}
+
+
+pub fn run(){a_double_click_selects_the_word_and_its_drag_goes_on_by_words();a_triple_click_selects_the_line_and_its_drag_goes_on_by_lines();an_alt_double_click_drag_goes_on_by_words_on_the_cursor_added_last();}

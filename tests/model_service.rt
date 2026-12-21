@@ -1,0 +1,137 @@
+use super::*;
+use crate::document_editor::Editor;
+use crate::editor_coords::Position;
+
+const BUDGET: usize = 8 * 1024 * 1024;
+const FILE: &str = "file:///w/a.txt";
+const FOUR_LINES: [&str; 4] = ["This is line one", "and this is line number two", "it is followed by #3", "and finished with the fourth."];
+
+fn editor(text: &str) -> Editor {
+    Editor::new(text, "\n", BUDGET).expect("editor")
+}
+
+fn lines(lines: &[&str]) -> Vec<String> {
+    lines.iter().map(|line| (*line).to_string()).collect()
+}
+
+fn assert_compute_edits(old: &[&str], new: &[&str]) {
+    let (old, new) = (lines(old), lines(new));
+    let Some(edit) = compute_edits(&old, &new, "\n") else { return assert_eq!(old, new) };
+    let text = old.join("\n");
+    let offset = |position: Position| old[..position.line].iter().map(|line| line.len() + 1).sum::<usize>() + old[position.line].chars().take(position.column).map(char::len_utf8).sum::<usize>();
+    let applied = format!("{}{}{}", &text[..offset(edit.start)], edit.text, &text[offset(edit.end)..]);
+    assert_eq!(applied, new.join("\n"));
+}
+
+fn compute_edits_of_the_same_lines_is_no_edit() {
+    assert!(compute_edits(&lines(&FOUR_LINES), &lines(&FOUR_LINES), "\n").is_none());
+}
+
+fn compute_edits_of_a_changed_first_line_replaces_that_line() {
+    let changed = ["This is line One", FOUR_LINES[1], FOUR_LINES[2], FOUR_LINES[3]];
+    let edit = compute_edits(&lines(&FOUR_LINES), &lines(&changed), "\n").unwrap();
+    assert_eq!((edit.start, edit.end, edit.text.as_str()), (Position::new(0, 0), Position::new(1, 0), "This is line One\n"));
+}
+
+fn compute_edits_of_a_changed_eol_is_no_edit() {
+    let joined = FOUR_LINES.join("\r\n");
+    assert!(joined.contains("\r\n"));
+    let new = lines(&joined.split("\r\n").collect::<Vec<_>>());
+    assert!(compute_edits(&lines(&FOUR_LINES), &new, "\n").is_none());
+}
+
+fn compute_edits_with_a_changed_eol_and_changed_lines_joins_them_with_the_new_eol() {
+    let changed = ["This is line One", FOUR_LINES[1], "It is followed by #3", FOUR_LINES[3]];
+    let edit = compute_edits(&lines(&FOUR_LINES), &lines(&changed), "\r\n").unwrap();
+    let text = ["This is line One", "and this is line number two", "It is followed by #3", ""].join("\r\n");
+    assert_eq!((edit.start, edit.end, edit.text.as_str()), (Position::new(0, 0), Position::new(3, 0), text.as_str()));
+}
+
+fn compute_edits_with_a_changed_eol_and_a_new_last_line_inserts_one_eol() {
+    let old = ["package main", "func foo() {", "}"];
+    let edit = compute_edits(&lines(&old), &lines(&["package main", "func foo() {", "}", ""]), "\r\n").unwrap();
+    assert_eq!((edit.start, edit.end, edit.text.as_str()), (Position::new(2, 1), Position::new(2, 1), "\r\n"));
+}
+
+fn compute_edits_turns_generated_text_1_into_another() {
+    assert_compute_edits(&["pram", "okctibad", "pjuwtemued", "knnnm", "u", ""], &["tcnr", "rxwlicro", "vnzy", "", "", "pjzcogzur", "ptmxyp", "dfyshia", "pee", "ygg"]);
+}
+
+fn compute_edits_inserts_in_the_middle_of_the_document() {
+    assert_compute_edits(&["line 1", "line 2", "line 3"], &["line 1", "line 2", "line 5", "line 3"]);
+}
+
+fn compute_edits_deletes_lines() {
+    assert_compute_edits(&["line 1", "line 2", "line 3"], &["line 1", "line 3"]);
+    assert_compute_edits(&["a", "b", "c"], &["a", "b"]);
+}
+
+fn compute_edits_inserts_replaces_and_deletes_lines() {
+    assert_compute_edits(&["line 1", "line 2", "line 3", "line 4", "line 5"], &["line 0", "line 1", "replace line 2", "line 3", "line 5"]);
+}
+
+fn a_reopened_file_with_the_same_text_keeps_its_undo_stack() {
+    let mut opened = editor("text");
+    apply_edit_marker(&mut opened);
+    assert_eq!(opened.document().lines(), &["text1".to_string()]);
+    let mut models = DisposedModels::default();
+    models.insert(FILE, opened);
+    let mut opened = editor("text1");
+    models.restore(FILE, &mut opened);
+    assert!(!opened.is_dirty());
+    assert!(opened.undo().is_some());
+    assert_eq!(opened.document().lines(), &["text".to_string()]);
+    assert!(opened.is_dirty());
+}
+
+fn a_reopened_file_with_the_same_text_keeps_its_version_id_and_alternative_version_id() {
+    let mut opened = editor("text");
+    apply_edit_marker(&mut opened);
+    let (version, alternative) = (opened.version(), opened.alternative_version());
+    let mut models = DisposedModels::default();
+    models.insert(FILE, opened);
+    let mut opened = editor("text1");
+    models.restore(FILE, &mut opened);
+    assert_eq!((opened.version(), opened.alternative_version()), (version, alternative));
+}
+
+fn a_reopened_file_with_other_text_starts_a_new_undo_stack() {
+    let mut opened = editor("text");
+    apply_edit_marker(&mut opened);
+    let mut models = DisposedModels::default();
+    models.insert(FILE, opened);
+    let mut opened = editor("text2");
+    models.restore(FILE, &mut opened);
+    assert!(opened.undo().is_none());
+    assert_eq!(opened.document().lines(), &["text2".to_string()]);
+    models.insert(FILE, opened);
+    let mut opened = editor("text1");
+    models.restore(FILE, &mut opened);
+    assert!(opened.undo().is_none());
+}
+
+fn restore_undo_stack_off_keeps_nothing() {
+    let mut opened = editor("text");
+    apply_edit_marker(&mut opened);
+    let mut models = DisposedModels { restore_undo: false, ..DisposedModels::default() };
+    models.insert(FILE, opened);
+    let mut opened = editor("text1");
+    models.restore(FILE, &mut opened);
+    assert!(opened.undo().is_none());
+}
+
+pub fn run() {
+    compute_edits_of_the_same_lines_is_no_edit();
+    compute_edits_of_a_changed_first_line_replaces_that_line();
+    compute_edits_of_a_changed_eol_is_no_edit();
+    compute_edits_with_a_changed_eol_and_changed_lines_joins_them_with_the_new_eol();
+    compute_edits_with_a_changed_eol_and_a_new_last_line_inserts_one_eol();
+    compute_edits_turns_generated_text_1_into_another();
+    compute_edits_inserts_in_the_middle_of_the_document();
+    compute_edits_deletes_lines();
+    compute_edits_inserts_replaces_and_deletes_lines();
+    a_reopened_file_with_the_same_text_keeps_its_undo_stack();
+    a_reopened_file_with_the_same_text_keeps_its_version_id_and_alternative_version_id();
+    a_reopened_file_with_other_text_starts_a_new_undo_stack();
+    restore_undo_stack_off_keeps_nothing();
+}

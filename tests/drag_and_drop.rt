@@ -1,0 +1,48 @@
+use super::*;
+use crate::document_editor::Editor;
+use crate::editor_coords::{Position, Selection};
+
+fn editor(text: &str) -> Editor {
+    Editor::new(text, "\n", 1 << 20).unwrap()
+}
+
+fn selection(anchor: (usize, usize), head: (usize, usize)) -> Selection {
+    Selection { anchor: Position::new(anchor.0, anchor.1), head: Position::new(head.0, head.1) }
+}
+
+fn drop_text(text: &str, dragged: ((usize, usize), (usize, usize)), target: (usize, usize), copy: bool) -> (String, Selection) {
+    let mut model = editor(text);
+    let dragged = selection(dragged.0, dragged.1);
+    model.set_selections(vec![dragged]);
+    model.drop_dragged_text(dragged, Position::new(target.0, target.1), copy);
+    (model.document().lines.join("\n"), model.selections[0])
+}
+
+pub fn run() {
+    a_drop_moves_the_text_and_selects_it_where_it_lands();
+    a_copy_drop_keeps_the_text_and_may_land_beside_it();
+    a_press_released_on_a_selection_collapses_it_there();
+}
+
+pub fn a_drop_moves_the_text_and_selects_it_where_it_lands() {
+    assert_eq!(drop_text("Port notes for", ((0, 5), (0, 10)), (0, 14), false), ("Port  fornotes".into(), selection((0, 9), (0, 14))));
+    assert_eq!(drop_text("Port notes for", ((0, 5), (0, 10)), (0, 0), false), ("notesPort  for".into(), selection((0, 0), (0, 5))));
+    assert_eq!(drop_text("ab cd\nxyz", ((0, 3), (0, 5)), (1, 1), false), ("ab \nxcdyz".into(), selection((1, 1), (1, 3))));
+    assert_eq!(drop_text("xyz\nab cd", ((1, 0), (1, 2)), (0, 3), false), ("xyzab\n cd".into(), selection((0, 3), (0, 5))));
+    assert_eq!(drop_text("ab\ncd\nef", ((0, 1), (1, 1)), (2, 2), false), ("ad\nefb\nc".into(), selection((1, 2), (2, 1))));
+}
+
+pub fn a_copy_drop_keeps_the_text_and_may_land_beside_it() {
+    assert_eq!(drop_text("ab cd", ((0, 3), (0, 5)), (0, 0), true), ("cdab cd".into(), selection((0, 0), (0, 2))));
+    assert_eq!(drop_text("ab cd", ((0, 3), (0, 5)), (0, 5), true), ("ab cdcd".into(), selection((0, 5), (0, 7))));
+}
+
+pub fn a_press_released_on_a_selection_collapses_it_there() {
+    let mut model = editor("ab cd");
+    model.set_selections(vec![selection((0, 0), (0, 2)), selection((0, 3), (0, 5))]);
+    assert_eq!(model.dragged_selection_at(Position::new(0, 4)), Some(selection((0, 3), (0, 5))));
+    model.release_press_on_selection(Position::new(0, 4), false);
+    assert_eq!(model.selections, [selection((0, 0), (0, 2)), selection((0, 4), (0, 4))]);
+    model.release_press_on_selection(Position::new(0, 5), true);
+    assert_eq!(model.selections, [selection((0, 0), (0, 5))]);
+}

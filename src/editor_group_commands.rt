@@ -1,0 +1,219 @@
+//! Open editors, MRU, preview, pinned tabs, and moves across an editor grid.
+use crate::editor_grid::{Direction, EditorGrid, SplitSizing};
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Tab {
+    pub uri: String,
+    pub pinned: bool,
+    pub preview: bool,
+}
+
+struct Group {
+    id: u32,
+    tabs: Vec<Tab>,
+    mru: Vec<usize>,
+}
+
+pub struct EditorGroups {
+    active: u32,
+    groups: Vec<Group>,
+    group_mru: Vec<u32>,
+    grid: EditorGrid,
+    next_id: u32,
+    pub close_empty: bool,
+    split: SplitSizing,
+}
+
+impl EditorGroups {
+    pub fn new() -> Self {
+        EditorGroups { active: 0, groups: vec![Group { id: 0, tabs: Vec::new(), mru: Vec::new() }], group_mru: Vec::new(), grid: EditorGrid::new(0, 1600., 1200.), next_id: 0, close_empty: false, split: SplitSizing::Distribute }
+    }
+
+    pub fn open(&mut self, uri: &str, preview: bool) -> usize { let index = self.pos(self.active); self.groups[index].open(uri, preview) }
+
+    pub fn pin(&mut self, index: usize) { let group = self.pos(self.active); self.groups[group].tabs[index].preview = false; }
+
+    pub fn stick(&mut self, index: usize) -> usize { let group = self.pos(self.active); self.groups[group].stick(index) }
+
+    pub fn unstick(&mut self, index: usize) -> usize { let group = self.pos(self.active); self.groups[group].unstick(index) }
+
+    pub fn close(&mut self, index: usize) { let group = self.pos(self.active); self.groups[group].close(index); }
+
+    pub fn close_others(&mut self) { let group = self.pos(self.active); self.groups[group].close_others(); }
+
+    pub fn move_editor(&mut self, from: usize, to: usize) { let group = self.pos(self.active); self.groups[group].move_tab(from, to); }
+
+    pub fn activate(&mut self, index: usize) { let group = self.pos(self.active); self.groups[group].activate(index); }
+
+    pub fn tabs(&self) -> &[Tab] { let group = self.pos(self.active); &self.groups[group].tabs }
+
+    pub fn active_uri(&self) -> Option<&str> {
+        let group = self.pos(self.active);
+        self.groups[group].mru.first().map(|index| self.groups[group].tabs[*index].uri.as_str())
+    }
+
+    pub fn group_ids_mru(&self) -> Vec<u32> { std::iter::once(self.active).chain(self.group_mru.iter().copied()).collect() }
+
+    pub fn grid_groups(&self) -> Vec<u32> { self.grid.groups() }
+
+    pub fn close_editors_in_other_groups(&mut self) {
+        let keep = self.active;
+        let ids: Vec<u32> = self.groups.iter().map(|group| group.id).filter(|id| *id != keep).collect();
+        for id in ids {
+            let group = self.pos(id);
+            let mut index = self.groups[group].tabs.len();
+            while index > 0 {
+                index -= 1;
+                if !self.groups[group].tabs[index].pinned { self.groups[group].close(index); }
+            }
+        }
+    }
+
+    pub fn move_active_to(&mut self, direction: Direction) -> Option<u32> {
+        let source = self.active;
+        if self.groups[self.pos(source)].tabs.is_empty() { return None; }
+        let target = match self.grid.neighbor(source, direction) {
+            Some(target) => target,
+            None => self.add_beside(source, direction),
+        };
+        if target == source { return Some(source); }
+        let tab = self.take_tab(source)?;
+        self.accept_moved(target, tab);
+        let removed = self.groups[self.pos(source)].tabs.is_empty() && self.close_empty && self.grid.groups().len() > 1;
+        if removed {
+            self.grid.remove_group(source, self.split);
+            self.groups.retain(|group| group.id != source);
+            self.group_mru.retain(|group| *group != source);
+            self.active = target;
+            self.group_mru.retain(|group| *group != target);
+        } else {
+            self.activate_group(target);
+        }
+        Some(target)
+    }
+
+    fn add_beside(&mut self, reference: u32, direction: Direction) -> u32 {
+        self.next_id += 1;
+        let id = self.next_id;
+        self.groups.push(Group { id, tabs: Vec::new(), mru: Vec::new() });
+        self.grid.add_group(reference, direction, id, self.split);
+        id
+    }
+
+    fn take_tab(&mut self, group: u32) -> Option<Tab> {
+        let index = self.pos(group);
+        let tab_index = *self.groups[index].mru.first()?;
+        let tab = self.groups[index].tabs[tab_index].clone();
+        self.groups[index].close(tab_index);
+        Some(tab)
+    }
+
+    fn accept_moved(&mut self, group: u32, tab: Tab) {
+        let index = self.pos(group);
+        if let Some(existing) = self.groups[index].tabs.iter().position(|open| open.uri == tab.uri) {
+            if tab.pinned { self.groups[index].stick(existing); } else { self.groups[index].activate(existing); }
+            return;
+        }
+        let at = self.groups[index].open_index(tab.pinned);
+        self.groups[index].shift_mru_for_insert(at);
+        self.groups[index].tabs.insert(at, tab);
+        self.groups[index].activate(at);
+    }
+
+    fn activate_group(&mut self, id: u32) {
+        if id == self.active { return; }
+        self.group_mru.retain(|group| *group != id);
+        self.group_mru.insert(0, self.active);
+        self.active = id;
+    }
+
+    fn pos(&self, id: u32) -> usize { self.groups.iter().position(|group| group.id == id).expect("group") }
+}
+
+impl Group {
+    fn open(&mut self, uri: &str, preview: bool) -> usize {
+        let replaced = self.tabs.iter().position(|tab| tab.preview).filter(|_| preview);
+        let index = if let Some(index) = replaced {
+            self.tabs[index] = Tab { uri: uri.to_owned(), pinned: false, preview: true };
+            self.mru.retain(|tab| *tab != index);
+            index
+        } else {
+            let index = self.open_index(false);
+            self.shift_mru_for_insert(index);
+            self.tabs.insert(index, Tab { uri: uri.to_owned(), pinned: false, preview });
+            index
+        };
+        self.activate(index);
+        index
+    }
+
+    fn open_index(&self, pinned: bool) -> usize {
+        let sticky = self.sticky_count();
+        let after = self.mru.first().map(|active| active + 1).unwrap_or(self.tabs.len());
+        if pinned { after.min(sticky) } else { after.max(sticky) }
+    }
+
+    fn sticky_count(&self) -> usize { self.tabs.iter().take_while(|tab| tab.pinned).count() }
+
+    fn activate(&mut self, index: usize) {
+        if index >= self.tabs.len() { return; }
+        self.mru.retain(|tab| *tab != index);
+        self.mru.insert(0, index);
+    }
+
+    fn close(&mut self, index: usize) {
+        if index >= self.tabs.len() { return; }
+        self.tabs.remove(index);
+        self.mru.retain(|tab| *tab != index);
+        for tab in &mut self.mru { if *tab > index { *tab -= 1; } }
+    }
+
+    fn close_others(&mut self) {
+        let Some(&active) = self.mru.first() else { return };
+        let doomed: Vec<usize> = (0..self.tabs.len()).filter(|index| *index != active && !self.tabs[*index].pinned).collect();
+        for index in doomed.into_iter().rev() { self.close(index); }
+    }
+
+    fn stick(&mut self, index: usize) -> usize {
+        if self.tabs[index].pinned { return index; }
+        let to = self.sticky_count();
+        self.move_tab(index, to);
+        self.tabs[to].pinned = true;
+        self.tabs[to].preview = false;
+        to
+    }
+
+    fn unstick(&mut self, index: usize) -> usize {
+        if !self.tabs[index].pinned { return index; }
+        let to = self.sticky_count() - 1;
+        self.move_tab(index, to);
+        self.tabs[to].pinned = false;
+        to
+    }
+
+    fn move_tab(&mut self, from: usize, to: usize) {
+        if self.tabs.is_empty() { return; }
+        let to = to.min(self.tabs.len() - 1);
+        if from == to { return; }
+        let sticky = to < self.sticky_count();
+        let mut tab = self.tabs.remove(from);
+        tab.pinned = sticky;
+        tab.preview = false;
+        self.tabs.insert(to, tab);
+        for index in &mut self.mru { *index = moved_index(*index, from, to); }
+    }
+
+    fn shift_mru_for_insert(&mut self, index: usize) {
+        for tab in &mut self.mru { if *tab >= index { *tab += 1; } }
+    }
+}
+
+fn moved_index(index: usize, from: usize, to: usize) -> usize {
+    if index == from { return to; }
+    let mut index = index;
+    if index > from { index -= 1; }
+    if index >= to { index += 1; }
+    index
+}
+
+pub fn copies_into_split(scheme: &str) -> bool { scheme != "webview-panel" && scheme != "search-editor" }

@@ -1,0 +1,296 @@
+//! format.ts, formattingEdit.ts and the minimal edits of editorWebWorker.ts: edits a formatter's answer becomes, without the extension host.
+use crate::diff::string_diff;
+use crate::editor_coords::{Position, Selection, text_between};
+use crate::content_change::ContentChange;
+
+const DIFF_LIMIT: usize = 100000;
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Formatter {
+    pub handle: u64,
+    pub extension_id: String,
+    pub display_name: String,
+    pub supports_ranges: bool,
+    pub whole_document: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FormatTarget {
+    File,
+    Selection,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SaveFormat {
+    Skip,
+    Document,
+    Ranges,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RawEdit {
+    pub start: Position,
+    pub end: Position,
+    pub text: String,
+    pub eol: Option<u64>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PreparedEdits {
+    pub edits: Vec<(Position, Position, String, bool)>,
+    pub eol: Option<u64>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FormattingOptions {
+    pub tab_size: usize,
+    pub indent_size: usize,
+    pub insert_spaces: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct OnTypeSupport {
+    pub handle: u64,
+    pub triggers: Vec<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct OnTypeRequest {
+    pub model_id: u64,
+    pub line: usize,
+    pub version_id: u64,
+}
+
+pub fn maybe_quotes(name: &str) -> String {
+    if name.contains(char::is_whitespace) { format!("'{name}'") } else { name.to_owned() }
+}
+
+pub fn formatting_options(tab_size: usize, indent_size: Option<usize>, insert_spaces: bool) -> FormattingOptions {
+    FormattingOptions { tab_size, indent_size: indent_size.unwrap_or(tab_size), insert_spaces }
+}
+
+pub fn document_end(lines: &[String]) -> Position {
+    match lines.last() {
+        Some(line) => Position::new(lines.len() - 1, line.chars().count()),
+        None => Position::new(0, 0),
+    }
+}
+
+pub fn merge_touching(mut ranges: Vec<(Position, Position)>) -> Vec<(Position, Position)> {
+    ranges.sort();
+    let mut merged: Vec<(Position, Position)> = Vec::new();
+    for range in ranges {
+        match merged.last_mut() {
+            Some(last) if range.0 <= last.1 => last.1 = last.1.max(range.1),
+            _ => merged.push(range),
+        }
+    }
+    merged
+}
+
+pub fn ranges_intersect(a: (Position, Position), b: (Position, Position)) -> bool {
+    a.0.max(b.0) <= a.1.min(b.1)
+}
+
+pub fn edits_intersect(a: &[(Position, Position)], b: &[(Position, Position)]) -> bool {
+    a.iter().any(|left| b.iter().any(|right| ranges_intersect(*left, *right)))
+}
+
+fn position_after(start: Position, text: &str, offset: usize) -> Position {
+    let mut position = start;
+    for character in text.chars().take(offset) {
+        if character == '\n' {
+            position = Position::new(position.line + 1, 0);
+        } else {
+            position.column += 1;
+        }
+    }
+    position
+}
+
+pub fn more_minimal_edits(lines: &[String], mut edits: Vec<(Position, Position, String)>) -> Vec<(Position, Position, String)> {
+    edits.sort_by_key(|edit| edit.0);
+    let mut joined: Vec<(Position, Position, String)> = Vec::new();
+    for edit in edits {
+        match joined.last_mut() {
+            Some(last) if last.1 == edit.0 => {
+                last.1 = edit.1;
+                last.2.push_str(&edit.2);
+            }
+            _ => joined.push(edit),
+        }
+    }
+    let mut result = Vec::new();
+    for (start, end, text) in joined {
+        if start == end && text.is_empty() {
+            continue;
+        }
+        let original = text_between(lines, start, end);
+        let text = text.replace("\r\n", "\n").replace('\r', "\n");
+        if original == text {
+            continue;
+        }
+        if text.chars().count().max(original.chars().count()) > DIFF_LIMIT {
+            result.push((start, end, text));
+            continue;
+        }
+        let modified: Vec<char> = text.chars().collect();
+        for (original_range, modified_range) in string_diff(&original, &text) {
+            let change_start = position_after(start, &original, original_range.start);
+            let change_end = position_after(start, &original, original_range.end);
+            result.push((change_start, change_end, modified[modified_range].iter().collect()));
+        }
+    }
+    result
+}
+
+pub fn prepare_edits(lines: &[String], lists: &[Vec<RawEdit>]) -> PreparedEdits {
+    let mut edits = Vec::new();
+    let mut eol = None;
+    for list in lists {
+        let mut raw = Vec::new();
+        for edit in list {
+            eol = edit.eol.or(eol);
+            raw.push((edit.start, edit.end, edit.text.clone()));
+        }
+        edits.extend(more_minimal_edits(lines, raw));
+    }
+    if edits.is_empty() && eol.is_none() {
+        return PreparedEdits { edits: Vec::new(), eol: None };
+    }
+    let whole = edits.len() == 1 && edits[0].0 == Position::new(0, 0) && edits[0].1 == document_end(lines);
+    PreparedEdits { edits: edits.into_iter().map(|(start, end, text)| (start, end, text, !whole)).collect(), eol }
+}
+
+pub fn document_formatters(mut document: Vec<Formatter>, range: Vec<Formatter>) -> Vec<Formatter> {
+    for formatter in range {
+        if !formatter.extension_id.is_empty() && document.iter().any(|known| known.extension_id.eq_ignore_ascii_case(&formatter.extension_id)) {
+            continue;
+        }
+        document.push(Formatter { whole_document: true, ..formatter });
+    }
+    document
+}
+
+pub fn analyze_formatter(formatters: &[Formatter], default_id: Option<&str>, language_name: &str, configured_extension_name: Option<&str>, target: FormatTarget) -> Result<Formatter, String> {
+    match default_id.filter(|id| !id.is_empty()) {
+        Some(id) => {
+            if let Some(formatter) = formatters.iter().find(|formatter| formatter.extension_id.eq_ignore_ascii_case(id)) {
+                return Ok(formatter.clone());
+            }
+            if let Some(name) = configured_extension_name {
+                return Err(match target {
+                    FormatTarget::File => format!("Extension '{name}' is configured as formatter but it cannot format '{language_name}'-files"),
+                    FormatTarget::Selection => format!("Extension '{name}' is configured as formatter but it can only format '{language_name}'-files as a whole, not selections or parts of it."),
+                });
+            }
+            Err(format!("Extension '{id}' is configured as formatter but not available. Select a different default formatter to continue."))
+        }
+        None if formatters.len() == 1 => Ok(formatters[0].clone()),
+        None => Err(format!("There are multiple formatters for '{}' files. One of them should be configured as default formatter.", maybe_quotes(language_name))),
+    }
+}
+
+pub fn selection_ranges(lines: &[String], selections: &[Selection]) -> Vec<(Position, Position)> {
+    selections.iter().map(|selection| match selection.is_empty() {
+        true => (Position::new(selection.head.line, 0), Position::new(selection.head.line, lines[selection.head.line].chars().count())),
+        false => (selection.start(), selection.end()),
+    }).collect()
+}
+
+pub fn modified_ranges(lines: &[String], changes: &[(usize, usize)]) -> Vec<(Position, Position)> {
+    changes.iter().map(|(start, end)| {
+        let end = if *end == 0 { *start } else { *end };
+        let len = lines.len().max(1);
+        let start_line = (*start).max(1).min(len) - 1;
+        let end_line = end.max(1).min(len) - 1;
+        (Position::new(start_line, 0), Position::new(end_line, lines[end_line].chars().count()))
+    }).collect()
+}
+
+pub fn format_on_save(auto_save: bool, enabled: bool, mode: &str, has_original: bool, modified_empty: bool) -> SaveFormat {
+    if auto_save || !enabled {
+        return SaveFormat::Skip;
+    }
+    match mode {
+        "modifications" | "modificationsIfAvailable" => match (has_original, mode, modified_empty) {
+            (false, "modificationsIfAvailable", _) => SaveFormat::Document,
+            (true, _, false) => SaveFormat::Ranges,
+            _ => SaveFormat::Skip,
+        },
+        _ => SaveFormat::Document,
+    }
+}
+
+pub fn on_type_trigger(enabled: bool, typed: &str, supports: &[OnTypeSupport], selection_count: usize, selection_empty: bool) -> Option<(u64, char)> {
+    if !enabled {
+        return None;
+    }
+    let last = typed.chars().next_back()?;
+    let support = supports.first()?;
+    let triggers: Vec<char> = support.triggers.iter().filter_map(|trigger| trigger.chars().next()).collect();
+    if !triggers.contains(&last) || selection_count > 1 || !selection_empty {
+        return None;
+    }
+    Some((support.handle, last))
+}
+
+pub fn on_type_content_changed(request: &mut Option<OnTypeRequest>, changes: &[ContentChange], version_id: u64) {
+    let cancel = request.as_ref().is_some_and(|on_type: &OnTypeRequest| changes.iter().any(|content| content.end_line <= on_type.line));
+    if request.is_none() {
+        return;
+    }
+    if cancel {
+        *request = None;
+        return;
+    }
+    if let Some(on_type) = request.as_mut() {
+        on_type.version_id = version_id;
+    }
+}
+
+pub fn edits_still_apply(seen_version: u64, seen_cursor: Option<Position>, version: u64, cursor: Option<Position>, close_still_current: bool) -> bool {
+    close_still_current && (seen_version, seen_cursor) == (version, cursor)
+}
+
+pub fn first_non_empty<T>(lists: &[Vec<T>]) -> Option<usize> {
+    lists.iter().position(|list| !list.is_empty())
+}
+
+pub fn merge_intersecting<F>(mut ranges: Vec<(Position, Position)>, mut lists: Vec<Vec<(Position, Position)>>, mut ask: F) -> Option<(Vec<(Position, Position)>, Vec<Vec<(Position, Position)>>)>
+where
+    F: FnMut((Position, Position)) -> Option<Vec<(Position, Position)>>,
+{
+    let mut i = 0;
+    while i < ranges.len() {
+        let mut j = i + 1;
+        let mut merged = false;
+        while j < ranges.len() {
+            if edits_intersect(&lists[i], &lists[j]) {
+                let union = (ranges[i].0.min(ranges[j].0), ranges[i].1.max(ranges[j].1));
+                let edits = ask(union)?;
+                ranges.remove(j);
+                ranges.remove(i);
+                ranges.push(union);
+                lists.remove(j);
+                lists.remove(i);
+                lists.push(edits);
+                merged = true;
+                break;
+            }
+            j += 1;
+        }
+        i = if merged { 0 } else { i + 1 };
+    }
+    Some((ranges, lists))
+}
+
+pub fn format_none_route(document_provider_count: usize) -> &'static str {
+    if document_provider_count > 1 {
+        "editor.action.formatDocument.multiple"
+    } else if document_provider_count == 1 {
+        "editor.action.formatDocument"
+    } else {
+        "install"
+    }
+}

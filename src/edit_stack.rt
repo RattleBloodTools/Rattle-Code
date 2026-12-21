@@ -1,0 +1,120 @@
+//! Single-model and multi-model undo elements. File, notebook, custom and merge elements stay on the workbench stack.
+use crate::editor_coords::{Position, Selection};
+
+pub const TYPING_LABEL: &str = "Typing";
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ModelResource {
+    pub key: String,
+    pub uri: String,
+    pub scheme: String,
+    pub path: String,
+}
+
+impl ModelResource {
+    pub fn new(key: String, scheme: &str, path: &str) -> Self {
+        ModelResource { key, uri: format!("{scheme}://{path}"), scheme: scheme.to_owned(), path: path.to_owned() }
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct AppliedEdit {
+    pub start: Position,
+    pub removed: String,
+    pub inserted: String,
+}
+
+#[derive(Clone, Debug)]
+pub struct SingleModelEditStackElement {
+    pub resource: ModelResource,
+    pub is_open: bool,
+    before_version_id: u32,
+    after_version_id: u32,
+    before_eol: &'static str,
+    after_eol: &'static str,
+    before_cursor_state: Vec<Selection>,
+    after_cursor_state: Vec<Selection>,
+    changes: Vec<AppliedEdit>,
+}
+
+impl SingleModelEditStackElement {
+    pub fn new(resource: ModelResource, alternative_version_id: u32, eol: &'static str, before_cursor_state: Vec<Selection>) -> Self {
+        SingleModelEditStackElement {
+            resource,
+            is_open: true,
+            before_version_id: alternative_version_id,
+            after_version_id: alternative_version_id,
+            before_eol: eol,
+            after_eol: eol,
+            after_cursor_state: before_cursor_state.clone(),
+            before_cursor_state,
+            changes: Vec::new(),
+        }
+    }
+
+    pub fn resource_key(&self) -> (String, String) {
+        (self.resource.key.clone(), self.resource.path.clone())
+    }
+
+    pub fn append(&mut self, changes: Vec<AppliedEdit>, after_eol: &'static str, after_version_id: u32, after_cursor_state: Vec<Selection>) {
+        self.changes.extend(changes);
+        self.after_eol = after_eol;
+        self.after_version_id = after_version_id;
+        self.after_cursor_state = after_cursor_state;
+    }
+
+    pub fn close(&mut self) {
+        self.is_open = false;
+    }
+
+    pub fn open(&mut self) {
+        self.is_open = true;
+    }
+
+    /// UTF-16 payload plus the fixed heap overhead editStack.ts counts for one element.
+    pub fn versions(&self) -> (u32, u32) {
+        (self.before_version_id, self.after_version_id)
+    }
+
+    pub fn eol(&self) -> (&'static str, &'static str) {
+        (self.before_eol, self.after_eol)
+    }
+
+    pub fn heap_size(&self) -> usize {
+        let selections = |selections: &[Selection]| 4 + 4 * 4 * selections.len();
+        let string = |text: &str| 4 + 2 * text.encode_utf16().count();
+        let changes: usize = self.changes.iter().map(|change| 4 + 4 + string(&change.removed) + string(&change.inserted)).sum();
+        4 + 4 + 1 + 1 + selections(&self.before_cursor_state) + selections(&self.after_cursor_state) + 4 + changes + 168
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct MultiModelEditStackElement {
+    pub is_open: bool,
+    pub elements: Vec<SingleModelEditStackElement>,
+}
+
+impl MultiModelEditStackElement {
+    pub fn new(elements: Vec<SingleModelEditStackElement>) -> Self {
+        MultiModelEditStackElement { is_open: true, elements }
+    }
+
+    pub fn close(&mut self) {
+        self.is_open = false;
+    }
+
+    pub fn resources(&self) -> Vec<(String, String)> {
+        self.elements.iter().map(SingleModelEditStackElement::resource_key).collect()
+    }
+
+    pub fn split(&self) -> Vec<((String, String), SingleModelEditStackElement)> {
+        self.elements.iter().map(|element| (element.resource_key(), element.clone())).collect()
+    }
+
+    pub fn append_target(&mut self, uri: &str) -> Option<&mut SingleModelEditStackElement> {
+        if !self.is_open {
+            return None;
+        }
+        self.elements.iter_mut().find(|element| element.resource.uri == uri)
+    }
+}
