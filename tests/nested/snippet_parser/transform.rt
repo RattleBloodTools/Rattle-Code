@@ -1,0 +1,43 @@
+
+mod tests {
+
+use super::*;
+
+    fn transform(text: &str) -> Transform {
+        let chars: Vec<char> = text.chars().collect();
+        let mut position = 0;
+        let transform = parse(&chars, &mut position).expect("parses");
+        assert_eq!(position, chars.len(), "consumed up to and with the closing brace");
+        transform
+    }
+
+    
+    fn format_strings_resolve_like_upstream() {
+        // snippetParser.test.ts `Parser, TM text`, `FormatString` and `Transform -> FormatString#resolve`.
+        assert_eq!(transform("(.*)/${1:/upcase}/}").resolve("foo"), "FOO");
+        assert_eq!(transform("(.*)/${1:/downcase}/}").resolve("FOO"), "foo");
+        assert_eq!(transform("(.*)/${1:/capitalize}/}").resolve("bar"), "Bar");
+        assert_eq!(transform("(.*)/${1:/pascalcase}/}").resolve("bar-foo"), "BarFoo");
+        assert_eq!(transform("(.*)/${1:/camelcase}/}").resolve("bar-foo"), "barFoo");
+        assert_eq!(transform("(.*)/${1:/kebabcase}/}").resolve("barFooBaz"), "bar-foo-baz");
+        assert_eq!(transform("(.*)/${1:/kebabcase}/}").resolve("XMLHttpRequest"), "xml-http-request");
+        assert_eq!(transform("(.*)/${1:/snakecase}/}").resolve("barFoo baz"), "bar_foo_baz");
+        assert_eq!(transform("(.*)/${1:+yes}/}").resolve("x"), "yes");
+        assert_eq!(transform("(.*)/${1:?yes:no}/}").resolve(""), "no");
+        assert_eq!(transform("(x)?/${1:-else}/}").resolve(""), "else");
+    }
+
+    
+    fn the_regex_replaces_the_first_match_or_every_one_with_g() {
+        assert_eq!(transform("a/b/}").resolve("aaa"), "baa");
+        assert_eq!(transform("a/b/g}").resolve("aaa"), "bbb");
+        assert_eq!(transform("A/b/gi}").resolve("aXa"), "bXb");
+        assert_eq!(transform(r"\//\\/g}").resolve("a/b"), r"a\b");
+        assert_eq!(transform(r"(.*)\..+$/$1/}").resolve("main.test.ts"), "main.test");
+        let chars: Vec<char> = "(/x/}".chars().collect();
+        assert_eq!(parse(&chars, &mut 0), None, "an invalid regex leaves the text as is");
+    }
+
+pub fn run(){format_strings_resolve_like_upstream();the_regex_replaces_the_first_match_or_every_one_with_g();}
+}
+pub fn run_checks(){tests::run();}

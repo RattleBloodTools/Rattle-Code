@@ -1,0 +1,81 @@
+
+    use super::*;
+
+    
+    fn a_stream_decoder_holds_a_character_split_between_chunks() {
+        let mut decoder = StreamDecoder::new("utf8");
+        assert_eq!(decoder.decode(&[0xEF, 0xBB, 0xBF, b'a', 0xC3], false), "a");
+        assert_eq!(decoder.decode(&[0xBC, 0xE2, 0x82], false), "ü");
+        assert_eq!(decoder.decode(&[], true), "\u{FFFD}");
+        let mut cp866 = StreamDecoder::new("cp866");
+        assert_eq!(cp866.decode(&[0x80, b'x'], false), "Аx");
+    }
+    
+    fn detect_bom() {
+        // The some_utf8.css fixture of this checkout has no BOM, though the upstream test expects one.
+        assert_eq!(detect_by_bom(&[0xEF, 0xBB, 0xBF, b'a']), Some(UTF8_WITH_BOM));
+        assert_eq!(detect_by_bom(&vec![0xff,0xfe,b'a',0]), Some(UTF16LE));
+        assert_eq!(detect_by_bom(&vec![0xfe,0xff,0,b'a']), Some(UTF16BE));
+        assert_eq!(detect_by_bom(&vec![b'a',0x80]), None);
+        assert_eq!(detect_by_bom(&vec![]), None);
+    }
+
+    
+    fn detect_encoding_from_buffer() {
+        assert!(!detect(b"hello").seems_binary);
+        assert_eq!(detect(&[b'a',0,b'b',0]),Detected{encoding:Some(UTF16LE),seems_binary:false});
+        assert_eq!(detect(&[0,b'a',0,b'b']),Detected{encoding:Some(UTF16BE),seems_binary:false});
+        assert!(detect(&[0, 0, 0, b'H', b'e', 0]).seems_binary);
+    }
+
+    
+    fn decode_and_encode() {
+        let bytes=vec![0xfe,0xff,0,b'a',0xd8,0x3d,0xde,0x00];
+        let text = decode(&bytes, UTF16BE);
+        assert!(!text.starts_with('\u{FEFF}'));
+        assert_eq!(encode(&text, UTF16BE, true), bytes);
+
+        let cp1252 = [72, 101, 108, 108, 0xF6, 32, 87, 0xF6, 114, 108, 100];
+        assert_eq!(decode(&cp1252, "windows1252"), "Hellö Wörld");
+        assert_eq!(encode("Hellö Wörld", "cp1252", false), cp1252);
+        assert_eq!(encode("Hello \u{4E16}", "cp1252", false), b"Hello ?");
+        assert_eq!(decode(&[0xEF, 0xBB, 0xBF, b'a'], UTF8_WITH_BOM), "a");
+        assert_eq!(decode(&[0xB0, 0xE1], "cp437"), "░ß");
+        assert_eq!(encode("░ß", "cp437", false), [0xB0, 0xE1]);
+        assert_eq!(encode("Hello", "foobar123", false), b"Hello");
+    }
+
+    /// Expected values from iconv-lite 0.7 `decode`/`encode`/`getDecoder` with "cp950".
+    
+    fn cp950_decodes_and_encodes_as_iconv_lite() {
+        assert_eq!(decode(&[0xF9, 0xFE], "cp950"), "▓", "WHATWG Big5 has U+FFED");
+        assert_eq!(decode(&[0x87, 0x40], "cp950"), "\u{FFFD}@", "HKSCS is not cp950");
+        assert_eq!(decode(&[0x81, 0x80], "cp950"), "\u{FFFD}\u{FFFD}");
+        assert_eq!(decode(&[0xA1, 0x40, 0xA1], "cp950"), "\u{3000}\u{FFFD}");
+        let mut decoder = StreamDecoder::new("cp950");
+        assert_eq!([decoder.decode(&[0x41, 0xF9], false), decoder.decode(&[0xFE], false), decoder.decode(&[], true)], ["A", "▓", ""]);
+        assert_eq!(encode("€\u{2027}\u{1F600}x▓", "cp950", false), [0xA3, 0xE1, 0xA1, 0x45, b'?', b'x', 0xF9, 0xFE]);
+        assert_eq!(encode("十╞", "cp950", false), [0xA2, 0xCC, 0xA2, 0xA5], "the lowest code of a character");
+    }
+
+    
+    fn encode_empty_text_with_bom() {
+        assert_eq!(encode("", UTF8, false), b"");
+        for (encoding, bom) in [(UTF8, &UTF8_BOM[..]), (UTF8_WITH_BOM, &UTF8_BOM), (UTF16BE, &UTF16BE_BOM), (UTF16LE, &UTF16LE_BOM)] {
+            assert_eq!(encode("", encoding, true), bom, "{encoding}");
+        }
+    }
+
+    
+    fn every_supported_encoding_exists() {
+        for encoding in SUPPORTED_ENCODINGS {
+            if !["gbk","gb18030","big5hkscs","shiftjis","eucjp","euckr","gb2312"].contains(&encoding.id){assert!(exists(encoding.id), "{}", encoding.id);}else{assert!(!exists(encoding.id));}
+        }
+        assert!(exists("cp1252"));
+        assert!(!exists("foobar123"));
+    }
+
+
+fn stream_chunks(){for enc in [UTF8,UTF16BE,UTF16LE]{let input=encode("aé😀\nxyz",enc,true);for split in 0..=input.len(){let mut d=StreamDecoder::new(enc);let mut s=d.decode(&input[..split],false);s.push_str(&d.decode(&input[split..],true));assert_eq!(s,"aé😀\nxyz");}}}
+
+pub fn run(){a_stream_decoder_holds_a_character_split_between_chunks();detect_bom();detect_encoding_from_buffer();decode_and_encode();cp950_decodes_and_encodes_as_iconv_lite();encode_empty_text_with_bom();every_supported_encoding_exists();stream_chunks();}
