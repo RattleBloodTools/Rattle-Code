@@ -1,0 +1,6 @@
+/build/
+/results/
+/.local/
+/.toolchain/
+*.log
+*.tmp
