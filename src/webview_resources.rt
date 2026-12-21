@@ -1,0 +1,173 @@
+use std::path::{Path,PathBuf};
+use crate::file_service::Resource;
+const RESOURCE_AUTHORITY:&str="vscode-resource.vscode-cdn.net";
+fn query_escape(value: &str) -> String {
+    let mut out = String::new();
+    for byte in value.bytes() {
+        match byte {
+            b'a'..=b'z' | b'A'..=b'Z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'*' => out.push(byte as char),
+            _ => out.push_str(&format!("%{byte:02X}")),
+        }
+    }
+    out
+}
+
+/// The lowercase host and the percent-decoded path and query of an `https` URL, as NSURL's `host`, `path` and `query`
+/// give them to macos.rs.
+
+pub fn https_url_parts(url: &str) -> Option<(String, String, String)> {
+    let rest = url.strip_prefix("https://")?;
+    let rest = rest.split_once('#').map_or(rest, |(rest, _)| rest);
+    let (host, target) = rest.find(['/', '?']).map_or((rest, ""), |index| rest.split_at(index));
+    let (path, query) = target.split_once('?').unwrap_or((target, ""));
+    let path = if path.is_empty() { "/" } else { path };
+    Some((host.to_ascii_lowercase(), crate::uri::percent_decode(path), crate::uri::percent_decode(query)))
+}
+
+/// The resource an `asWebviewUri` URL names, `https://{scheme}+{authority}.vscode-resource.vscode-cdn.net{path}`,
+/// with the authority as webview.ts `decodeAuthority` restores it.
+pub fn resource_uri(host: &str, decoded_path: &str, decoded_query: &str) -> Option<Resource> {
+    let authority = host.strip_suffix(RESOURCE_AUTHORITY)?.strip_suffix('.')?;
+    let (scheme, encoded_authority) = authority.split_once('+')?;
+    Some(Resource { scheme: scheme.to_owned(), authority: decode_authority(encoded_authority), path: decoded_path.to_owned(), query: decoded_query.to_owned() })
+}
+
+/// webview.ts `decodeAuthority`: each `-` and four hex digits is the character of that code.
+fn decode_authority(encoded: &str) -> String {
+    let mut decoded = String::new();
+    let mut rest = encoded;
+    while let Some(index) = rest.find('-') {
+        decoded.push_str(&rest[..index]);
+        let digits = rest.get(index + 1..index + 5).filter(|digits| digits.bytes().all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f')));
+        match digits.and_then(|digits| char::from_u32(u32::from_str_radix(digits, 16).ok()?)) {
+            Some(character) => {
+                decoded.push(character);
+                rest = &rest[index + 5..];
+            }
+            None => {
+                decoded.push('-');
+                rest = &rest[index + 1..];
+            }
+        }
+    }
+    decoded + rest
+}
+
+/// Local resource roots of folders on the disk.
+pub fn file_roots(paths: &[PathBuf]) -> Vec<Resource> {
+    let resource = |uri: crate::uri::Uri| Resource { scheme: uri.scheme, authority: uri.authority, path: uri.path, query: String::new() };
+    paths.iter().map(|path| resource(crate::uri::Uri::file(&path.to_string_lossy()))).collect()
+}
+
+/// resourceLoading.ts containment: the resource, without its query and `..` escapes, under a root of its scheme and
+/// authority; a `file` resource also as resolved. Extension file system providers have no realpath, so theirs is the
+/// lexical check only, and `vscode-remote` is denied without a remote connection.
+pub fn is_contained(resource: &Resource, roots: &[Resource]) -> bool {
+    is_contained_on(resource, roots, false)
+}
+
+/// The containment on Windows or elsewhere: `file` paths as `fsPath` gives them, compared ignoring case on Windows
+/// (uriIdentityService's `extUri` for a file system without `PathCaseSensitive`).
+fn is_contained_on(resource: &Resource, roots: &[Resource], windows: bool) -> bool {
+    let separators: &[char] = if windows { &['/', '\\'] } else { &['/'] };
+    let fs_path = |resource: &Resource| match resource.scheme.as_str() {
+        "file" => crate::uri::fs_path_on(&resource.scheme, &resource.authority, &resource.path, windows),
+        _ => resource.path.clone(),
+    };
+    let comparable = |path: &str| if windows && resource.scheme == "file" { path.to_lowercase() } else { path.to_owned() };
+    let path = fs_path(resource);
+    if resource.scheme == "vscode-remote" || path.split(separators).any(|segment| segment == "..") {
+        return false;
+    }
+    let under = |root: &str| {
+        let (path, root) = (comparable(&path), comparable(root));
+        let root = root.trim_end_matches(separators);
+        path == root || path.strip_prefix(root).is_some_and(|rest| rest.starts_with(separators))
+    };
+    let Some(root) = roots.iter().find(|root| root.scheme == resource.scheme && root.authority.eq_ignore_ascii_case(&resource.authority) && under(&fs_path(root))) else { return false };
+    if resource.scheme != "file" {
+        return true;
+    }
+    // The file service's read refuses the host (diskFileSystemProvider.ts), before canonicalize reaches it.
+    if !resource.authority.is_empty() || !root.authority.is_empty() || path.starts_with("//") || fs_path(root).starts_with("//") {
+        return false;
+    }
+    match (std::fs::canonicalize(&path), std::fs::canonicalize(fs_path(root))) {
+        (Ok(real), Ok(real_root)) => real.starts_with(real_root),
+        _ => false,
+    }
+}
+
+/// platform/webview/common/mimeTypes.ts `getWebviewContentMimeType`.
+pub fn mime_type(path: &Path) -> &'static str {
+    let extension = path.extension().and_then(|extension| extension.to_str()).map(str::to_ascii_lowercase).unwrap_or_default();
+    match extension.as_str() {
+        "svg" => "image/svg+xml",
+        "txt" => "text/plain",
+        "css" => "text/css",
+        "js" | "cjs" | "mjs" => "application/javascript",
+        "json" => "application/json",
+        "html" | "htm" => "text/html",
+        "xhtml" => "application/xhtml+xml",
+        "oft" | "otf" => "font/otf",
+        "xml" => "application/xml",
+        "wasm" => "application/wasm",
+        // base/common/mime.ts `mapExtToMediaMimes`.
+        "aac" => "audio/x-aac",
+        "avi" => "video/x-msvideo",
+        "avif" => "image/avif",
+        "bmp" => "image/bmp",
+        "flv" => "video/x-flv",
+        "gif" => "image/gif",
+        "ico" => "image/x-icon",
+        "jpe" | "jpeg" | "jpg" => "image/jpg",
+        "m1v" | "m2v" | "mpe" | "mpeg" | "mpg" => "video/mpeg",
+        "m2a" | "m3a" | "mp2" | "mp2a" | "mp3" | "mpga" => "audio/mpeg",
+        "mid" | "midi" => "audio/midi",
+        "mk3d" | "mks" | "mkv" => "video/x-matroska",
+        "mov" | "qt" => "video/quicktime",
+        "movie" => "video/x-sgi-movie",
+        "mp4" | "mp4v" | "mpg4" => "video/mp4",
+        "mp4a" => "audio/mp4",
+        "oga" | "ogg" | "spx" => "audio/ogg",
+        "opus" => "audio/opus",
+        "ogv" => "video/ogg",
+        "pdf" => "application/pdf",
+        "png" => "image/png",
+        "psd" => "image/vnd.adobe.photoshop",
+        "tga" => "image/x-tga",
+        "tif" | "tiff" => "image/tiff",
+        "ttf" => "font/ttf",
+        "wav" => "audio/x-wav",
+        "webm" => "video/webm",
+        "webp" => "image/webp",
+        "wma" => "audio/x-ms-wma",
+        "wmv" => "video/x-ms-wmv",
+        "woff" => "application/font-woff",
+        "woff2" => "font/woff2",
+        _ => "application/unknown",
+    }
+}
+
+pub fn resource_response(path: &str, bytes: Option<Vec<u8>>, range: Option<&str>) -> (u16, Vec<(&'static str, String)>, Vec<u8>) {
+    let Some(bytes) = bytes else { return (404, Vec::new(), Vec::new()) };
+    // service-worker.js answers with these headers; media elements ask for byte ranges.
+    let mut headers = vec![("Content-Type", mime_type(Path::new(path)).to_string()), ("Access-Control-Allow-Origin", "*".to_string()), ("Cache-Control", "no-cache".to_string())];
+    let Some((start, end)) = range.and_then(|range| byte_range(range, bytes.len() as u64)) else {
+        return (200, headers, bytes);
+    };
+    headers.push(("Content-Range", format!("bytes {start}-{end}/{}", bytes.len())));
+    headers.push(("Accept-Ranges", "bytes".to_string()));
+    (206, headers, bytes[start as usize..=end as usize].to_vec())
+}
+
+/// A `Range: bytes=start-end` header over `len` bytes, as the inclusive byte range to send.
+pub fn byte_range(header: &str, len: u64) -> Option<(u64, u64)> {
+    let (start, end) = header.strip_prefix("bytes=")?.split_once('-')?;
+    let start: u64 = start.trim().parse().ok()?;
+    let end = match end.trim() {
+        "" => len.checked_sub(1)?,
+        end => end.parse::<u64>().ok()?.min(len.checked_sub(1)?),
+    };
+    (start <= end).then_some((start, end))
+}

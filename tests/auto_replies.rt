@@ -1,0 +1,19 @@
+
+    use super::*;
+    use crate::json_value::parse_strict;
+
+    
+    fn a_split_match_replies_once_per_second() {
+        let mut responders = responders(&parse_strict(r#"{ "Terminate batch job (Y/N)": "Y\r", "ignored": null }"#).unwrap());
+        assert_eq!(responders.len(), 1);
+        let responder = &mut responders[0];
+        let start = Instant::now();
+        assert_eq!(responder.feed("^CTerminate batch", start), None);
+        assert_eq!(responder.feed(" job (Y/N)", start).as_deref(), Some("Y\r"));
+        assert_eq!(responder.feed("Terminate batch job (Y/N)", start + Duration::from_millis(500)), None);
+        assert_eq!(responder.feed("Terminate batch job (Y/N)", start + Duration::from_secs(2)).as_deref(), Some("Y\r"));
+    }
+
+pub fn run() {
+    a_split_match_replies_once_per_second();
+}

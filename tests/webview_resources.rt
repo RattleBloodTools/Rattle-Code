@@ -1,0 +1,52 @@
+use super::*;
+
+    fn maps_resource_urls_to_resources_inside_the_roots() {
+        let resource = |scheme: &str, authority: &str, path: &str| Resource { scheme: scheme.into(), authority: authority.into(), path: path.into(), query: String::new() };
+        assert_eq!(resource_uri("file+.vscode-resource.vscode-cdn.net", "/w/a b.png", ""), Some(resource("file", "", "/w/a b.png")));
+        // webview.ts `encodeAuthority` of `wsl+x` and of `my-host`.
+        assert_eq!(resource_uri("vscode-remote+wsl-002bx.vscode-resource.vscode-cdn.net", "/a", ""), Some(resource("vscode-remote", "wsl+x", "/a")));
+        assert_eq!(resource_uri("memfs+my-002dhost.vscode-resource.vscode-cdn.net", "/a.png", "v=1").map(|uri| (uri.authority, uri.query)), Some(("my-host".into(), "v=1".into())));
+        assert_eq!(resource_uri("example.com", "/a", ""), None);
+        let roots = [resource("file", "", "/nonexistent-root/media"), resource("memfs", "", "/media")];
+        assert!(!is_contained(&resource("file", "", "/nonexistent-root/media/a.png"), &roots));
+        assert!(!is_contained(&resource("file", "", "/nonexistent-root/mediaX/a.png"), &roots));
+        assert!(!is_contained(&resource("file", "", "/nonexistent-root/media/../secret"), &roots));
+        assert!(is_contained(&resource("memfs", "", "/media/a.png"), &roots));
+        assert!(!is_contained(&resource("memfs", "", "/nonexistent-root/media/a.png"), &roots), "a root holds only its own scheme");
+        assert!(!is_contained(&resource("memfs", "other", "/media/a.png"), &roots), "nor another authority");
+        assert!(!is_contained(&resource("vscode-remote", "wsl+x", "/media/a.png"), &[resource("vscode-remote", "wsl+x", "/media")]));
+        // On Windows: URI.file of `C:\w\media` keeps the drive's case, asWebviewUri's toString lowercases it.
+        let roots = [resource("file", "", "/C:/nonexistent-root/Media")];
+        assert!(!is_contained_on(&resource("file", "", "/c:/nonexistent-root/media/a.png"), &roots, true));
+        assert!(!is_contained_on(&resource("file", "", "/c:/nonexistent-root/media/a.png"), &roots, false));
+        assert!(!is_contained_on(&resource("file", "", "/c:/nonexistent-root/mediaX/a.png"), &roots, true));
+        assert!(!is_contained_on(&resource("file", "", "/c:/nonexistent-root/media/..\\secret"), &roots, true));
+        assert!(!is_contained_on(&resource("file", "", "//host/share/a.png"), &roots, true));
+    }
+
+    
+    fn splits_https_urls_as_nsurl_does() {
+        let parts = |url: &str| https_url_parts(url).map(|(host, path, query)| [host, path, query]);
+        assert_eq!(parts("https://File+.VSCODE-resource.vscode-cdn.net/c%3A/a%20b.png?v=%31#top"), Some(["file+.vscode-resource.vscode-cdn.net".into(), "/c:/a b.png".into(), "v=1".into()]));
+        assert_eq!(parts("https://x.vscode-webview.vscode-cdn.net?id=1"), Some(["x.vscode-webview.vscode-cdn.net".into(), "/".into(), "id=1".into()]));
+        // A wildcard filter matches this URL; its host is example.com.
+        assert_eq!(parts("https://example.com/.vscode-resource.vscode-cdn.net/a").map(|[host, ..]| host), Some("example.com".into()));
+        assert_eq!(parts("http://x.vscode-webview.vscode-cdn.net/"), None);
+    }
+
+    
+    fn answers_byte_ranges_and_mime_types() {
+        assert_eq!(byte_range("bytes=0-", 10), Some((0, 9)));
+        assert_eq!(byte_range("bytes=2-4", 10), Some((2, 4)));
+        assert_eq!(byte_range("bytes=2-40", 10), Some((2, 9)));
+        assert_eq!(byte_range("bytes=12-", 10), None);
+        assert_eq!(mime_type(Path::new("a.JS")), "application/javascript");
+        assert_eq!(mime_type(Path::new("a.png")), "image/png");
+        assert_eq!(mime_type(Path::new("a")), "application/unknown");
+    }
+
+
+
+fn real_file_roots(){let root=PathBuf::from("/tmp/rattle-webview-resource-checkpoint12");std::fs::create_dir_all(root.join("media")).unwrap();std::fs::write(root.join("media/file.txt"),"ok").unwrap();std::fs::write(root.join("secret.txt"),"secret").unwrap();let roots=file_roots(&[root.join("media")]);assert!(is_contained(&Resource::from_fs_path(&root.join("media/file.txt")),&roots));assert!(!is_contained(&Resource::from_fs_path(&root.join("secret.txt")),&roots));assert!(!is_contained(&Resource::from_fs_path(&root.join("media/../secret.txt")),&roots));std::fs::remove_dir_all(root).unwrap();}
+
+pub fn run(){maps_resource_urls_to_resources_inside_the_roots();splits_https_urls_as_nsurl_does();answers_byte_ranges_and_mime_types();real_file_roots();}
