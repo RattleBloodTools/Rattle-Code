@@ -1,0 +1,54 @@
+use super::{curl_proxy, pac_for_list, pac_for_rules};
+
+    /// proxy_config_unittest.cc `ParseProxyRules`.
+    pub fn rules_pick_the_list_of_the_scheme_or_the_socks_fallback() {
+        let pac = |url, rules| pac_for_rules(url, rules, "");
+        assert_eq!(pac("http://a.test/", "myproxy:80"), "PROXY myproxy:80");
+        assert_eq!(pac("https://a.test/", "myproxy"), "PROXY myproxy:80");
+        assert_eq!(pac("https://a.test/", "https://Secure.Proxy"), "HTTPS secure.proxy:443");
+        assert_eq!(pac("http://a.test/", "socks://s:1080"), "SOCKS5 s:1080");
+        assert_eq!(pac("http://a.test/", "a:1,socks4://b,direct://"), "PROXY a:1;SOCKS b:1080;DIRECT");
+        let per_scheme = "http=h1:80;https=h2:443;socks=s1";
+        assert_eq!(pac("http://a.test/", per_scheme), "PROXY h1:80");
+        assert_eq!(pac("https://a.test/", per_scheme), "PROXY h2:443");
+        assert_eq!(pac("ftp://a.test/", per_scheme), "SOCKS s1:1080");
+        assert_eq!(pac("https://a.test/", "http=h1:80"), "DIRECT");
+        assert_eq!(pac("http://a.test/", "http=h1:80;bare:3"), "PROXY h1:80");
+        assert_eq!(pac("http://a.test/", ""), "DIRECT");
+        assert_eq!(pac("http://a.test/", "myproxy:port"), "DIRECT");
+    }
+
+    /// proxy_bypass_rules_unittest.cc: `<local>`, wildcards, ports, schemes, CIDR blocks and the implicit rules.
+    pub fn bypass_rules_match_as_chromium() {
+        let direct = |url: &str, bypass: &str| pac_for_rules(url, "p:8080", bypass) == "DIRECT";
+        assert!(direct("http://intranet/", "<local>"));
+        assert!(!direct("http://intranet.corp/", "<local>"));
+        assert!(!direct("http://[::5]/", "<local>"));
+        assert!(direct("http://www.Example.com/", "*.example.com"));
+        assert!(direct("http://www.example.com/", ".example.com"));
+        assert!(!direct("http://example.com/", "*.example.com"));
+        assert!(direct("http://example.com/", "example.com"));
+        assert!(direct("http://10.1.2.3/", "10.*"));
+        assert!(direct("http://a.test:81/", "a.test:81") && !direct("http://a.test/", "a.test:81"));
+        assert!(direct("https://a.test/", "https://a.test") && !direct("http://a.test/", "https://a.test"));
+        assert!(direct("http://192.168.4.5/", "192.168.0.0/16") && !direct("http://192.169.0.1/", "192.168.0.0/16"));
+        assert!(direct("http://[fe80::1]/", "<local>"));
+        assert!(direct("http://localhost:3000/", "") && direct("http://127.0.0.2/", "") && direct("http://a.localhost/", ""));
+        assert!(!direct("http://localhost/", "<-loopback>"));
+        assert!(direct("http://a.test/", "a.test;b.test") && direct("http://b.test/", "a.test b.test"));
+    }
+
+    pub fn winhttp_lists_and_curl_proxies() {
+        assert_eq!(pac_for_list("p1:8080;p2"), "PROXY p1:8080;PROXY p2:80");
+        assert_eq!(pac_for_list(""), "DIRECT");
+        assert_eq!(curl_proxy("PROXY p1:8080"), "http://p1:8080");
+        assert_eq!(curl_proxy("SOCKS5 s:1080"), "socks5h://s:1080");
+        assert_eq!(curl_proxy("SOCKS s:1080"), "socks4://s:1080");
+        assert_eq!(curl_proxy("DIRECT"), "");
+    }
+
+pub fn run() {
+    rules_pick_the_list_of_the_scheme_or_the_socks_fallback();
+    bypass_rules_match_as_chromium();
+    winhttp_lists_and_curl_proxies();
+}

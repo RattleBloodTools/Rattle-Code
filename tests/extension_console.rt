@@ -1,0 +1,31 @@
+
+    use super::*;
+    use crate::json_value::parse_strict;
+
+    fn entry(args: Value) -> Value {
+        { let mut entry=Value::Object(crate::json_value::Map::new()); entry.set("type", Value::String("__$console".into())); entry.set("severity",Value::String("log".into())); entry.set("arguments",Value::String(args.to_string())); entry }
+    }
+
+    
+    fn formats_like_util_format() {
+        assert_eq!(format_console_entry(&entry(parse_strict(r#"["%s  %d passing", "\u001b[32m", 12, { "a": 1 }]"#).unwrap())), "\u{1b}[32m  12 passing {\"a\":1}");
+        assert_eq!(format_console_entry(&entry(parse_strict(r#"["100%% %c done %s", "color: blue"]"#).unwrap())), "100%  done %s");
+        assert_eq!(format_console_entry(&entry(parse_strict(r#"["%i of %d", 2.7, 2.7]"#).unwrap())), "2 of 2.7");
+        assert_eq!(format_console_entry(&entry(parse_strict(r#"[3, "x", null]"#).unwrap())), "3 x null");
+    }
+
+    
+    fn drops_the_stack_argument() {
+        assert_eq!(format_console_entry(&entry(parse_strict(r#"["boom", { "__$stack": "at x" }]"#).unwrap())), "boom");
+    }
+
+    
+    fn reports_unparsable_arguments() {
+        assert_eq!(format_console_entry(&parse_strict(r#"{ "arguments": "{" }"#).unwrap()), "Unable to log remote console arguments \"{\"");
+    }
+
+pub fn run() {
+    formats_like_util_format();
+    drops_the_stack_argument();
+    reports_unparsable_arguments();
+}

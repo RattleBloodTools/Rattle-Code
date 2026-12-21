@@ -1,0 +1,65 @@
+use super::*;
+
+
+fn round_trips_every_message_kind() {
+    let messages = [
+        Message::Request { req: 1, rpc_id: 9, method: "$test_latency".into(), args: vec![Arg::Json(crate::json_value::Value::from((42).clone()))], cancellable: false },
+        Message::Request {
+            req: 2,
+            rpc_id: 3,
+            method: "$x".into(),
+            args: vec![Arg::Undefined, Arg::Buffer(vec![1, 2]), Arg::JsonWithBuffers { json: crate::json_value::Value::Object(vec![("$$ref$$".to_owned(), crate::json_value::Value::from((0).clone()))].into_iter().collect()), buffers: vec![vec![7]] }],
+            cancellable: true,
+        },
+        Message::Acknowledged { req: 3 },
+        Message::Cancel { req: 4 },
+        Message::ReplyOk { req: 5, value: Reply::Empty },
+        Message::ReplyOk { req: 6, value: Reply::Buffer(vec![0, 255]) },
+        Message::ReplyOk { req: 7, value: Reply::Json(crate::json_value::Value::Object(vec![("a".to_owned(), crate::json_value::Value::Array(vec![crate::json_value::Value::from((1).clone()), crate::json_value::Value::from(("ż").clone())]))].into_iter().collect())) },
+        Message::ReplyOk { req: 8, value: Reply::JsonWithBuffers { json: crate::json_value::Value::Array(vec![crate::json_value::Value::Object(vec![("$$ref$$".to_owned(), crate::json_value::Value::from((0).clone()))].into_iter().collect())]), buffers: vec![vec![9, 9]] } },
+        Message::ReplyErr { req: 9, error: Some(crate::json_value::Value::Object(vec![("$isError".to_owned(), crate::json_value::Value::from((true).clone())), ("message".to_owned(), crate::json_value::Value::from(("boom").clone()))].into_iter().collect())) },
+        Message::ReplyErr { req: 10, error: None },
+    ];
+    for message in messages {
+        assert_eq!(decode(&encode(&message)).unwrap(), message);
+    }
+}
+
+/// Bytes produced by upstream's MessageIO for `$test_latency(42)` with req 1 on rpc id 9.
+fn matches_upstream_json_request_layout() {
+    let bytes = encode(&Message::Request { req: 1, rpc_id: 9, method: "$m".into(), args: vec![Arg::Json(crate::json_value::Value::from((42).clone()))], cancellable: false });
+    assert_eq!(bytes, [&[1u8, 0, 0, 0, 1, 9, 2][..], b"$m", &[0, 0, 0, 4], b"[42]"].concat());
+}
+
+/// `{ oldResource: undefined, newResource }` as `stringifyJsonWithBufferRefs` writes it.
+fn undefined_refs_become_missing_keys() {
+    let json = crate::json_value::Value::Object(vec![("oldResource".to_owned(), crate::json_value::Value::Object(vec![("$$ref$$".to_owned(), crate::json_value::Value::from((-1).clone()))].into_iter().collect())), ("newResource".to_owned(), crate::json_value::Value::Object(vec![("path".to_owned(), crate::json_value::Value::from(("/a").clone()))].into_iter().collect())), ("list".to_owned(), crate::json_value::Value::Array(vec![crate::json_value::Value::Object(vec![("$$ref$$".to_owned(), crate::json_value::Value::from((-1).clone()))].into_iter().collect()), crate::json_value::Value::Object(vec![("$$ref$$".to_owned(), crate::json_value::Value::from((0).clone()))].into_iter().collect())]))].into_iter().collect());
+    let message = Message::Request { req: 1, rpc_id: 2, method: "$m".into(), args: vec![Arg::JsonWithBuffers { json, buffers: vec![vec![1]] }], cancellable: false };
+    let Message::Request { args, .. } = decode(&encode(&message)).unwrap() else { panic!("request expected") };
+    assert_eq!(args[0], Arg::JsonWithBuffers { json: crate::json_value::Value::Object(vec![("newResource".to_owned(), crate::json_value::Value::Object(vec![("path".to_owned(), crate::json_value::Value::from(("/a").clone()))].into_iter().collect())), ("list".to_owned(), crate::json_value::Value::Array(vec![crate::json_value::Value::Null, crate::json_value::Value::Object(vec![("$$ref$$".to_owned(), crate::json_value::Value::from((0).clone()))].into_iter().collect())]))].into_iter().collect()), buffers: vec![vec![1]] });
+}
+
+fn an_undefined_argument_is_sent_as_undefined() {
+    assert_eq!(Arg::from_value(undefined()), Arg::Undefined);
+    assert_eq!(Arg::from_value(crate::json_value::Value::from((1).clone())), Arg::Json(crate::json_value::Value::from((1).clone())));
+}
+
+fn marked_buffers_become_buffer_arguments() {
+    assert_eq!(Arg::from_value(crate::json_value::Value::Object(vec![("$vsbuffer".to_owned(), crate::json_value::Value::from(("AQI=").clone()))].into_iter().collect())), Arg::Buffer(vec![1, 2]));
+    let marked = crate::json_value::Value::Object(vec![("$withBuffers".to_owned(), crate::json_value::Value::Object(vec![("items".to_owned(), crate::json_value::Value::Array(vec![crate::json_value::Value::Object(vec![("mime".to_owned(), crate::json_value::Value::from(("a").clone())), ("valueBytes".to_owned(), crate::json_value::Value::Object(vec![("$vsbuffer".to_owned(), crate::json_value::Value::from(("Aw==").clone()))].into_iter().collect()))].into_iter().collect())]))].into_iter().collect()))].into_iter().collect());
+    assert_eq!(Arg::from_value(marked), Arg::JsonWithBuffers { json: crate::json_value::Value::Object(vec![("items".to_owned(), crate::json_value::Value::Array(vec![crate::json_value::Value::Object(vec![("mime".to_owned(), crate::json_value::Value::from(("a").clone())), ("valueBytes".to_owned(), crate::json_value::Value::Object(vec![("$$ref$$".to_owned(), crate::json_value::Value::from((0).clone()))].into_iter().collect()))].into_iter().collect())]))].into_iter().collect()), buffers: vec![vec![3]] });
+    assert_eq!(Arg::from_value(crate::json_value::Value::Object(vec![("$withBuffers".to_owned(), crate::json_value::Value::Object(crate::json_value::Map::new()))].into_iter().collect())), Arg::JsonWithBuffers { json: crate::json_value::Value::Object(crate::json_value::Map::new()), buffers: Vec::new() });
+}
+
+pub fn run() {
+    assert_eq!(decode_base64("Zg=="),Some(vec![102]));
+    assert_eq!(decode_base64("Zh=="),None);
+    assert_eq!(decode_base64("Zg=A"),None);
+    assert!(decode(&[1,0,0,0,1,9,255]).is_err());
+    assert!(decode(&[255,0,0,0,1]).is_err());
+    round_trips_every_message_kind();
+    matches_upstream_json_request_layout();
+    undefined_refs_become_missing_keys();
+    an_undefined_argument_is_sent_as_undefined();
+    marked_buffers_become_buffer_arguments();
+}

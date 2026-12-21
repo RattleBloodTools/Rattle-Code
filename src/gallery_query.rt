@@ -1,0 +1,486 @@
+//! Gallery query bodies and compatible-version choice from exthost/src/stores/vscode.rs. No HTTP, signatures, or downloads.
+
+use crate::extension_validator::is_engine_valid;
+use crate::json_value::{Map, Value};
+
+pub const TAG: u8 = 1;
+pub const EXTENSION_ID: u8 = 4;
+pub const CATEGORY: u8 = 5;
+pub const EXTENSION_NAME: u8 = 7;
+pub const TARGET: u8 = 8;
+pub const FEATURED: u8 = 9;
+pub const SEARCH_TEXT: u8 = 10;
+pub const EXCLUDE_WITH_FLAGS: u8 = 12;
+
+pub const INCLUDE_VERSIONS: u32 = 0x1;
+pub const INCLUDE_FILES: u32 = 0x2;
+pub const INCLUDE_CATEGORY_AND_TAGS: u32 = 0x4;
+pub const INCLUDE_VERSION_PROPERTIES: u32 = 0x10;
+pub const EXCLUDE_NON_VALIDATED: u32 = 0x20;
+pub const INCLUDE_ASSET_URI: u32 = 0x80;
+pub const INCLUDE_STATISTICS: u32 = 0x100;
+pub const INCLUDE_LATEST_VERSION_ONLY: u32 = 0x200;
+pub const UNPUBLISHED: u32 = 0x1000;
+
+pub const UNDEFINED: &str = "undefined";
+pub const UNIVERSAL: &str = "universal";
+pub const UNKNOWN: &str = "unknown";
+pub const WEB: &str = "web";
+const WEB_EXTENSION_TAG: &str = "__web_extension";
+const VSIX: &str = "Microsoft.VisualStudio.Services.VSIXPackage";
+const MANIFEST: &str = "Microsoft.VisualStudio.Code.Manifest";
+const SIGNATURE: &str = "Microsoft.VisualStudio.Services.VsixSignature";
+const PUBLIC_KEY: &str = "Microsoft.VisualStudio.Services.PublicKey";
+const ENGINE: &str = "Microsoft.VisualStudio.Code.Engine";
+
+pub const SORT_NONE_OR_RELEVANCE: u8 = 0;
+pub const SORT_LAST_UPDATED: u8 = 1;
+pub const SORT_TITLE: u8 = 2;
+pub const SORT_PUBLISHER_NAME: u8 = 3;
+pub const SORT_INSTALL_COUNT: u8 = 4;
+pub const SORT_AVERAGE_RATING: u8 = 6;
+pub const SORT_PUBLISHED_DATE: u8 = 10;
+pub const SORT_WEIGHTED_RATING: u8 = 12;
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Query {
+    pub page_number: usize,
+    pub page_size: usize,
+    pub sort_by: u8,
+    pub sort_order: u8,
+    pub flags: u32,
+    pub criteria: Vec<(u8, Option<String>)>,
+}
+
+impl Query {
+    pub fn new(page_size: usize) -> Query {
+        Query { page_number: 1, page_size, sort_by: SORT_NONE_OR_RELEVANCE, sort_order: 0, flags: 0, criteria: Vec::new() }
+    }
+
+    pub fn with_filter(mut self, filter_type: u8, values: &[String]) -> Query {
+        if values.is_empty() {
+            self.criteria.push((filter_type, None));
+        }
+        self.criteria.extend(values.iter().map(|value| (filter_type, Some(value.clone()))));
+        self
+    }
+
+    pub fn body(&self) -> Value {
+        let mut criteria = Vec::new();
+        for (filter_type, value) in &self.criteria {
+            criteria.push(criterion(*filter_type, value.as_deref()));
+        }
+        criteria.push(criterion(TARGET, Some("Microsoft.VisualStudio.Code")));
+        criteria.push(criterion(EXCLUDE_WITH_FLAGS, Some(&UNPUBLISHED.to_string())));
+        let mut filter = Map::new();
+        filter.insert("criteria".into(), Value::Array(criteria));
+        filter.insert("pageNumber".into(), Value::from(self.page_number));
+        filter.insert("pageSize".into(), Value::from(self.page_size));
+        filter.insert("sortBy".into(), Value::from(self.sort_by));
+        filter.insert("sortOrder".into(), Value::from(self.sort_order));
+        let mut body = Map::new();
+        body.insert("filters".into(), Value::Array(vec![Value::Object(filter)]));
+        body.insert("assetTypes".into(), Value::Array(Vec::new()));
+        body.insert("flags".into(), Value::from(self.flags | EXCLUDE_NON_VALIDATED));
+        Value::Object(body)
+    }
+}
+
+fn criterion(filter_type: u8, value: Option<&str>) -> Value {
+    let mut map = Map::new();
+    map.insert("filterType".into(), Value::from(filter_type));
+    map.insert("value".into(), match value {
+        Some(value) => Value::from(value),
+        None => Value::Null,
+    });
+    Value::Object(map)
+}
+
+#[derive(Clone, Debug)]
+pub struct QueryOptions {
+    pub text: String,
+    pub page_size: Option<usize>,
+    pub page_number: usize,
+    pub sort_by: Option<u8>,
+    pub sort_order: Option<u8>,
+    pub include_pre_release: bool,
+}
+
+impl Default for QueryOptions {
+    fn default() -> QueryOptions {
+        QueryOptions { text: String::new(), page_size: None, page_number: 1, sort_by: None, sort_order: None, include_pre_release: false }
+    }
+}
+
+pub fn assemble_query(options: &QueryOptions) -> Query {
+    let mut query = Query::new(options.page_size.unwrap_or(50));
+    query.page_number = options.page_number.max(1);
+    let mut text = options.text.clone();
+    if text.is_empty() {
+        query.sort_by = SORT_INSTALL_COUNT;
+    } else {
+        let (rest, filters) = take_query_filters(&text);
+        for (filter_type, value) in filters {
+            let values = value.into_iter().collect::<Vec<_>>();
+            query = query.with_filter(filter_type, &values);
+        }
+        text = rest.trim().chars().take(200).collect();
+        if !text.is_empty() {
+            query = query.with_filter(SEARCH_TEXT, &[text]);
+        }
+        query.sort_by = SORT_NONE_OR_RELEVANCE;
+    }
+    if let Some(sort_by) = options.sort_by {
+        query.sort_by = sort_by;
+    }
+    if let Some(sort_order) = options.sort_order {
+        query.sort_order = sort_order;
+    }
+    query
+}
+
+pub fn take_query_filters(text: &str) -> (String, Vec<(u8, Option<String>)>) {
+    let mut filters = Vec::new();
+    let mut rest = Vec::new();
+    let mut words = text.split(' ').peekable();
+    while let Some(word) = words.next() {
+        let (filter_type, value) = if let Some(value) = word.strip_prefix("category:") {
+            (CATEGORY, value)
+        } else if let Some(value) = word.strip_prefix("tag:") {
+            (TAG, value)
+        } else if word == "featured" {
+            filters.push((FEATURED, None));
+            continue;
+        } else {
+            rest.push(word.to_owned());
+            continue;
+        };
+        let value = match value.strip_prefix("\"") {
+            Some(quoted) if quoted.ends_with('"') => quoted.trim_end_matches('"').to_owned(),
+            Some(quoted) => {
+                let mut value = quoted.to_owned();
+                for next in words.by_ref() {
+                    value.push(' ');
+                    value.push_str(next.trim_end_matches('"'));
+                    if next.ends_with('"') {
+                        break;
+                    }
+                }
+                value
+            }
+            None => value.to_owned(),
+        };
+        filters.push((filter_type, Some(value)));
+    }
+    (rest.join(" "), filters)
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum VersionKind {
+    Release,
+    Prerelease,
+    Latest,
+    Exact(String),
+}
+
+pub struct VersionCriteria {
+    pub target_platform: String,
+    pub compatible: bool,
+    pub version: VersionKind,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct Asset {
+    pub uri: String,
+    pub fallback_uri: String,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct GalleryExtension {
+    pub id: String,
+    pub uuid: String,
+    pub name: String,
+    pub version: String,
+    pub display_name: String,
+    pub publisher_id: String,
+    pub publisher: String,
+    pub publisher_display_name: String,
+    pub description: String,
+    pub install_count: f64,
+    pub rating: f64,
+    pub rating_count: f64,
+    pub categories: Vec<String>,
+    pub tags: Vec<String>,
+    pub release_date: String,
+    pub last_updated: String,
+    pub all_target_platforms: Vec<String>,
+    pub target_platform: String,
+    pub is_pre_release_version: bool,
+    pub has_pre_release_version: bool,
+    pub engine: String,
+    pub dependencies: Vec<String>,
+    pub extension_pack: Vec<String>,
+    pub localized_languages: Vec<String>,
+    pub download: Asset,
+    pub readme: Option<Asset>,
+    pub is_signed: bool,
+    pub public_key: Option<String>,
+    pub repository: Option<String>,
+    pub blocked: bool,
+    pub detail_link: String,
+    pub store: String,
+}
+
+#[derive(Clone, Debug)]
+pub struct Gallery {
+    pub url: String,
+    pub store_id: String,
+    pub product_version: String,
+    pub managed: bool,
+}
+
+impl Gallery {
+    pub fn to_extension(&self, raw: &Value, version: &Value, all_target_platforms: &[String]) -> GalleryExtension {
+        let latest = &raw["versions"][0];
+        let publisher = raw["publisher"]["publisherName"].as_str().unwrap_or("").to_string();
+        let name = raw["extensionName"].as_str().unwrap_or("").to_string();
+        let signature = version_asset(version, SIGNATURE);
+        let public_key = version["files"].as_array().and_then(|files| files.iter().find(|file| file["assetType"].as_str() == Some(PUBLIC_KEY))).and_then(|file| file["source"].as_str()).map(str::to_owned);
+        GalleryExtension {
+            id: format!("{publisher}.{name}").to_lowercase(),
+            uuid: raw["extensionId"].as_str().unwrap_or("").to_string(),
+            version: version["version"].as_str().unwrap_or("").to_string(),
+            display_name: raw["displayName"].as_str().unwrap_or("").to_string(),
+            publisher_id: raw["publisher"]["publisherId"].as_str().unwrap_or("").to_string(),
+            publisher_display_name: raw["publisher"]["displayName"].as_str().unwrap_or("").to_string(),
+            description: raw["shortDescription"].as_str().unwrap_or("").to_string(),
+            install_count: statistic(raw, "install"),
+            rating: statistic(raw, "averagerating"),
+            rating_count: statistic(raw, "ratingcount"),
+            categories: strings(&raw["categories"]),
+            tags: strings(&raw["tags"]),
+            release_date: raw["releaseDate"].as_str().unwrap_or("").to_string(),
+            last_updated: raw["lastUpdated"].as_str().unwrap_or("").to_string(),
+            all_target_platforms: all_target_platforms.to_vec(),
+            target_platform: target_platform_of(version),
+            is_pre_release_version: is_pre_release_version(version),
+            has_pre_release_version: is_pre_release_version(latest),
+            engine: property(version, ENGINE).unwrap_or("").to_string(),
+            dependencies: list_property(version, "Microsoft.VisualStudio.Code.ExtensionDependencies", true),
+            extension_pack: list_property(version, "Microsoft.VisualStudio.Code.ExtensionPack", true),
+            localized_languages: list_property(version, "Microsoft.VisualStudio.Code.LocalizedLanguages", false),
+            download: download_asset(version),
+            readme: version_asset(version, "Microsoft.VisualStudio.Services.Content.Details"),
+            is_signed: signature.is_some(),
+            public_key,
+            repository: repository(version),
+            blocked: raw.get("blocking").is_some_and(|blocking: &Value| !blocking.is_null()) || raw["flags"].as_str().is_some_and(|flags: &str| flags.split(',').any(|flag| flag.trim() == "blocked")) || is_blocked(version),
+            detail_link: self.item_url().map(|item_url| format!("{item_url}?itemName={publisher}.{name}")).unwrap_or_default(),
+            publisher: publisher.clone(),
+            name,
+            store: self.store_id.clone(),
+        }
+    }
+
+    fn item_url(&self) -> Option<String> {
+        self.url.strip_suffix("/gallery").map(|base| format!("{base}/item"))
+    }
+
+    pub fn valid_version(&self, versions: &mut [Value], criteria: &VersionCriteria, all_target_platforms: &[String]) -> Option<usize> {
+        sort_extension_versions(versions, &criteria.target_platform);
+        if criteria.compatible && is_not_web_extension_in_web_target_platform(all_target_platforms, &criteria.target_platform) {
+            return None;
+        }
+        for (index, version) in versions.iter().enumerate() {
+            if self.is_valid_version(version, criteria, all_target_platforms) {
+                return Some(index);
+            }
+            if let VersionKind::Exact(exact) = &criteria.version {
+                if version["version"].as_str() == Some(exact.as_str()) {
+                    return None;
+                }
+            }
+        }
+        if matches!(criteria.version, VersionKind::Exact(_)) || criteria.compatible {
+            return None;
+        }
+        versions.iter().position(|version| !is_blocked(version))
+    }
+
+    pub fn is_valid_version(&self, version: &Value, criteria: &VersionCriteria, all_target_platforms: &[String]) -> bool {
+        if is_blocked(version) {
+            return false;
+        }
+        if !is_version_kind(is_pre_release_version(version), version["version"].as_str().unwrap_or(""), &criteria.version) {
+            return false;
+        }
+        if !is_target_platform_compatible(&target_platform_of(version), all_target_platforms, &criteria.target_platform) {
+            return false;
+        }
+        if criteria.compatible {
+            let engine = property(version, ENGINE).unwrap_or("");
+            if engine.is_empty() || !is_engine_valid(engine, &self.product_version, None) {
+                return false;
+            }
+        }
+        true
+    }
+}
+
+pub fn is_extension_identifier(id: &str) -> bool {
+    let part = |part: &str| part.chars().next().is_some_and(|first: char| first.is_ascii_alphanumeric()) && part.chars().all(|character| character.is_ascii_alphanumeric() || character == '-');
+    id.split_once('.').is_some_and(|(publisher, name)| part(publisher) && part(name))
+}
+
+pub fn extension_key(extension: &GalleryExtension) -> String {
+    if extension.target_platform == UNDEFINED {
+        format!("{}-{}", extension.id, extension.version)
+    } else {
+        format!("{}-{}-{}", extension.id, extension.version, extension.target_platform)
+    }
+}
+
+pub fn property<'a>(version: &'a Value, key: &str) -> Option<&'a str> {
+    version["properties"].as_array()?.iter().find(|property| property["key"].as_str() == Some(key))?.get("value")?.as_str()
+}
+
+pub fn is_pre_release_version(version: &Value) -> bool {
+    property(version, "Microsoft.VisualStudio.Code.PreRelease") == Some("true")
+}
+
+pub fn is_blocked(version: &Value) -> bool {
+    version.get("blocking").is_some_and(|blocking: &Value| !blocking.is_null()) || version["flags"].as_str().is_some_and(|flags: &str| flags.split(',').any(|flag| flag.trim().eq_ignore_ascii_case("blocked")))
+}
+
+fn is_version_kind(is_pre_release: bool, version: &str, kind: &VersionKind) -> bool {
+    match kind {
+        VersionKind::Exact(exact) => version == exact,
+        VersionKind::Release => !is_pre_release,
+        VersionKind::Prerelease => is_pre_release,
+        VersionKind::Latest => true,
+    }
+}
+
+pub fn to_target_platform(platform: &str) -> String {
+    const KNOWN: [&str; 14] = ["win32-x64", "win32-arm64", "linux-x64", "linux-arm64", "linux-armhf", "alpine-x64", "alpine-arm64", "darwin-x64", "darwin-arm64", "web", "universal", "undefined", "unknown", "win32-ia32"];
+    KNOWN.into_iter().find(|known| *known == platform).unwrap_or(UNKNOWN).to_string()
+}
+
+pub fn target_platform_of(version: &Value) -> String {
+    match version["targetPlatform"].as_str() {
+        Some(platform) if !platform.is_empty() => to_target_platform(platform),
+        _ => UNDEFINED.to_string(),
+    }
+}
+
+pub fn all_target_platforms(raw: &Value) -> Vec<String> {
+    let mut platforms = Vec::new();
+    if let Some(versions) = raw["versions"].as_array() {
+        for version in versions {
+            let platform = target_platform_of(version);
+            if !platforms.contains(&platform) {
+                platforms.push(platform);
+            }
+        }
+    }
+    let is_web_extension = raw["tags"].as_array().is_some_and(|tags: &Vec<Value>| tags.iter().any(|tag| tag.as_str() == Some(WEB_EXTENSION_TAG)));
+    platforms.retain(|platform| platform != WEB);
+    if is_web_extension {
+        platforms.push(WEB.to_string());
+    }
+    platforms
+}
+
+fn is_not_web_extension_in_web_target_platform(all_target_platforms: &[String], product_target_platform: &str) -> bool {
+    product_target_platform == WEB && !all_target_platforms.iter().any(|platform| platform == WEB)
+}
+
+pub fn is_target_platform_compatible(extension_target_platform: &str, all_target_platforms: &[String], product_target_platform: &str) -> bool {
+    if is_not_web_extension_in_web_target_platform(all_target_platforms, product_target_platform) {
+        return false;
+    }
+    match extension_target_platform {
+        UNDEFINED | UNIVERSAL => true,
+        UNKNOWN => false,
+        platform => platform == product_target_platform,
+    }
+}
+
+pub fn sort_extension_versions(versions: &mut [Value], preferred_target_platform: &str) {
+    for index in 1..versions.len() {
+        if versions[index]["version"].as_str() != versions[index - 1]["version"].as_str() || target_platform_of(&versions[index]) != preferred_target_platform {
+            continue;
+        }
+        let version = versions[index]["version"].as_str().unwrap_or("").to_string();
+        let mut insertion = index;
+        while insertion > 0 && versions[insertion - 1]["version"].as_str() == Some(version.as_str()) {
+            insertion -= 1;
+        }
+        versions[insertion..=index].rotate_right(1);
+    }
+}
+
+pub fn filter_latest_extension_versions_for_target_platform(versions: &[Value], target_platform: &str, all_target_platforms: &[String]) -> Vec<Value> {
+    let mut latest = Vec::new();
+    let mut pre_release_index: Option<usize> = None;
+    let mut release_index: Option<usize> = None;
+    for version in versions {
+        let platform = target_platform_of(version);
+        if !is_target_platform_compatible(&platform, all_target_platforms, target_platform) {
+            latest.push(version.clone());
+            continue;
+        }
+        let pre_release = is_pre_release_version(version);
+        let slot = if pre_release { pre_release_index } else { release_index };
+        match slot {
+            None => {
+                if pre_release { pre_release_index = Some(latest.len()); } else { release_index = Some(latest.len()); }
+                latest.push(version.clone());
+            }
+            Some(index) if platform == target_platform && latest[index]["version"].as_str() == version["version"].as_str() => latest[index] = version.clone(),
+            Some(_) => {}
+        }
+    }
+    latest
+}
+
+fn version_asset(version: &Value, asset_type: &str) -> Option<Asset> {
+    version["files"].as_array()?.iter().find(|file| file["assetType"].as_str() == Some(asset_type))?;
+    let suffix = version["targetPlatform"].as_str().filter(|platform: &&str| !platform.is_empty()).map(|platform| format!("?targetPlatform={platform}")).unwrap_or_default();
+    Some(Asset {
+        uri: format!("{}/{asset_type}{suffix}", version["assetUri"].as_str().unwrap_or("")),
+        fallback_uri: format!("{}/{asset_type}{suffix}", version["fallbackAssetUri"].as_str().unwrap_or("")),
+    })
+}
+
+fn download_asset(version: &Value) -> Asset {
+    let fallback = version["fallbackAssetUri"].as_str().unwrap_or("");
+    let platform = version["targetPlatform"].as_str().filter(|platform: &&str| !platform.is_empty());
+    let redirect = match platform {
+        Some(platform) => format!("&targetPlatform={platform}"),
+        None => String::new(),
+    };
+    let plain = match platform {
+        Some(platform) => format!("?targetPlatform={platform}"),
+        None => String::new(),
+    };
+    Asset { uri: format!("{fallback}/{VSIX}?redirect=true{redirect}"), fallback_uri: format!("{fallback}/{VSIX}{plain}") }
+}
+
+fn repository(version: &Value) -> Option<String> {
+    let value = property(version, "Microsoft.VisualStudio.Services.Links.Source")?;
+    let is_git = (value.starts_with("git") || value.starts_with("ssh") || value.starts_with("http")) && value.contains(".git");
+    is_git.then(|| value.to_owned())
+}
+
+fn list_property(version: &Value, key: &str, lowercase: bool) -> Vec<String> {
+    property(version, key).filter(|value: &&str| !value.is_empty()).map(|value| value.split(',').map(|item| if lowercase { item.to_lowercase() } else { item.to_owned() }).collect()).unwrap_or_default()
+}
+
+fn statistic(raw: &Value, name: &str) -> f64 {
+    raw["statistics"].as_array().and_then(|statistics| statistics.iter().find(|statistic| statistic["statisticName"].as_str() == Some(name))).and_then(|statistic| statistic["value"].as_f64()).unwrap_or(0.0)
+}
+
+fn strings(value: &Value) -> Vec<String> {
+    value.as_array().map(|items| items.iter().filter_map(|item| item.as_str().map(str::to_owned)).collect()).unwrap_or_default()
+}

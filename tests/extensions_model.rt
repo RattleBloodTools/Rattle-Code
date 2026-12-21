@@ -1,0 +1,203 @@
+//! extensionQuery.test.ts and the local query cases of extensionsViews.test.ts.
+
+
+
+
+use super::*;
+
+
+fn parse() {
+    let cases = [
+        ("", "", ""),
+        ("hello", "hello", ""),
+        ("   hello world ", "hello world", ""),
+        ("@sort", "@sort", ""),
+        ("@sort:", "@sort:", ""),
+        ("  @sort:  ", "@sort:", ""),
+        ("@sort:installs", "", "installs"),
+        ("   @sort:installs   ", "", "installs"),
+        ("@sort:installs-", "", "installs"),
+        ("@sort:installs-foo", "", "installs"),
+        ("vs @sort:installs", "vs", "installs"),
+        ("vs @sort:installs code", "vs  code", "installs"),
+        ("@sort:installs @sort:ratings", "", "ratings"),
+    ];
+    for (input, value, sort_by) in cases {
+        assert_eq!(Query::parse(input), Query::new(value, sort_by), "{input:?}");
+    }
+}
+
+
+fn to_string() {
+    assert_eq!(Query::new("hello", "").to_string(), "hello");
+    assert_eq!(Query::new("  hello    ", "").to_string(), "hello");
+    assert_eq!(Query::new("", "installs").to_string(), "@sort:installs");
+    assert_eq!(Query::new("  hello      ", "installs").to_string(), "hello @sort:installs");
+}
+
+
+fn query_types() {
+    assert!(is_built_in_extensions_query("@builtin"));
+    for query in ["@installed", "@enabled", "@disabled", "@outdated", "@updates", "@sort:name", "@sort:updateDate", "@installed searchText", "@enabled searchText", "@disabled searchText", "@outdated searchText", "@updates searchText"] {
+        assert!(is_local_extensions_query(query, ""), "{query}");
+    }
+    for query in ["@agentPlugins @installed", "@agentPlugins @installed searchText", "@mcp @installed", "@mcp @installed searchText"] {
+        assert!(!is_local_extensions_query(query, ""), "{query}");
+    }
+}
+
+fn local(name: &str, manifest: Value, builtin: bool, installed: u64, running: bool) -> Extension {
+    let mut description = Value::Object(vec![("name".to_owned(),Value::from((name).clone())),("publisher".to_owned(),Value::String("pub".to_owned())),("version".to_owned(),Value::String("1.0.0".to_owned())),("isBuiltin".to_owned(),Value::from((builtin).clone())),("__metadata".to_owned(),Value::Object(vec![("installedTimestamp".to_owned(),Value::from((installed).clone()))].into_iter().collect()))].into_iter().collect());
+    for (key, value) in manifest.as_object().unwrap() {
+        description[key.as_str()] = value.clone();
+    }
+    let local = ScannedExtension { id: format!("pub.{name}"), location: Default::default(), description: description.into() };
+    let enablement = if running { EnablementState::EnabledGlobally } else { EnablementState::DisabledGlobally };
+    Extension { local: Some(local), gallery: None, state: ExtensionState::Installed, enablement, running, restart_required: false }
+}
+
+const NOW: u64 = 1_000_000_000_000;
+
+/// The installed extensions of extensionsViews.test.ts.
+fn fixture() -> Vec<Extension> {
+    vec![
+        local("first-enabled-extension", Value::Object(vec![("categories".to_owned(),Value::Array(vec![Value::String("Themes".to_owned()),Value::String("random".to_owned())]))].into_iter().collect()), false, 123456, true),
+        local("second-enabled-extension", Value::Object(vec![("categories".to_owned(),Value::Array(vec![Value::String("Programming languages".to_owned())]))].into_iter().collect()), false, NOW, true),
+        local("random-enabled-extension", Value::Object(vec![("categories".to_owned(),Value::Array(vec![Value::String("random".to_owned())]))].into_iter().collect()), false, 345678, true),
+        local("first-disabled-extension", Value::Object(vec![("categories".to_owned(),Value::Array(vec![Value::String("themes".to_owned())]))].into_iter().collect()), false, 234567, false),
+        local("second-disabled-extension", Value::Object(vec![("categories".to_owned(),Value::Array(vec![Value::String("programming languages".to_owned())])),("__metadata".to_owned(),Value::Object(vec![("installedTimestamp".to_owned(),Value::from((NOW - 50000).clone())),("updated".to_owned(),Value::from((true).clone()))].into_iter().collect()))].into_iter().collect()), false, 0, false),
+        local("my-theme", Value::Object(vec![("categories".to_owned(),Value::Array(vec![Value::String("Themes".to_owned())])),("contributes".to_owned(),Value::Object(vec![("themes".to_owned(),Value::Array(vec![Value::String("my-theme".to_owned())]))].into_iter().collect()))].into_iter().collect()), true, 222, true),
+        local("my-lang", Value::Object(vec![("categories".to_owned(),Value::Array(vec![Value::String("Programming Languages".to_owned())])),("contributes".to_owned(),Value::Object(vec![("grammars".to_owned(),Value::Array(vec![Value::Object(vec![("language".to_owned(),Value::String("my-language".to_owned()))].into_iter().collect())]))].into_iter().collect()))].into_iter().collect()), true, 666666, true),
+    ]
+}
+
+fn names(query: &str) -> Vec<String> {
+    let extensions = fixture();
+    let query = Query::parse(query);
+    filter_local(&extensions, &query, SortBy::parse(&query.sort_by), NOW, None).iter().map(|extension| extension.name().to_owned()).collect()
+}
+
+
+fn installed_query_results() {
+    assert_eq!(names("@installed"), ["first-enabled-extension", "random-enabled-extension", "second-enabled-extension", "first-disabled-extension", "second-disabled-extension"]);
+    assert_eq!(names("@installed first"), ["first-enabled-extension", "first-disabled-extension"]);
+    assert_eq!(names("@disabled"), ["first-disabled-extension", "second-disabled-extension"]);
+    assert_eq!(names("@enabled"), ["first-enabled-extension", "random-enabled-extension", "second-enabled-extension"]);
+    assert_eq!(names("@builtin category:themes"), ["my-theme"]);
+    assert_eq!(names("@builtin category:\"programming languages\""), ["my-lang"]);
+    assert_eq!(names("@builtin"), ["my-lang", "my-theme"]);
+    assert_eq!(names("@builtin my-theme"), ["my-theme"]);
+}
+
+
+fn installed_query_with_category() {
+    assert_eq!(names("@installed category:themes"), ["first-enabled-extension", "first-disabled-extension"]);
+    assert_eq!(names("@installed category:\"themes\""), ["first-enabled-extension", "first-disabled-extension"]);
+    assert_eq!(names("@installed category:\"programming languages\""), ["second-enabled-extension", "second-disabled-extension"]);
+    assert_eq!(names("@installed category:themes category:random"), ["first-enabled-extension", "random-enabled-extension", "first-disabled-extension"]);
+    assert_eq!(names("@enabled category:themes"), ["first-enabled-extension"]);
+    assert_eq!(names("@enabled category:\"programming languages\""), ["second-enabled-extension"]);
+    assert_eq!(names("@disabled category:themes"), ["first-disabled-extension"]);
+    assert_eq!(names("@disabled category:\"programming languages\""), ["second-disabled-extension"]);
+}
+
+
+fn local_query_with_sorting_order() {
+    assert_eq!(names("@recentlyUpdated"), ["second-disabled-extension"]);
+    assert_eq!(names("@installed @sort:updateDate"), ["second-enabled-extension", "second-disabled-extension", "random-enabled-extension", "first-disabled-extension", "first-enabled-extension"]);
+}
+
+
+fn contribute_lists_extensions_with_the_feature() {
+    assert_eq!(names("@contribute:themes"), ["my-theme"]);
+    assert!(names("@contribute:unknown").is_empty());
+}
+
+
+fn workspace_unsupported_lists_the_virtual_workspace_support_in_a_virtual_workspace() {
+    let extensions = [
+        local("git", Value::Object(vec![("capabilities".to_owned(),Value::Object(vec![("virtualWorkspaces".to_owned(),Value::from((false).clone()))].into_iter().collect()))].into_iter().collect()), true, 0, false),
+        local("search", Value::Object(vec![("capabilities".to_owned(),Value::Object(vec![("virtualWorkspaces".to_owned(),Value::Object(vec![("supported".to_owned(),Value::String("limited".to_owned()))].into_iter().collect()))].into_iter().collect()))].into_iter().collect()), false, 0, true),
+        local("theme", Value::Object(vec![].into_iter().collect()), false, 0, true),
+    ];
+    let names = |query: &str, virtual_workspace: Option<&Value>| -> Vec<String> {
+        let query = Query::parse(query);
+        filter_local(&extensions, &query, None, NOW, virtual_workspace).iter().map(|extension| extension.name().to_owned()).collect()
+    };
+    let configured = Value::Object(vec![("pub.theme".to_owned(),Value::from((false).clone()))].into_iter().collect());
+    assert_eq!(names("@workspaceUnsupported", Some(&configured)), ["git", "search", "theme"]);
+    assert_eq!(names("@workspaceUnsupported:virtual", Some(&configured)), ["git", "theme"]);
+    assert_eq!(names("@workspaceUnsupported:virtualPartial", Some(&configured)), ["search"]);
+    assert_eq!(names("@workspaceUnsupported:virtual gi", Some(&configured)), ["git"]);
+    assert!(names("@workspaceUnsupported:untrusted", Some(&configured)).is_empty());
+    assert!(names("@workspaceUnsupported", None).is_empty(), "not a virtual workspace");
+}
+
+
+fn a_workspace_unsupported_query_turns_specific_per_view() {
+    assert_eq!(to_specific_workspace_unsupported_query("", "virtual").as_deref(), Some("@workspaceUnsupported:virtual"));
+    assert_eq!(to_specific_workspace_unsupported_query("@workspaceUnsupported git", "virtualPartial").as_deref(), Some("@workspaceUnsupported:virtualPartial git"));
+    assert_eq!(to_specific_workspace_unsupported_query("@workspaceUnsupported:virtual", "virtual").as_deref(), Some("@workspaceUnsupported:virtual"));
+    assert_eq!(to_specific_workspace_unsupported_query("@workspaceUnsupported:virtualPartial", "virtual"), None);
+}
+
+
+fn a_store_filter_leaves_the_text_and_survives_a_sort_change() {
+    let query = Query::parse("@store:\"My Gallery\" toml @sort:installs");
+    assert_eq!((query.value.as_str(), query.store.as_str(), query.sort_by.as_str()), ("toml", "My Gallery", "installs"));
+    assert_eq!(query.to_string(), "toml @store:\"My Gallery\" @sort:installs");
+    assert_eq!(Query::parse("@STORE:mine yaml").store, "mine");
+    assert_eq!(Query::parse(&store_filter("Open VSX")).store, "Open VSX");
+}
+
+/// The workbench reads `@store:` as the id an install records (`Workbench::parse_query`).
+
+fn an_installed_query_with_a_store_lists_the_extensions_installed_from_it() {
+    let extensions = vec![
+        local("toml", Value::Object(vec![("store".to_owned(),Value::String("mine".to_owned()))].into_iter().collect()), false, 1, true),
+        local("yaml", Value::Object(vec![("store".to_owned(),Value::String("open-vsx".to_owned()))].into_iter().collect()), false, 2, true),
+        local("vsix", Value::Object(vec![].into_iter().collect()), false, 3, true),
+    ];
+    let names = |text: &str| {
+        let query = Query::parse(text);
+        filter_local(&extensions, &query, None, NOW, None).iter().map(|extension| extension.name().to_owned()).collect::<Vec<_>>()
+    };
+    assert_eq!(names("@installed @store:mine"), ["toml"]);
+    assert_eq!(names("@installed @store:Nowhere"), Vec::<String>::new());
+    assert_eq!(names("@installed").len(), 3);
+}
+
+
+fn store_pages_merge_in_turns_or_by_install_count() {
+    let gallery = |id: &str, installs: f64| GalleryExtension { id: id.into(), install_count: installs, ..GalleryExtension::default() };
+    let pages = || vec![vec![gallery("a.one", 5.), gallery("a.two", 50.)], vec![gallery("c.one", 20.)], vec![gallery("b.one", 20.), gallery("b.two", 1.)]];
+    let ids = |merged: Vec<GalleryExtension>| merged.into_iter().map(|extension| extension.id).collect::<Vec<_>>();
+    assert_eq!(ids(merge_store_pages(pages(), None)), ["a.one", "c.one", "b.one", "a.two", "b.two"]);
+    assert_eq!(ids(merge_store_pages(pages(), Some(GallerySortBy::InstallCount))), ["a.two", "c.one", "b.one", "a.one", "b.two"]);
+    assert_eq!(ids(merge_store_pages(pages(), Some(GallerySortBy::Title))), ["a.one", "a.two", "b.one", "b.two", "c.one"], "each store sorted its page by name");
+    let one_store = vec![vec![gallery("b.one", 1.), gallery("a.one", 2.)]];
+    assert_eq!(ids(merge_store_pages(one_store, Some(GallerySortBy::Title))), ["b.one", "a.one"], "one store's order is the store's");
+}
+
+
+fn installed_order_sorts_multiple_language_packs_without_panicking() {
+    let language_pack = |name: &str| local(name, Value::Object(vec![("contributes".to_owned(),Value::Object(vec![("localizations".to_owned(),Value::Array(vec![Value::Object(vec![("languageId".to_owned(),Value::from((name).clone()))].into_iter().collect())]))].into_iter().collect()))].into_iter().collect()), false, 0, false);
+    let mut extensions = vec![
+        local("disabled-extension", Value::Object(vec![].into_iter().collect()), false, 0, false),
+        language_pack("lang-zh"),
+        local("enabled-extension", Value::Object(vec![].into_iter().collect()), false, 0, true),
+        language_pack("lang-de"),
+        language_pack("lang-fr"),
+    ];
+    let query = Query::parse("@installed");
+    let ordered: Vec<String> = filter_local(&extensions, &query, None, NOW, None).iter().map(|extension| extension.name().to_owned()).collect();
+    assert_eq!(ordered, ["enabled-extension", "lang-de", "lang-fr", "lang-zh", "disabled-extension"]);
+
+    // More than 20 entries in one group reaches driftsort's total-order check.
+    extensions.extend((0..25).rev().map(|index| language_pack(&format!("pack-{index:02}"))));
+    let ordered = filter_local(&extensions, &query, None, NOW, None);
+    assert_eq!(ordered.last().map(|extension| extension.name()), Some("disabled-extension"));
+    assert_eq!(ordered.len(), extensions.len());
+}
+
+pub fn run(){parse();to_string();query_types();installed_query_results();installed_query_with_category();local_query_with_sorting_order();contribute_lists_extensions_with_the_feature();workspace_unsupported_lists_the_virtual_workspace_support_in_a_virtual_workspace();a_workspace_unsupported_query_turns_specific_per_view();a_store_filter_leaves_the_text_and_survives_a_sort_change();an_installed_query_with_a_store_lists_the_extensions_installed_from_it();store_pages_merge_in_turns_or_by_install_count();installed_order_sorts_multiple_language_packs_without_panicking();}
