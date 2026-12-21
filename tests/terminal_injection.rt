@@ -1,0 +1,27 @@
+use super::*;
+fn inject(executable: &str, args: &[&str], stable: bool) -> Option<Injection> {
+    let args: Vec<String> = args.iter().map(|arg| arg.to_string()).collect();
+    injection(Path::new(executable), &args, "n", Path::new("/scripts"), "/prefix:", Path::new("/tmp/z"), "/home", stable)
+}
+pub fn run() {
+    let plain = inject("/bin/bash", &[], true).unwrap();
+    assert_eq!(plain.args, ["--init-file", "/scripts/shellIntegration-bash.sh"]);
+    assert_eq!(plain.env.get("VSCODE_SHELL_LOGIN"), None);
+    assert_eq!(plain.env["VSCODE_NONCE"], "n");
+    let login = inject("/bin/bash", &["-l"], true).unwrap();
+    assert_eq!(login.args, plain.args);
+    assert_eq!(login.env["VSCODE_SHELL_LOGIN"], "1");
+    assert_eq!(login.env["VSCODE_PATH_PREFIX"], "/prefix:");
+    assert_eq!(inject("/bin/bash", &["-c", "echo"], true), None);
+    assert_eq!(inject("/bin/csh", &[], true), None);
+    let login = inject("/bin/zsh", &["-l"], true).unwrap();
+    assert_eq!(login.args, ["-il"]);
+    assert_eq!(login.env["ZDOTDIR"], "/tmp/z");
+    assert_eq!(login.env["USER_ZDOTDIR"], "/home");
+    assert_eq!(login.files_to_copy[0], (PathBuf::from("/scripts/shellIntegration-rc.zsh"), PathBuf::from("/tmp/z/.zshrc")));
+    assert_eq!(inject("/bin/zsh", &[], true).unwrap().args, ["-i"]);
+    assert_eq!(inject("/bin/zsh", &["-i"], true), None);
+    for stable in [true,false] { assert_eq!(inject("/bin/bash", &[], stable).unwrap().env["VSCODE_STABLE"], if stable {"1"} else {"0"}); }
+    assert_eq!(inject("/bin/fish", &["--login"], false).unwrap().args,["-l","--init-command","source \"/scripts/shellIntegration.fish\""]);
+    assert_eq!(inject("/bin/pwsh", &["-l","-nologo"], false).unwrap().args[0],"-l");
+}

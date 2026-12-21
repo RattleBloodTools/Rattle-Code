@@ -1,0 +1,33 @@
+use super::*;
+
+fn the_debian_default_terminal_is_x_terminal_emulator() {
+    assert_eq!(default_linux_terminal_for(true, Some("gnome"), Some("truecolor"), Some("xterm-256color")), "x-terminal-emulator");
+}
+
+fn the_linux_default_terminal_follows_the_desktop_session_and_environment() {
+    assert_eq!(default_linux_terminal_for(false, Some("gnome"), None, None), "gnome-terminal");
+    assert_eq!(default_linux_terminal_for(false, Some("gnome-classic"), None, None), "gnome-terminal");
+    assert_eq!(default_linux_terminal_for(false, Some("kde-plasma"), None, None), "konsole");
+    assert_eq!(default_linux_terminal_for(false, Some("xfce"), Some("truecolor"), Some("xterm-256color")), "truecolor");
+    assert_eq!(default_linux_terminal_for(false, Some("xfce"), None, Some("xterm-256color")), "xterm-256color");
+    assert_eq!(default_linux_terminal_for(false, None, None, None), "xterm");
+}
+
+fn the_external_terminal_settings_match_the_runtime_defaults() {
+    let registry = crate::config_registry::Registry::with_extensions(&[]);
+    for (key, expected) in [
+        ("terminal.external.linuxExec", default_linux_terminal()),
+        ("terminal.external.windowsExec", default_windows_terminal()),
+        ("terminal.external.osxExec", DEFAULT_TERMINAL_OSX.to_owned()),
+    ] {
+        let property = registry.property(key).unwrap();
+        assert_eq!(property.default, expected, "{key}");
+        assert_eq!(property.schema["default"], expected, "{key}");
+    }
+}
+
+pub fn run() {
+    the_debian_default_terminal_is_x_terminal_emulator();
+    the_linux_default_terminal_follows_the_desktop_session_and_environment();
+    the_external_terminal_settings_match_the_runtime_defaults();
+}

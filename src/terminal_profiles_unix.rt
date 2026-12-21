@@ -1,0 +1,160 @@
+// Adapted from native/crates/app/src/terminal/profiles.rs, original Unix profile detection.
+//! terminalProfiles.ts `detectAvailableProfiles` for macOS and Windows and terminalProfileResolverService.ts
+//! `getDefaultProfile`: the shells a terminal can launch and the one a new terminal uses.
+
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+
+
+use crate::json_value::{Value,Map};
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct Profile {
+    pub name: String,
+    pub path: PathBuf,
+    pub args: Vec<String>,
+    pub env: HashMap<String, Option<String>>,
+    pub icon: Option<String>,
+    pub color: Option<String>,
+    pub override_name: bool,
+    /// Found in /etc/shells, not configured.
+    pub auto_detected: bool,
+    /// `isFromPath`: the configured path was a bare name found on PATH.
+    pub is_from_path: bool,
+}
+
+/// `detectAvailableUnixProfiles`: the shells of /etc/shells (named by basename, `name (2)` for the second
+/// with that name), then `terminal.integrated.profiles.osx` over them; each kept only if its path exists.
+pub fn detect(configured: &Value, shells_file: &str, env_path: Option<&str>) -> Vec<Profile> {
+    let mut entries: Vec<(String, Value)> = Vec::new();
+    let mut counts: HashMap<String, usize> = HashMap::new();
+    for line in shells_file.split('\n') {
+        let line = line.split('#').next().unwrap_or_default();
+        if line.trim().is_empty() {
+            continue;
+        }
+        let base = Path::new(line).file_name().map_or(line.to_owned(), |name| name.to_string_lossy().into_owned());
+        let count = counts.entry(base.clone()).or_default();
+        *count += 1;
+        let name = if *count > 1 { format!("{base} ({count})") } else { base };
+        entries.push((name, Value::Object(Map::from_iter([("path".into(),Value::from(line)),("isAutoDetected".into(),Value::from(true))]))));
+    }
+    apply_config_profiles(&mut entries, configured);
+    entries.into_iter().filter_map(|(name, value)| validate(name, &value, env_path)).collect()
+}
+
+/// `applyConfigProfilesToMap`: null or a profile without a path or source removes it; a new one keeps the old icon.
+fn apply_config_profiles(entries: &mut Vec<(String, Value)>, configured: &Value) {
+    for (name, value) in configured.as_object().into_iter().flatten() {
+        let position = entries.iter().position(|(known, _)| known == name);
+        if !value.is_object() || (value.get("path").is_none() && value.get("source").is_none()) {
+            if let Some(position) = position {
+                entries.remove(position);
+            }
+            continue;
+        }
+        let mut value = value.clone();
+        if value.get("icon").is_none_or(Value::is_null) {
+            if let Some(icon) = position.and_then(|position| entries[position].1.get("icon").cloned()) {
+                value.set("icon",icon);
+            }
+        }
+        match position {
+            Some(position) => entries[position].1 = value,
+            None => entries.push((name.clone(), value)),
+        }
+    }
+}
+
+/// The setting `name` of this platform: `terminal.integrated.<name>.windows` on Windows, else `.osx`.
+pub fn setting(name: &str) -> String {
+    format!("terminal.integrated.{name}.osx")
+}
+
+/// `getWslProfiles`'s distros: the lines of `wsl.exe -l -q`, UTF-16LE, without Docker Desktop's.
+pub fn parse_wsl_distros(output: &[u8]) -> Vec<String> {
+    let units: Vec<u16> = output.chunks_exact(2).map(|pair| u16::from_le_bytes([pair[0], pair[1]])).collect();
+    let text = String::from_utf16_lossy(&units);
+    text.split('\n').map(|line| line.strip_suffix('\r').unwrap_or(line)).filter(|line| !line.trim().is_empty() && !line.starts_with("docker-desktop")).map(str::to_owned).collect()
+}
+
+/// `getValidatedProfile` and `validateProfilePaths`: the first of the profile's paths that exists, a bare name
+/// looked up on PATH.
+fn validate(name: String, value: &Value, env_path: Option<&str>) -> Option<Profile> {
+    let paths: Vec<String> = match &value["path"] {
+        Value::String(path) => vec![path.clone()],
+        Value::Array(paths) => paths.iter().filter_map(|path| path.as_str().map(str::to_owned)).collect(),
+        _ => return None,
+    };
+    let (path, is_from_path) = paths.iter().filter(|path| !path.is_empty()).find_map(|path| {
+        if Path::new(path).file_name().is_some_and(|name| name == path.as_str()) {
+            return find_executable(path, env_path).map(|found| (found, true));
+        }
+        Path::new(path).is_file().then(|| (PathBuf::from(path), false))
+    })?;
+    let args = match &value["args"] {
+        Value::Array(args) => args.iter().filter_map(|arg| arg.as_str().map(str::to_owned)).collect(),
+        _ => Vec::new(),
+    };
+    let env = value["env"].as_object().into_iter().flatten().map(|(key, value)| (key.clone(), value.as_str().map(str::to_owned))).collect();
+    Some(Profile {
+        name,
+        path,
+        args,
+        env,
+        icon: value["icon"].as_str().map(str::to_owned),
+        color: value["color"].as_str().map(str::to_owned),
+        override_name: value["overrideName"] == true,
+        auto_detected: value["isAutoDetected"] == true,
+        is_from_path,
+    })
+}
+
+/// processes.ts `findExecutable` without a cwd: the first PATH entry holding the file, on Windows first with each
+/// `PATHEXT` extension.
+pub fn find_executable(name: &str, env_path: Option<&str>) -> Option<PathBuf> {
+    
+    for dir in env_path?.split(':').map(PathBuf::from) {
+        let full_path = dir.join(name);
+
+        if full_path.is_file() {
+            return Some(full_path);
+        }
+    }
+    None
+}
+
+/// `getDefaultProfile`: the configured `terminal.integrated.defaultProfile.osx` if it names a configured profile,
+/// else the profile of the system shell ($SHELL), else a generated one that launches a zsh or bash as a login
+/// shell (`_getUnresolvedFallbackDefaultProfile`).
+pub fn default_profile(profiles: &[Profile], default_name: Option<&str>, system_shell: &str) -> Profile {
+    if let Some(profile) = default_name.and_then(|name| profiles.iter().find(|profile| profile.name == name && !profile.auto_detected)) {
+        return profile.clone();
+    }
+    let stem = |path: &Path| path.file_stem().map(|stem| stem.to_string_lossy().into_owned());
+    let shell_stem = stem(Path::new(system_shell));
+    if let Some(profile) = profiles.iter().find(|profile| stem(&profile.path) == shell_stem) {
+        return profile.clone();
+    }
+    // Only macOS launches a login shell by default; this port runs the macOS path on Linux too.
+    let login = shell_stem.as_deref().is_some_and(|stem| stem.contains("zsh") || stem.contains("bash"));
+    Profile {
+        name: "Generated".into(),
+        path: PathBuf::from(system_shell),
+        args: if login { vec!["--login".into()] } else { Vec::new() },
+        env: HashMap::new(),
+        icon: None,
+        color: None,
+        override_name: false,
+        auto_detected: false,
+        is_from_path: false,
+    }
+}
+
+/// shell.ts `getSystemShell`: on Windows the first PowerShell found (`getSystemShellWindows`); elsewhere $SHELL,
+/// else the user's login shell, else `sh`, with `/bin/false` meaning `/bin/bash` (`getSystemShellUnixLike`).
+pub fn system_shell(env: &HashMap<String, String>, login_shell:Option<String>) -> String {
+
+    let shell = env.get("SHELL").cloned().filter(|shell| !shell.is_empty()).or(login_shell).unwrap_or_else(|| "sh".into());
+    if shell == "/bin/false" { "/bin/bash".into() } else { shell }
+}

@@ -1,0 +1,591 @@
+//! promptInputModel.ts: the command line the user is typing after the prompt, read back from the terminal buffer.
+//! Indexes count chars (Unicode scalar values) of the value, where upstream counts UTF-16 code units.
+
+
+
+use crate::shell_integration::BufferPoint;
+use std::ops::{BitAnd,BitOr};
+/// Immutable VT buffer snapshot supplied by the terminal renderer. Coordinates are absolute.
+/// No ANSI/VT parser is implemented by this module.
+#[derive(Clone,Copy,Debug,Default,PartialEq,Eq)]
+pub enum Color { #[default] Default, Indexed(u8),Rgb(u8,u8,u8) }
+#[derive(Clone,Copy,Debug,Default,PartialEq,Eq)] pub struct Flags(pub u32);
+impl Flags {
+ pub const BOLD:Self=Self(1); pub const ITALIC:Self=Self(2);pub const DIM:Self=Self(4);
+ pub const ALL_UNDERLINES:Self=Self(0x78);pub const INVERSE:Self=Self(0x80);pub const HIDDEN:Self=Self(0x100);pub const STRIKEOUT:Self=Self(0x200);
+ pub const WIDE_CHAR:Self=Self(0x400);pub const WIDE_CHAR_SPACER:Self=Self(0x800);pub const LEADING_WIDE_CHAR_SPACER:Self=Self(0x1000);
+ pub fn contains(self,other:Self)->bool{self.0&other.0==other.0}
+ pub fn intersects(self,other:Self)->bool{self.0&other.0!=0}
+}
+impl BitAnd for Flags{type Output=Self;fn bitand(self,rhs:Self)->Self{Self(self.0&rhs.0)}}
+impl BitOr for Flags{type Output=Self;fn bitor(self,rhs:Self)->Self{Self(self.0|rhs.0)}}
+#[derive(Clone,Debug,PartialEq,Eq)] pub struct Cell{pub c:char,pub fg:Color,pub bg:Color,pub flags:Flags,pub combining:Vec<char>}
+impl Default for Cell{fn default()->Self{Self{c:' ',fg:Color::Default,bg:Color::Default,flags:Flags::default(),combining:Vec::new()}}}
+impl Cell{pub fn zerowidth(&self)->Option<&[char]>{if self.combining.is_empty(){None}else{Some(&self.combining)}}}
+pub type Row=Vec<Cell>;
+#[derive(Clone,Debug,Default)] pub struct Term{pub first_line:i64,pub rows:Vec<Row>,pub wrapped_after:Vec<bool>,pub cursor_y:i64,pub cursor_x:usize}
+impl Term{fn row(&self,y:i64)->Option<&Row>{let i=y.checked_sub(self.first_line)?;if i<0{return None;}self.rows.get(i as usize)}}
+
+
+
+
+/// `PromptInputState`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum PromptInputState {
+    #[default]
+    Unknown,
+    Input,
+    Execute,
+}
+
+/// `PromptInputModel`: a best guess of the prompt input from the shell integration sequences and the buffer.
+#[derive(Debug)]
+pub struct PromptInputModel {
+    state: PromptInputState,
+    /// `_commandStartMarker.line`, an absolute buffer line.
+    command_start_line: Option<i64>,
+    command_start_x: usize,
+    last_prompt_line: Option<String>,
+    continuation_prompt: Option<String>,
+    is_fish: bool,
+    last_user_input: String,
+    value: String,
+    cursor_index: Option<usize>,
+    ghost_text_index: Option<usize>,
+}
+
+impl Default for PromptInputModel {
+    fn default() -> Self {
+        PromptInputModel {
+            state: PromptInputState::Unknown,
+            command_start_line: None,
+            command_start_x: 0,
+            last_prompt_line: None,
+            continuation_prompt: None,
+            is_fish: false,
+            last_user_input: String::new(),
+            value: String::new(),
+            cursor_index: Some(0),
+            ghost_text_index: None,
+        }
+    }
+}
+
+impl PromptInputModel {
+    pub fn state(&self) -> PromptInputState {
+        self.state
+    }
+
+    /// `value`: the full prompt input including ghost_start text.
+    pub fn value(&self) -> &str {
+        &self.value
+    }
+
+    /// `prefix`: the input up to the cursor, never ghost_start text.
+    pub fn prefix(&self) -> &str {
+        substring(&self.value, 0, self.cursor_index.unwrap_or(0))
+    }
+
+    /// `suffix`: the input from the cursor to the ghost_start text or the end.
+    pub fn suffix(&self) -> &str {
+        let end = self.ghost_text_index.unwrap_or(usize::MAX);
+        substring(&self.value, self.cursor_index.unwrap_or(0), end)
+    }
+
+    /// `cursorIndex`; `None` where upstream has -1 (executed, or a confident command line).
+    pub fn cursor_index(&self) -> Option<usize> {
+        self.cursor_index
+    }
+
+    /// `ghostTextIndex`; `None` where upstream has -1.
+    pub fn ghost_text_index(&self) -> Option<usize> {
+        self.ghost_text_index
+    }
+
+    /// promptInputModel.ts `setShellType`: fish is the only shell type the model reads differently.
+    pub fn set_is_fish(&mut self, is_fish: bool) {
+        self.is_fish = is_fish;
+    }
+
+    /// promptInputModel.ts `setContinuationPrompt`. Returns whether the input changed.
+    pub fn set_continuation_prompt(&mut self, term: &Term, value: &str) -> bool {
+        self.continuation_prompt = Some(value.to_owned());
+        self.sync(term)
+    }
+
+    /// promptInputModel.ts `setLastPromptLine`. Returns whether the input changed.
+    pub fn set_last_prompt_line(&mut self, term: &Term, value: &str) -> bool {
+        self.last_prompt_line = Some(value.to_owned());
+        self.sync(term)
+    }
+
+    /// promptInputModel.ts `setConfidentCommandLine`. Returns whether the input changed.
+    pub fn set_confident_command_line(&mut self, value: &str) -> bool {
+        if self.value == value {
+            return false;
+        }
+        self.value = value.to_owned();
+        self.cursor_index = None;
+        self.ghost_text_index = None;
+        true
+    }
+
+    /// promptInputModel.ts `getCombinedString`: `|` marks the cursor and `[` `]` wrap the ghost_start text.
+    pub fn get_combined_string(&self, empty_string_when_empty: bool) -> String {
+        let value = self.value.replace('\n', "\u{23CE}");
+        let Some(cursor) = self.cursor_index else {
+            return value;
+        };
+        let mut result = format!("{}|", substring(&value, 0, cursor));
+        match self.ghost_text_index {
+            Some(ghost_start) => {
+                result.push_str(substring(&value, cursor, ghost_start));
+                result.push_str(&format!("[{}]", substring(&value, ghost_start, usize::MAX)));
+            }
+            None => result.push_str(substring(&value, cursor, usize::MAX)),
+        }
+        if result == "|" && empty_string_when_empty {
+            return String::new();
+        }
+        result
+    }
+
+    /// promptInputModel.ts `_handleUserInput`: the data the user last sent to the shell.
+    pub fn user_input(&mut self, data: &str) {
+        self.last_user_input = data.to_owned();
+    }
+
+    /// promptInputModel.ts `_handleCommandStart`, with `start` where the command line begins (the B sequence's
+    /// cursor). Returns whether input started (`onDidStartInput`).
+    pub fn command_start(&mut self, term: &Term, start: BufferPoint) -> bool {
+        if self.state == PromptInputState::Input {
+            return false;
+        }
+        self.state = PromptInputState::Input;
+        self.command_start_line = Some(start.line);
+        self.command_start_x = start.column;
+        self.value.clear();
+        self.cursor_index = Some(0);
+
+        let Some(prompt) = self.last_prompt_line.as_deref().filter(|prompt| !prompt.is_empty()) else {
+            return true;
+        };
+        let prompt_length = prompt.chars().count();
+        if self.command_start_x != prompt_length && Buffer::new(term).text(start.line, true, 0, None).starts_with(prompt) {
+            self.command_start_x = prompt_length;
+            self.sync(term);
+        }
+        true
+    }
+
+    /// promptInputModel.ts `_handleCommandStartChanged`: the command now starts at the cursor's column.
+    pub fn command_start_changed(&mut self, term: &Term) {
+        if self.state != PromptInputState::Input {
+            return;
+        }
+        self.command_start_x = Buffer::new(term).cursor_x;
+        self.sync(term);
+    }
+
+    /// promptInputModel.ts `_handleCommandExecuted`. Returns true when the last user input was ^C
+    /// (`onDidInterrupt`, fired before `onDidFinishInput`).
+    pub fn command_executed(&mut self) -> bool {
+        if self.state == PromptInputState::Execute {
+            return false;
+        }
+        self.cursor_index = None;
+        if let Some(ghost_start) = self.ghost_text_index.take() {
+            self.value = substring(&self.value, 0, ghost_start).to_owned();
+        }
+        let interrupted = self.last_user_input == "\u{3}";
+        if interrupted {
+            self.last_user_input.clear();
+        }
+        self.state = PromptInputState::Execute;
+        interrupted
+    }
+
+    /// promptInputModel.ts `_handleCommandFinished`: an empty value keeps `runCommand` from sending ^C.
+    pub fn command_finished(&mut self) {
+        self.value.clear();
+    }
+
+    /// promptInputModel.ts `_sync`: reads the input from the command start to the cursor and below it. Call it
+    /// after each parsed write, cursor move and user input. Returns whether the input changed (`onDidChangeInput`).
+    pub fn sync(&mut self, term: &Term) -> bool {
+        if self.state != PromptInputState::Input {
+            return false;
+        }
+        let Some(mut start_y) = self.command_start_line else {
+            return false;
+        };
+        let buffer = Buffer::new(term);
+        let mut cursor_index = None;
+        let mut command_line = buffer.text(start_y, true, self.command_start_x, None);
+        if self.is_fish && command_line.is_empty() {
+            start_y += 1;
+            command_line = buffer.text(start_y, true, 0, None);
+            cursor_index = Some(if buffer.cursor_y == start_y { buffer.cursor_x as i64 } else { length(command_line.trim_end()) });
+        }
+        if buffer.line(start_y).is_none() {
+            return false;
+        }
+
+        let mut value = command_line.clone();
+        let mut cursor_index = cursor_index.unwrap_or_else(|| {
+            if buffer.cursor_y == start_y {
+                buffer.relative_cursor_index(start_y, self.command_start_x).min(length(&command_line))
+            } else {
+                length(command_line.trim_end())
+            }
+        });
+
+        for y in start_y + 1..=buffer.cursor_y {
+            let line_text = buffer.text(y, true, 0, None);
+            if line_text.is_empty() {
+                continue;
+            }
+            let on_cursor_line = buffer.cursor_y == y;
+            if buffer.is_wrapped(y) || (on_cursor_line && self.continuation_prompt.is_some() && !self.line_contains_continuation_prompt(&line_text)) {
+                value.push_str(&line_text);
+                cursor_index += if on_cursor_line { buffer.relative_cursor_index(y, 0) } else { length(&line_text) };
+            } else if self.is_fish {
+                if value.ends_with('\\') {
+                    value.pop();
+                    value.push_str(line_text.trim());
+                    cursor_index += length(line_text.trim()) - 1;
+                } else if line_text.starts_with("      ") {
+                    value.push('\n');
+                    value.push_str(line_text.trim());
+                    cursor_index += length(line_text.trim()) + 1;
+                } else {
+                    value.push_str(&line_text);
+                    cursor_index += length(&line_text);
+                }
+            } else if self.continuation_prompt.is_none() || self.line_contains_continuation_prompt(&line_text) {
+                let trimmed = self.trim_continuation_prompt(&line_text);
+                value.push('\n');
+                value.push_str(trimmed);
+                cursor_index += if on_cursor_line {
+                    let prompt_width = self.continuation_prompt_cell_width(&buffer, y, &line_text);
+                    buffer.relative_cursor_index(y, prompt_width) + 1
+                } else {
+                    length(trimmed) + 1
+                };
+            }
+        }
+
+        for y in buffer.cursor_y + 1..buffer.term.first_line + buffer.term.rows.len() as i64 {
+            let line_text = buffer.text(y, true, 0, None);
+            if line_text.is_empty() {
+                break;
+            }
+            if self.is_fish {
+                value.push_str(&line_text);
+            } else if self.continuation_prompt.is_none() || self.line_contains_continuation_prompt(&line_text) {
+                value.push('\n');
+                value.push_str(self.trim_continuation_prompt(&line_text));
+            } else {
+                value.push_str(&line_text);
+            }
+        }
+
+        let mut value = self.adjust_trailing_whitespace(value, cursor_index);
+        let ghost_text_index = self.scan_for_ghost_text(&buffer, start_y, cursor_index, &mut value);
+
+        let cursor_index = usize::try_from(cursor_index).ok();
+        let ghost_text_index = usize::try_from(ghost_text_index).ok();
+        if self.value == value && self.cursor_index == cursor_index && self.ghost_text_index == ghost_text_index {
+            return false;
+        }
+        self.value = value;
+        self.cursor_index = cursor_index;
+        self.ghost_text_index = ghost_text_index;
+        true
+    }
+
+    /// promptInputModel.ts `_sync`, "Adjust trailing whitespace": trimmed cells cannot tell typed spaces apart, so
+    /// the trailing spaces come from the previous value, the cursor and the last user input.
+    fn adjust_trailing_whitespace(&mut self, value: String, cursor_index: i64) -> String {
+        let previous_cursor = self.cursor_index.map_or(-1, |index| index as i64);
+        let previous_length = length(&self.value);
+        let previous_trimmed_length = length(self.value.trim_end());
+        let trimmed_length = length(value.trim_end());
+        let mut trailing_whitespace = previous_length - previous_trimmed_length;
+
+        if self.last_user_input == "\x7f" {
+            self.last_user_input.clear();
+            if cursor_index == previous_cursor - 1 {
+                trailing_whitespace = if previous_trimmed_length > trimmed_length && trimmed_length <= cursor_index {
+                    (previous_length - 1 - trimmed_length).max(0)
+                } else {
+                    (trailing_whitespace - 1).max(0)
+                };
+            }
+        }
+        if self.last_user_input == "\x1b[3~" {
+            self.last_user_input.clear();
+            if cursor_index == previous_cursor {
+                trailing_whitespace = (trailing_whitespace - 1).max(0);
+            }
+        }
+
+        let line_count = value.split('\n').count() as i64;
+        if line_count == 1 {
+            if trimmed_length < length(&value) {
+                if self.last_user_input == " " {
+                    self.last_user_input.clear();
+                    if cursor_index > trimmed_length && cursor_index > previous_cursor {
+                        trailing_whitespace += 1;
+                    }
+                }
+                trailing_whitespace = (cursor_index - trimmed_length).max(trailing_whitespace).max(0);
+            }
+            let char_before_cursor = if cursor_index > 0 { value.chars().nth(cursor_index as usize - 1) } else { None };
+            if trailing_whitespace > 0 && cursor_index == previous_cursor + 1 && !self.last_user_input.is_empty() && char_before_cursor != Some(' ') {
+                trailing_whitespace = previous_length - previous_cursor;
+            }
+        } else {
+            let prompt_length = self.continuation_prompt.as_deref().map_or(0, length);
+            trailing_whitespace = (cursor_index - length(&value) - (line_count - 1) * prompt_length).max(0);
+        }
+
+        let lines: Vec<&str> = value.split('\n').map(str::trim_end).collect();
+        lines.join("\n") + &" ".repeat(trailing_whitespace.max(0) as usize)
+    }
+
+    /// promptInputModel.ts `_scanForGhostText`: italic or dim text at or after the cursor, behind input that is
+    /// neither, on the command start line. Reads the new value where upstream reads the previous one.
+    fn scan_for_ghost_text(&self, buffer: &Buffer, y: i64, cursor_index: i64, value: &mut String) -> i64 {
+        if value.trim().is_empty() {
+            return -1;
+        }
+        let mut proceed_with_ghost_text_check = false;
+        let mut x = buffer.cursor_x;
+        while x > 0 {
+            x -= 1;
+            let Some(cell) = buffer.cell(y, x) else {
+                break;
+            };
+            if !cell_text(&cell).trim().is_empty() {
+                proceed_with_ghost_text_check = !is_styled_like_ghost_text(&cell);
+                break;
+            }
+        }
+
+        let mut ghost_text_index = -1;
+        if proceed_with_ghost_text_check {
+            let mut offset = 0;
+            for x in buffer.cursor_x..buffer.content_end(y) {
+                let Some(cell) = buffer.cell(y, x) else {
+                    break;
+                };
+                if is_styled_like_ghost_text(&cell) {
+                    ghost_text_index = cursor_index + offset;
+                    break;
+                }
+                offset += length(&cell_text(&cell));
+            }
+        }
+        if ghost_text_index == -1 {
+            ghost_text_index = self.scan_for_ghost_text_advanced(buffer, y, cursor_index);
+        }
+
+        if ghost_text_index > -1 && substring(value, ghost_text_index as usize, usize::MAX).ends_with(' ') {
+            *value = value.trim().to_owned();
+            if substring(value, ghost_text_index as usize, usize::MAX).is_empty() {
+                ghost_text_index = -1;
+            }
+        }
+        ghost_text_index
+    }
+
+    /// promptInputModel.ts `_scanForGhostTextAdvanced`: ghost_start text may only differ in style from the input before
+    /// it. Upstream's last check (no earlier cell shares the style) tests `getChars.length`, always 0, so it never
+    /// runs and is not ported.
+    fn scan_for_ghost_text_advanced(&self, buffer: &Buffer, y: i64, cursor_index: i64) -> i64 {
+        let mut styles: Vec<(Style, Vec<usize>)> = Vec::new();
+        let mut position = buffer.cursor_x;
+        let mut last_non_whitespace_cell = buffer.cell(y, position);
+        let mut next_cell = last_non_whitespace_cell.clone();
+        while let Some(cell) = next_cell {
+            let style = Style::of(&cell);
+            match styles.iter_mut().find(|(known, _)| *known == style) {
+                Some((_, positions)) => positions.push(position),
+                None => styles.push((style, vec![position])),
+            }
+            position += 1;
+            next_cell = buffer.cell(y, position);
+            if next_cell.as_ref().is_some_and(|cell| !cell_text(cell).trim().is_empty()) {
+                last_non_whitespace_cell = next_cell.clone();
+            }
+        }
+
+        let Some(last_cell) = last_non_whitespace_cell.filter(|cell| !cell_text(cell).trim().is_empty()) else {
+            return -1;
+        };
+        let last_style = Style::of(&last_cell);
+        if buffer.cell(y, self.command_start_x).is_some_and(|cell| Style::of(&cell) == last_style) {
+            return -1;
+        }
+        let Some((_, positions)) = styles.iter().find(|(style, _)| *style == last_style) else {
+            return -1;
+        };
+        if positions[0] > buffer.cursor_x + 1 && self.is_position_right_prompt(buffer, y, positions[0]) {
+            return -1;
+        }
+        if positions.windows(2).any(|pair| pair[1] != pair[0] + 1) {
+            return -1;
+        }
+        let ghost_text_index = if Some(buffer.cursor_y) == self.command_start_line {
+            positions[0] as i64 - self.command_start_x as i64
+        } else {
+            positions[0] as i64
+        };
+        if ghost_text_index >= cursor_index { ghost_text_index } else { -1 }
+    }
+
+    /// promptInputModel.ts `_isPositionRightPrompt`: 5+ blank cells before `position` after the command start.
+    fn is_position_right_prompt(&self, buffer: &Buffer, y: i64, position: usize) -> bool {
+        let mut count = 0;
+        for x in (self.command_start_x..position).rev() {
+            let blank = buffer.cell(y, x).is_none_or(|cell| cell_text(&cell).trim().is_empty());
+            if !blank {
+                count = 0;
+                continue;
+            }
+            count += 1;
+            if count >= 5 {
+                return true;
+            }
+        }
+        false
+    }
+
+    /// promptInputModel.ts `_trimContinuationPrompt`.
+    fn trim_continuation_prompt<'a>(&self, line_text: &'a str) -> &'a str {
+        match &self.continuation_prompt {
+            Some(prompt) if self.line_contains_continuation_prompt(line_text) => substring(line_text, prompt.chars().count(), usize::MAX),
+            _ => line_text,
+        }
+    }
+
+    /// promptInputModel.ts `_lineContainsContinuationPrompt`.
+    fn line_contains_continuation_prompt(&self, line_text: &str) -> bool {
+        self.continuation_prompt.as_deref().is_some_and(|prompt| !prompt.is_empty() && line_text.starts_with(prompt.trim_end()))
+    }
+
+    /// promptInputModel.ts `_getContinuationPromptCellWidth`: the cells the continuation prompt takes on line `y`.
+    fn continuation_prompt_cell_width(&self, buffer: &Buffer, y: i64, line_text: &str) -> usize {
+        let Some(prompt) = &self.continuation_prompt else {
+            return 0;
+        };
+        if !line_text.starts_with(prompt.trim_end()) {
+            return 0;
+        }
+        let mut text = String::new();
+        let mut x = 0;
+        while text != *prompt {
+            let cell = buffer.cell(y, x);
+            x += 1;
+            let Some(cell) = cell else {
+                break;
+            };
+            text.push_str(&cell_text(&cell));
+        }
+        x
+    }
+}
+
+/// The xterm.js `IBuffer` reads the model makes, over absolute lines (scrollback line 0 is 0, as `BufferPoint`).
+struct Buffer<'a> {
+    term: &'a Term,
+    cursor_y:i64,
+    cursor_x:usize,
+}
+impl<'a> Buffer<'a> {
+    fn new(term:&'a Term)->Self{Self{term,cursor_y:term.cursor_y,cursor_x:term.cursor_x}}
+    fn with_row<T>(&self,y:i64,read:impl FnOnce(&Row)->T)->Option<T>{self.term.row(y).map(read)}
+    fn line(&self,y:i64)->Option<i64>{self.term.row(y).map(|_|y)}
+    fn cell(&self,y:i64,x:usize)->Option<Cell>{self.term.row(y)?.get(x).cloned()}
+    fn is_wrapped(&self,y:i64)->bool{let i=y-1-self.term.first_line;if i<0{return false;}self.term.wrapped_after.get(i as usize).copied().unwrap_or(false)}
+
+    /// The cell after the last one holding a character. xterm.js tells an erased cell from a typed space, Ghostty
+    /// does not, so on the cursor's line the cells before the cursor count as typed: `ls |` keeps its space.
+    fn content_end(&self, y: i64) -> usize {
+        self.with_row(y, |row| self.row_content_end(y, row)).unwrap_or_default()
+    }
+
+    fn row_content_end(&self, y: i64, row: &Row) -> usize {
+        let last = (0..row.len()).rev().find(|&x| row[x].c != ' ' || row[x].zerowidth().is_some());
+        let end = last.map_or(0, |x| x + if row[x].flags.contains(Flags::WIDE_CHAR) { 2 } else { 1 });
+        if y == self.cursor_y { end.max(self.cursor_x) } else { end }
+    }
+
+    /// `IBufferLine.translateToString(trimRight, startColumn, endColumn)`: a wide char covers two cells.
+    fn text(&self, y: i64, trim_right: bool, start: usize, end: Option<usize>) -> String {
+        self.with_row(y, |row| self.row_text(y, row, trim_right, start, end)).unwrap_or_default()
+    }
+
+    fn row_text(&self, y: i64, row: &Row, trim_right: bool, start: usize, end: Option<usize>) -> String {
+        let mut end = end.unwrap_or(usize::MAX).min(row.len());
+        if trim_right {
+            end = end.min(self.row_content_end(y, row));
+        }
+        let mut text = String::new();
+        let mut x = start;
+        while x < end {
+            let cell = &row[x];
+            text.push(cell.c);
+            text.extend(cell.zerowidth().unwrap_or_default().iter().copied());
+            x += if cell.flags.contains(Flags::WIDE_CHAR) { 2 } else { 1 };
+        }
+        text
+    }
+
+    /// promptInputModel.ts `_getRelativeCursorIndex`: the chars from `start_x` to the cursor.
+    fn relative_cursor_index(&self, y: i64, start_x: usize) -> i64 {
+        length(&self.text(y, false, start_x, Some(self.cursor_x)))
+    }
+}
+
+/// `_getCellStyleAsString` / `_cellStylesMatch`: colors and the attribute flags; the cells carry no blink or overline.
+#[derive(Clone, Copy, PartialEq)]
+struct Style {
+    fg: Color,
+    bg: Color,
+    flags: Flags,
+}
+
+impl Style {
+    fn of(cell: &Cell) -> Self {
+        let attributes = Flags::BOLD | Flags::ITALIC | Flags::DIM | Flags::ALL_UNDERLINES | Flags::INVERSE | Flags::HIDDEN | Flags::STRIKEOUT;
+        Style { fg: cell.fg, bg: cell.bg, flags: cell.flags & attributes }
+    }
+}
+
+/// `_isCellStyledLikeGhostText`.
+fn is_styled_like_ghost_text(cell: &Cell) -> bool {
+    cell.flags.intersects(Flags::ITALIC | Flags::DIM)
+}
+
+/// `IBufferCell.getChars`: the second cell of a wide char holds nothing.
+fn cell_text(cell: &Cell) -> String {
+    if cell.flags.intersects(Flags::WIDE_CHAR_SPACER | Flags::LEADING_WIDE_CHAR_SPACER) {
+        return String::new();
+    }
+    let mut text = cell.c.to_string();
+    text.extend(cell.zerowidth().unwrap_or_default().iter().copied());
+    text
+}
+
+/// JS `length`, in chars.
+fn length(text: &str) -> i64 {
+    text.chars().count() as i64
+}
+
+/// JS `substring(start, end)` in chars: both ends clamp to the text and swap when reversed.
+fn substring(text: &str, start: usize, end: usize) -> &str {
+    let byte = |index: usize| text.char_indices().nth(index).map_or(text.len(), |(byte, _)| byte);
+    &text[byte(start.min(end))..byte(start.max(end))]
+}
