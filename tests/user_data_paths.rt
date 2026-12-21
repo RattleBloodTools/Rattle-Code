@@ -1,0 +1,34 @@
+use super::*;
+
+fn schemes_map_between_userdata_and_file() {
+    let resource = Resource::new("file", "/home/user/User/settings.json");
+    assert_eq!(to_user_data_resource(&resource), Resource::new(SCHEME, "/home/user/User/settings.json"));
+    assert_eq!(to_file_system_resource(&to_user_data_resource(&resource)), Resource::new("file", "/home/user/User/settings.json"));
+}
+
+fn atomic_writes_cover_the_profile_files() {
+    let home = "/home/user/User";
+    let provider = FileUserDataProvider::new(home);
+    let file = |path: &str| Resource::new(SCHEME, path);
+    assert_eq!(provider.enforce_atomic_write_file(&file("/home/user/User/settings.json")), true);
+    assert_eq!(provider.enforce_atomic_write_file(&file("/home/user/User/keybindings.json")), true);
+    assert_eq!(provider.enforce_atomic_write_file(&file("/home/user/User/tasks.json")), true);
+    assert_eq!(provider.enforce_atomic_write_file(&file("/home/user/User/extensions.json")), false);
+    assert_eq!(provider.enforce_atomic_write_file(&file("/home/user/User/snippets/settings.json")), false);
+    assert_eq!(provider.enforce_atomic_write_file(&file("/HOME/USER/USER/settings.json")), true);
+    assert_eq!(provider.enforce_atomic_write_file(&file("/home/user/User/Settings.json")), false);
+    assert_eq!(provider.enforce_atomic_write_file(&file("/home/user/User/settings.json/")), true);
+    assert_eq!(provider.enforce_atomic_write_file(&file("/home/user/User/profiles/1/settings.json")), true);
+    assert_eq!(provider.enforce_atomic_write_file(&file("/home/user/User/profiles/1/keybindings.json")), true);
+    assert_eq!(provider.enforce_atomic_write_file(&file("/home/user/User/profiles/1/tasks.json")), true);
+    assert_eq!(provider.enforce_atomic_write_file(&file("/home/user/User/profiles/1/extensions.json")), true);
+    assert_eq!(provider.enforce_atomic_write_file(&file("/home/user/User/profiles/1/other.json")), false);
+    let windows = FileUserDataProvider::new("C:\\User");
+    assert_eq!(windows.enforce_atomic_write_file(&Resource::new(SCHEME, "C:\\User\\profiles\\1\\extensions.json")), true);
+    assert_eq!(windows.enforce_atomic_write_file(&Resource::new(SCHEME, "C:\\User\\extensions.json")), false);
+}
+
+pub fn run() {
+    schemes_map_between_userdata_and_file();
+    atomic_writes_cover_the_profile_files();
+}

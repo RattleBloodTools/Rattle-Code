@@ -1,0 +1,118 @@
+//! Save, revert, dirty, encoding, and orphan decisions for one text file model.
+use crate::document_editor::{EditReason, Editor};
+use crate::editor_coords::Position;
+use crate::save_participants::SaveParticipants;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SaveOutcome { Saved, SkippedClean, Refused, Conflict }
+
+pub struct TextFile {
+    pub uri: String,
+    pub editor: Editor,
+    pub encoding: String,
+    pub orphan: bool,
+    pub readonly: bool,
+    pub preferred_language: bool,
+    pub mtime: u64,
+    pub size: u64,
+}
+
+impl TextFile {
+    pub fn open(uri: &str, text: &str, encoding: &str, mtime: u64) -> Result<Self, String> {
+        let editor = Editor::new(text, "\n", 1 << 20).map_err(|_| "invalid eol".to_owned())?;
+        Ok(TextFile { uri: uri.to_owned(), editor, encoding: encoding.to_owned(), orphan: false, readonly: false, preferred_language: false, mtime, size: text.len() as u64 })
+    }
+
+    pub fn text(&self) -> String { self.editor.document().text() }
+
+    pub fn content_differs(&self, text: &str) -> bool { lines_of(text) != self.editor.document().lines() }
+
+    pub fn conflicts(&self, disk_mtime: u64, disk_size: u64, prevent: bool, ignore_modified_since: bool) -> bool {
+        prevent && !ignore_modified_since && self.mtime < disk_mtime && self.size != disk_size
+    }
+
+    pub fn participant_steps(skip_participants: bool, skip_code_actions: bool) -> Vec<&'static str> {
+        if skip_participants { return Vec::new(); }
+        let mut steps = Vec::new();
+        if !skip_code_actions { steps.push("codeActions"); }
+        steps.extend(["format", "trimTrailingWhitespace", "insertFinalNewline", "trimFinalNewlines"]);
+        steps
+    }
+
+    pub fn save(&mut self, force: bool, skip_participants: bool, participants: &SaveParticipants, disk_mtime: u64, disk_size: u64, prevent_conflicts: bool, ignore_modified_since: bool, written_mtime: u64) -> SaveOutcome {
+        if self.uri.starts_with("vscode-settings:") { return SaveOutcome::SkippedClean; }
+        if !force && !self.editor.is_dirty() { return SaveOutcome::SkippedClean; }
+        if self.readonly { return SaveOutcome::Refused; }
+        if !skip_participants {
+            self.editor.run_save_participants(participants, |_: usize, _: usize| false);
+        }
+        if self.conflicts(disk_mtime, disk_size, prevent_conflicts, ignore_modified_since) { return SaveOutcome::Conflict; }
+        let written = self.text();
+        self.size = written.len() as u64;
+        self.mtime = written_mtime;
+        self.orphan = false;
+        self.editor.mark_saved();
+        SaveOutcome::Saved
+    }
+
+    pub fn revert(&mut self, disk: Option<&str>, mtime: u64) -> bool {
+        let changed = match disk {
+            Some(text) => {
+                let changed = self.replace_text(text);
+                self.size = text.len() as u64;
+                self.mtime = mtime;
+                changed
+            }
+            None => false,
+        };
+        self.editor.mark_saved();
+        changed
+    }
+
+    pub fn replace_text(&mut self, text: &str) -> bool {
+        if !self.content_differs(text) { return false; }
+        let end = end_position(&self.editor);
+        self.editor.execute_edits(vec![(Position::new(0, 0), end, text.to_owned(), true)], None, EditReason::Unknown("updateModel"));
+        true
+    }
+
+    pub fn insert_at_end(&mut self, text: &str) {
+        let end = end_position(&self.editor);
+        self.editor.execute_edits(vec![(end, end, text.to_owned(), false)], None, EditReason::Unknown("type"));
+    }
+
+    pub fn note_present(&mut self, text: &str, mtime: u64) -> bool {
+        self.orphan = false;
+        if self.editor.is_dirty() { return false; }
+        self.revert(Some(text), mtime)
+    }
+
+    pub fn note_deleted(&mut self, close_on_delete: bool, still_missing: bool) -> bool {
+        if !still_missing { return false; }
+        if !self.editor.is_dirty() && close_on_delete { return true; }
+        self.orphan = true;
+        false
+    }
+
+    pub fn reassigned_language(&self, detected: &str) -> Option<String> {
+        if self.preferred_language || detected == self.editor.document().language_id() { None } else { Some(detected.to_owned()) }
+    }
+}
+
+pub fn conflict_message(name: &str) -> String {
+    format!("Failed to save '{name}': The content of the file is newer. Please compare your version with the file contents or overwrite the content of the file with your changes.")
+}
+
+pub fn locked_message(name: &str) -> String {
+    format!("Failed to save '{name}': File is read-only. Select 'Overwrite' to attempt to make it writeable.")
+}
+
+fn lines_of(text: &str) -> Vec<String> {
+    text.replace("\r\n", "\n").replace('\r', "\n").split('\n').map(|line| line.to_owned()).collect()
+}
+
+fn end_position(editor: &Editor) -> Position {
+    let lines = editor.document().lines();
+    let last = lines.len() - 1;
+    Position::new(last, lines[last].chars().count())
+}

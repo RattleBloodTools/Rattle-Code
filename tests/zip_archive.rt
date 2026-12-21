@@ -1,0 +1,151 @@
+use super::*;
+
+fn put_u16(out: &mut Vec<u8>, value: u16) {
+    out.push((value & 0xff) as u8);
+    out.push((value >> 8) as u8);
+}
+
+fn put_u32(out: &mut Vec<u8>, value: u32) {
+    out.push((value & 0xff) as u8);
+    out.push(((value >> 8) & 0xff) as u8);
+    out.push(((value >> 16) & 0xff) as u8);
+    out.push((value >> 24) as u8);
+}
+
+fn put_u64(out: &mut Vec<u8>, value: u64) {
+    for index in 0..8 {
+        out.push(((value >> (8 * index)) & 0xff) as u8);
+    }
+}
+
+fn rfind(bytes: &[u8], sig: [u8; 4]) -> usize {
+    let mut index = bytes.len() - 4;
+    loop {
+        if bytes[index..index + 4] == sig {
+            return index;
+        }
+        if index == 0 {
+            break;
+        }
+        index -= 1;
+    }
+    0
+}
+
+fn zip64_with_one_stored_file() -> Vec<u8> {
+    let name = b"extension/a";
+    let contents = b"zip64";
+    let sum = crc32(contents);
+    let mut bytes = Vec::new();
+    put_u32(&mut bytes, 0x04034b50);
+    bytes.extend_from_slice(&[45, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
+    put_u32(&mut bytes, sum);
+    bytes.extend_from_slice(&[5, 0, 0, 0, 5, 0, 0, 0, name.len() as u8, 0, 0, 0]);
+    bytes.extend_from_slice(name);
+    bytes.extend_from_slice(contents);
+    let central_offset = bytes.len() as u64;
+    put_u32(&mut bytes, 0x02014b50);
+    bytes.extend_from_slice(&[45, 3, 45, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
+    put_u32(&mut bytes, sum);
+    bytes.extend_from_slice(&[0xff; 8]);
+    bytes.extend_from_slice(&[name.len() as u8, 0, 28, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
+    bytes.extend_from_slice(&[0xff; 4]);
+    bytes.extend_from_slice(name);
+    bytes.extend_from_slice(&[1, 0, 24, 0]);
+    for value in [5u64, 5, 0] {
+        put_u64(&mut bytes, value);
+    }
+    let central_size = bytes.len() as u64 - central_offset;
+    let record = bytes.len() as u64;
+    put_u32(&mut bytes, 0x06064b50);
+    put_u64(&mut bytes, 44);
+    bytes.extend_from_slice(&[45, 3, 45, 0]);
+    bytes.extend_from_slice(&[0; 8]);
+    for value in [1u64, 1, central_size, central_offset] {
+        put_u64(&mut bytes, value);
+    }
+    put_u32(&mut bytes, 0x07064b50);
+    put_u32(&mut bytes, 0);
+    put_u64(&mut bytes, record);
+    put_u32(&mut bytes, 1);
+    put_u32(&mut bytes, 0x06054b50);
+    bytes.extend_from_slice(&[0; 4]);
+    bytes.extend_from_slice(&[0xff; 12]);
+    put_u16(&mut bytes, 0);
+    bytes
+}
+
+fn known_crc32_vector() {
+    assert_eq!(crc32(b"123456789"), 0xcbf43926);
+}
+
+fn stored_round_trip_reads_names_bytes_and_mode() {
+    let bytes = write_stored(&[("extension.vsixmanifest", b"<x/>"), ("extension/", b""), ("extension/package.json", b"{}"), ("extension/bin/", b""), ("extension/bin/tool", b"run")]);
+    let archive = Archive::open(bytes).unwrap();
+    assert_eq!(archive.entries.len(), 5);
+    assert_eq!(archive.entry("extension/package.json").unwrap().name, "extension/package.json");
+    assert_eq!(archive.read(archive.entry("extension/package.json").unwrap()).unwrap(), b"{}".to_vec());
+    assert_eq!(archive.read(archive.entry("extension/bin/tool").unwrap()).unwrap(), b"run".to_vec());
+    assert_eq!(archive.entry("extension/bin/tool").unwrap().mode, 0o755);
+    let plan = archive.extract_plan("extension").unwrap();
+    assert_eq!(plan, vec![("package.json".to_string(), b"{}".to_vec()), ("bin/".to_string(), Vec::<u8>::new()), ("bin/tool".to_string(), b"run".to_vec())]);
+}
+
+fn a_dot_segment_stays_and_a_parent_segment_is_rejected() {
+    let archive = Archive::open(write_stored(&[("extension/./ok", b"z")])).unwrap();
+    assert_eq!(archive.extract_plan("extension").unwrap(), vec![("./ok".to_string(), b"z".to_vec())]);
+    let archive = Archive::open(write_stored(&[("extension/../../escape", b"x")])).unwrap();
+    assert_eq!(archive.extract_plan("extension").unwrap_err(), "Error extracting ../../escape. Invalid file.");
+}
+
+fn deflate_and_encryption_are_refused() {
+    let mut bytes = write_stored(&[("extension/a", b"abc")]);
+    let at = rfind(&bytes, [0x50, 0x4b, 0x01, 0x02]);
+    bytes[at + 10] = 8;
+    let archive = Archive::open(bytes).unwrap();
+    assert_eq!(archive.read(&archive.entries[0]).unwrap_err(), "deflate is not in this slice");
+    let mut bytes = write_stored(&[("extension/a", b"abc")]);
+    let at = rfind(&bytes, [0x50, 0x4b, 0x01, 0x02]);
+    bytes[at + 8] |= 1;
+    assert_eq!(Archive::open(bytes).unwrap_err(), "encrypted entries are not supported");
+}
+
+fn a_changed_byte_fails_the_crc_and_an_oversized_claim_is_not_loaded() {
+    let mut bytes = write_stored(&[("extension/a", b"abc")]);
+    let at = bytes.windows(3).position(|window| window == b"abc").unwrap();
+    bytes[at] = b'x';
+    let archive = Archive::open(bytes).unwrap();
+    assert_eq!(archive.read(&archive.entries[0]).unwrap_err(), "invalid CRC or size: extension/a");
+    assert_eq!(archive.extract_plan("extension").is_err(), true);
+    let mut bytes = write_stored(&[("extension/a", b"abc")]);
+    let at = rfind(&bytes, [0x50, 0x4b, 0x01, 0x02]);
+    let size = (MAX_READ_SIZE as u32).saturating_add(1);
+    bytes[at + 24] = (size & 0xff) as u8;
+    bytes[at + 25] = ((size >> 8) & 0xff) as u8;
+    bytes[at + 26] = ((size >> 16) & 0xff) as u8;
+    bytes[at + 27] = (size >> 24) as u8;
+    let archive = Archive::open(bytes).unwrap();
+    assert_eq!(archive.read(&archive.entries[0]).unwrap_err(), "entry too large to read into memory: extension/a");
+}
+
+fn zip64_locator_reads_the_extended_sizes() {
+    let bytes = zip64_with_one_stored_file();
+    let archive = Archive::open(bytes.clone()).unwrap();
+    assert_eq!(archive.entry("extension/a").unwrap().name, "extension/a");
+    assert_eq!(archive.read(archive.entry("extension/a").unwrap()).unwrap(), b"zip64".to_vec());
+    let mut broken = bytes;
+    let end = broken.len() - 22;
+    for offset in 0..4 {
+        broken[end - 20 + offset] = 0;
+    }
+    assert_eq!(Archive::open(broken).unwrap_err(), "invalid zip64 end of central directory locator signature");
+}
+
+pub fn run() {
+    known_crc32_vector();
+    stored_round_trip_reads_names_bytes_and_mode();
+    a_dot_segment_stays_and_a_parent_segment_is_rejected();
+    deflate_and_encryption_are_refused();
+    a_changed_byte_fails_the_crc_and_an_oversized_claim_is_not_loaded();
+    zip64_locator_reads_the_extended_sizes();
+}

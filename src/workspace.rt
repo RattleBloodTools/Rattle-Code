@@ -1,0 +1,389 @@
+// Adapted from RSCode: native/crates/config/src/workspace.rs
+//! The workspace a window opens (platform/workspace/common/workspace.ts and platform/workspaces/common/workspaces.ts):
+//! one folder, or the folders a `.code-workspace` file lists.
+
+use std::path::{Component, Path, PathBuf};
+
+use crate::json_value::Value;
+
+use crate::json::{self, ParseOptions};
+use crate::uri::Uri;
+
+/// `WORKSPACE_EXTENSION`.
+pub const WORKSPACE_EXTENSION: &str = "code-workspace";
+/// `UNTITLED_WORKSPACE_NAME`: the file of an untitled workspace, in its own folder under `<user data>/Workspaces`.
+pub const UNTITLED_WORKSPACE_NAME: &str = "workspace.json";
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct Workspace {
+    /// The `.code-workspace` file; `None` for a single-folder window.
+    pub file: Option<PathBuf>,
+    pub folders: Vec<WorkspaceFolder>,
+    /// The workspace file's `transient` key: the window does not reopen it.
+    pub transient: bool,
+}
+
+/// workspace.ts `IWorkspaceFolder` (`WorkspaceFolder`): the folder's `uri` and its name. `fs_path` is `uri.fsPath`,
+/// kept as `URI` keeps `_fsPath`; a `file` folder keeps the path it was opened with, so the disk is read at exactly
+/// that path (no lossy UTF-8, drive letter or UNC rewrite).
+#[derive(Clone, Debug, PartialEq)]
+pub struct WorkspaceFolder {
+    uri: Uri,
+    fs_path: PathBuf,
+    pub name: String,
+}
+
+impl WorkspaceFolder {
+    /// A folder of any scheme, its `fs_path` the `fsPath` of `uri`.
+    pub fn new(uri: Uri, name: String) -> WorkspaceFolder {
+        WorkspaceFolder { fs_path: PathBuf::from(uri.fs_path()), uri, name }
+    }
+
+    /// A `file` folder at `path`: `URI.file(path)`. A path `URI.file` rejects (four leading slashes) keeps its folder,
+    /// as it opened before folders carried a URI, with the path as given for its `uri`.
+    pub fn file(path: PathBuf, name: String) -> WorkspaceFolder {
+        WorkspaceFolder { uri: Uri::file_or_given(&path.to_string_lossy()), fs_path: path, name }
+    }
+
+    pub fn uri(&self) -> &Uri {
+        &self.uri
+    }
+
+    /// `uri.fsPath`: the folder's path, also for a folder of another scheme (labels, comparisons, the host's data).
+    pub fn fs_path(&self) -> &Path {
+        &self.fs_path
+    }
+
+    /// The folder on the local disk: `fs_path` of a `file` folder, `None` for another scheme, whose folder only its
+    /// file system provider reads (`FileService.withProvider`).
+    pub fn local_path(&self) -> Option<&Path> {
+        (self.uri.scheme == "file").then_some(self.fs_path.as_path())
+    }
+
+    /// `extUri.isEqualOrParent(URI.file(path), folder.uri)`, as `isInsideWorkspace` and `getWorkspaceFolder` compare a
+    /// local path: only a `file` folder holds it, by path components (case-sensitive, as the Linux disk provider).
+    pub fn holds_file(&self, path: &Path) -> bool {
+        self.local_path().is_some_and(|folder| path.starts_with(folder))
+    }
+}
+
+impl Workspace {
+    /// A folder, or a workspace file when the path has the `.code-workspace` extension (`hasWorkspaceFileExtension`)
+    /// or is an untitled workspace's file.
+    pub fn open(path: PathBuf) -> Workspace {
+        let workspace = Workspace::unread(path);
+        match workspace.file {
+            Some(file) => Workspace::from_file(file),
+            None => workspace,
+        }
+    }
+
+    /// `open` without reading a workspace file, for a window that reads it when it opens (windowImpl.ts `reload`
+    /// resolves `config.workspace` after the vetoes).
+    pub fn unread(path: PathBuf) -> Workspace {
+        match path.extension().is_some_and(|extension| extension == WORKSPACE_EXTENSION) || is_untitled_workspace(&path) {
+            true => Workspace { file: Some(path), folders: Vec::new(), transient: false },
+            false => Workspace::folder(path),
+        }
+    }
+
+    /// windowsMainService.ts `resolveOpenable` of a folder URI: a `file` one as `open` takes its path, a folder of
+    /// another scheme as it is (`doResolveRemoteOpenable`: no disk check), named by `basenameOrAuthority`
+    /// (workspace.ts `toWorkspaceFolder`).
+    pub fn open_uri(uri: Uri) -> Workspace {
+        if uri.scheme == "file" {
+            return Workspace::open(PathBuf::from(uri.fs_path()));
+        }
+        let name = uri.basename_or_authority().to_owned();
+        Workspace { file: None, folders: vec![WorkspaceFolder::new(uri, name)], transient: false }
+    }
+
+    pub fn folder(path: PathBuf) -> Workspace {
+        let name = path.file_name().map_or_else(|| path.to_string_lossy(), |name| name.to_string_lossy()).into_owned();
+        Workspace { file: None, folders: vec![WorkspaceFolder::file(path, name)], transient: false }
+    }
+
+    /// A folder by its URI (`--folder-uri`, `vscode.openFolder`): a `file` one as `folder`.
+    pub fn folder_uri(uri: Uri) -> Workspace {
+        if uri.scheme == "file" {
+            return Workspace::folder(PathBuf::from(uri.fs_path()));
+        }
+        let name = uri.basename_or_authority().to_owned();
+        Workspace { file: None, folders: vec![WorkspaceFolder::new(uri, name)], transient: false }
+    }
+
+    /// A workspace file that cannot be read or parsed has no folders, as `WorkspaceConfigurationModelParser` leaves them.
+    pub fn from_file(file: PathBuf) -> Workspace {
+        let content = std::fs::read_to_string(&file).unwrap_or_default();
+        let raw = json::parse(&content, &mut Vec::new(), ParseOptions { allow_trailing_comma: true, allow_empty_content: true, ..ParseOptions::default() });
+        let raw = raw.unwrap_or_default();
+        let configured = raw["folders"].as_array().cloned().unwrap_or_default();
+        let folders = to_workspace_folders(&configured, &file);
+        Workspace { transient: raw["transient"] == true, file: Some(file), folders }
+    }
+
+    /// `Workspace.getFolder`: the folder closest to `resource`, compared as `local_folder_key` (case kept on Linux).
+    pub fn folder_of(&self, resource: &Path) -> Option<&WorkspaceFolder> {
+        let resource = local_folder_key(resource);
+        self.folders
+            .iter()
+            .filter(|folder| resource.starts_with(&local_folder_key(folder.fs_path())))
+            .max_by_key(|folder| folder.fs_path().components().count())
+    }
+
+    /// `Workspace.getFolder` of a resource of `scheme` at `path`: the closest folder of that scheme, as
+    /// `TernarySearchTree.forUris` keys by scheme before the path; a `file` folder compared as `folder_of`, another
+    /// scheme's by path components, case kept.
+    pub fn folder_of_resource(&self, scheme: &str, path: &Path) -> Option<&WorkspaceFolder> {
+        let key = local_folder_key(path);
+        self.folders
+            .iter()
+            .filter(|folder| folder.uri().scheme == scheme)
+            .filter(|folder| match folder.local_path() {
+                Some(folder) => key.starts_with(&local_folder_key(folder)),
+                None => path.starts_with(folder.fs_path()),
+            })
+            .max_by_key(|folder| folder.fs_path().components().count())
+    }
+
+    /// virtualWorkspace.ts `getVirtualWorkspaceLocation`: the first folder's URI when every folder is virtual. The
+    /// workspace file is always on the disk here.
+    pub fn virtual_location(&self) -> Option<&Uri> {
+        let first = self.folders.first()?;
+        self.folders.iter().all(|folder| is_virtual_resource(folder.uri())).then_some(first.uri())
+    }
+
+    /// `isVirtualWorkspace`.
+    pub fn is_virtual(&self) -> bool {
+        self.virtual_location().is_some()
+    }
+
+    /// `hasVirtualWorkspaceContent`: any folder is virtual.
+    pub fn has_virtual_content(&self) -> bool {
+        self.folders.iter().any(|folder| is_virtual_resource(folder.uri()))
+    }
+
+    /// `ILabelService.getWorkspaceLabel` (medium verbosity): the folder name, or the file name without the
+    /// extension and " (Workspace)".
+    pub fn label(&self) -> String {
+        match &self.file {
+            Some(file) if is_untitled_workspace(file) => "Untitled (Workspace)".to_owned(),
+            Some(file) => {
+                let name = file.file_name().unwrap_or_default().to_string_lossy();
+                let name = name.strip_suffix(&format!(".{WORKSPACE_EXTENSION}")).unwrap_or(&name);
+                format!("{name} (Workspace)")
+            }
+            None => self.folders.first().map(|folder| folder.name.clone()).unwrap_or_default(),
+        }
+    }
+}
+
+/// virtualWorkspace.ts `isVirtualResource`.
+pub fn is_virtual_resource(uri: &Uri) -> bool {
+    uri.scheme != "file" && uri.scheme != "vscode-remote"
+}
+
+/// `isUntitledWorkspace`: `<user data>/Workspaces/<id>/workspace.json`. Read from the path's shape, as the
+/// config crate does not know the user data folder.
+pub fn is_untitled_workspace(file: &Path) -> bool {
+    let home = file.parent().and_then(Path::parent);
+    file.file_name().is_some_and(|name| name == UNTITLED_WORKSPACE_NAME) && home.and_then(Path::file_name).is_some_and(|name| name == "Workspaces")
+}
+
+/// `toWorkspaceFolders`: `path` entries resolved against the workspace file's folder, `uri` entries of any scheme,
+/// duplicates dropped.
+pub fn to_workspace_folders(configured: &[Value], workspace_file: &Path) -> Vec<WorkspaceFolder> {
+    stored_folders(configured, workspace_file).into_iter().map(|(folder, _)| folder).collect()
+}
+
+/// A `file` folder at `path`, named `name` or after its last segment.
+fn local_folder(path: PathBuf, name: Option<&str>) -> WorkspaceFolder {
+    let name = name.map(str::to_owned).unwrap_or_else(|| path.file_name().map_or_else(|| path.to_string_lossy(), |name| name.to_string_lossy()).into_owned());
+    WorkspaceFolder::file(path, name)
+}
+
+/// `extUri.getComparisonKey` of a folder: a `file` folder's path as `local_folder_key` keys it; another scheme's URI as
+/// `toString` writes it (authority and a drive letter lowercased, fragment kept), path case kept, as no file system
+/// provider here says its paths ignore case. The two never equal each other: a path does not start with `<scheme>:`.
+pub fn folder_key(folder: &WorkspaceFolder) -> String {
+    match folder.local_path() {
+        Some(path) => local_folder_key(path),
+        None => folder.uri().to_string(false),
+    }
+}
+
+/// `extUri.getComparisonKey` of a `file` path: its case kept on Linux, where the disk provider is `PathCaseSensitive`,
+/// else as `comparison_key` folds it.
+pub fn local_folder_key(path: &Path) -> String {
+    if true { format!("{}/", path.to_string_lossy().trim_end_matches('/')) } else { comparison_key(path) }
+}
+
+/// `toWorkspaceFolders` keeping each folder's entry (`IWorkspaceFolder.raw`).
+fn stored_folders(configured: &[Value], workspace_file: &Path) -> Vec<(WorkspaceFolder, Value)> {
+    let relative_to = workspace_file.parent().unwrap_or(Path::new("/"));
+    let mut folders: Vec<(WorkspaceFolder, Value)> = Vec::new();
+    for configured in configured {
+        let name = configured["name"].as_str().filter(|name| !name.is_empty());
+        let folder = match (configured["path"].as_str(), configured["uri"].as_str()) {
+            (Some(""), _) => None,
+            (Some(path), _) => Some(local_folder(resolve(relative_to, path), name)),
+            (None, Some(uri)) if uri.starts_with("file://") && false => Uri::parse(uri).ok().map(|uri| local_folder(PathBuf::from(uri.fs_path()), name)),
+            (None, Some(uri)) if uri.starts_with("file://") => uri.strip_prefix("file://").map(|rest| local_folder(PathBuf::from(percent_decode(&rest[rest.find('/').unwrap_or(rest.len())..])), name)),
+            // `URI.parse`, its path made absolute.
+            (None, Some(uri)) => Uri::parse(uri).and_then(|uri| match uri.path.starts_with('/') {
+                true => Ok(uri),
+                false => uri.with(|uri| uri.path = format!("/{}", uri.path)),
+            }).ok().map(|uri| {
+                let name = name.map(str::to_owned).unwrap_or_else(|| uri.basename_or_authority().to_owned());
+                WorkspaceFolder::new(uri, name)
+            }),
+            (None, None) => None,
+        };
+        let Some(folder) = folder else { continue };
+        if folders.iter().any(|(other, _)| folder_key(other) == folder_key(&folder)) {
+            continue;
+        }
+        folders.push((folder, configured.clone()));
+    }
+    folders
+}
+
+/// configurationService.ts `doUpdateFolders` on the workspace file's `folders`: the entries of the folders left
+/// after `to_remove`, then `to_add` (folder and name) at `index` or the end, skipping folders already there and
+/// paths that are not folders. `None` when nothing changed.
+pub fn updated_folders(configured: &[Value], workspace_file: &Path, to_add: &[(WorkspaceFolder, Option<String>)], to_remove: &[WorkspaceFolder], index: Option<usize>) -> Option<Vec<Value>> {
+    let current = stored_folders(configured, workspace_file);
+    let removed = |folder: &WorkspaceFolder| to_remove.iter().any(|remove| folder_key(remove) == folder_key(folder));
+    let mut entries: Vec<Value> = current.iter().filter(|(folder, _)| !removed(folder)).map(|(_, entry)| entry.clone()).collect();
+    let mut changed = entries.len() != current.len();
+    let config_folder = workspace_file.parent().unwrap_or(Path::new("/"));
+    let kept = to_workspace_folders(&entries, workspace_file);
+    let mut added = Vec::new();
+    for (folder, name) in to_add {
+        if kept.iter().any(|kept| folder_key(kept) == folder_key(folder)) {
+            continue;
+        }
+        match folder.local_path() {
+            None => added.push(stored_uri_folder(folder.uri(), name.as_deref())),
+            // A path that cannot be read is added, as the `stat` error is ignored.
+            Some(path) if path.metadata().is_ok_and(|metadata| !metadata.is_dir()) => {}
+            Some(path) => added.push(stored_folder(path, false, name.as_deref(), config_folder)),
+        }
+    }
+    if !added.is_empty() {
+        changed = true;
+        let at = index.filter(|index| *index < entries.len()).unwrap_or(entries.len());
+        entries.splice(at..at, added);
+    }
+    changed.then_some(entries)
+}
+
+/// `getStoredWorkspaceFolder` for a `file` folder: a path relative to the workspace file's folder unless
+/// `force_absolute`, and the name when given.
+pub fn stored_folder(folder: &Path, force_absolute: bool, name: Option<&str>, config_folder: &Path) -> Value {
+    let path = match force_absolute {
+        true => folder.to_string_lossy().into_owned(),
+        false => match relative_path(config_folder, folder) {
+            relative if relative.is_empty() => ".".to_owned(),
+            relative => relative,
+        },
+    };
+    let mut entry = crate::json_value::Map::new();
+    if let Some(name) = name {
+        entry.insert("name".into(), Value::String(name.to_owned()));
+    }
+    entry.insert("path".into(), Value::String(path));
+    Value::Object(entry)
+}
+
+/// `getStoredWorkspaceFolder` for a folder of another scheme: its URI, unencoded, after the name when given.
+pub fn stored_uri_folder(uri: &Uri, name: Option<&str>) -> Value {
+    let mut entry = crate::json_value::Map::new();
+    if let Some(name) = name {
+        entry.insert("name".into(), Value::String(name.to_owned()));
+    }
+    entry.insert("uri".into(), Value::String(uri.to_string(true)));
+    Value::Object(entry)
+}
+
+/// `rewriteWorkspaceFileForNewLocation`: the workspace file's text with its folders stored for `target`, relative
+/// where possible when it was untitled, else absolute as they were; the rest of the text kept.
+pub fn rewrite_for_new_location(content: &str, source: &Path, target: &Path) -> String {
+    let raw = json::parse(content, &mut Vec::new(), ParseOptions { allow_trailing_comma: true, allow_empty_content: true, ..ParseOptions::default() }).unwrap_or_default();
+    let configured: Vec<Value> = raw["folders"].as_array().cloned().unwrap_or_default();
+    let from_untitled = is_untitled_workspace(source);
+    let target_folder = target.parent().unwrap_or(Path::new("/"));
+    let mut rewritten = Vec::new();
+    for entry in &configured {
+        let Some((folder, _)) = stored_folders(std::slice::from_ref(entry), source).into_iter().next() else { continue };
+        if folder.local_path().is_none() {
+            rewritten.push(entry.clone());
+            continue;
+        }
+        let absolute = !from_untitled && entry["path"].as_str().is_none_or(|path| Path::new(path).has_root());
+        rewritten.push(stored_folder(folder.fs_path(), absolute, entry["name"].as_str(), target_folder));
+    }
+    let options = crate::json_edit::FormattingOptions { insert_spaces: false, tab_size: 4, eol: "\n".into() };
+    let edits = crate::json_edit::set_property(content, &[json::Segment::Key("folders".into())], Some(&Value::Array(rewritten)), &options);
+    crate::json_edit::apply_edits(content, &edits)
+}
+
+/// Node's `path.relative(from, to)` for absolute paths.
+fn relative_path(from: &Path, to: &Path) -> String {
+    let from: Vec<Component> = from.components().collect();
+    let to: Vec<Component> = to.components().collect();
+    let common = from.iter().zip(&to).take_while(|(a, b)| a == b).count();
+    let mut parts: Vec<String> = vec!["..".to_owned(); from.len() - common];
+    parts.extend(to[common..].iter().map(|component| component.as_os_str().to_string_lossy().into_owned()));
+    parts.join("/")
+}
+
+/// Node's `path.resolve(base, path)`: lexical, `..` and `.` removed, symbolic links kept.
+fn resolve(base: &Path, path: &str) -> PathBuf {
+    let mut resolved = PathBuf::new();
+    // workspaces.ts `toWorkspaceFolders` takes an absolute path as `URI.file`: `/One` keeps no drive on Windows.
+    let joined = if Path::new(path).has_root() { PathBuf::from(path) } else { base.join(path) };
+    for component in joined.components() {
+        match component {
+            Component::ParentDir => _ = resolved.pop(),
+            Component::CurDir => {}
+            other => resolved.push(other),
+        }
+    }
+    resolved
+}
+
+/// `extUriBiasedIgnorePathCase.getComparisonKey` on macOS: the lowercase path with a trailing separator, so
+/// `starts_with` checks whole segments.
+fn comparison_key(path: &Path) -> String {
+    let mut key = path.to_string_lossy().to_lowercase();
+    if false {
+        key = key.replace('\\', "/");
+    }
+    if !key.ends_with('/') {
+        key.push('/');
+    }
+    key
+}
+
+fn percent_decode(text: &str) -> String {
+    let bytes = text.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut index = 0;
+    while index < bytes.len() {
+        let hex = bytes.get(index + 1..index + 3).and_then(|hex| std::str::from_utf8(hex).ok()).and_then(|hex| u8::from_str_radix(hex, 16).ok());
+        match (bytes[index], hex) {
+            (b'%', Some(byte)) => {
+                out.push(byte);
+                index += 3;
+            }
+            (byte, _) => {
+                out.push(byte);
+                index += 1;
+            }
+        }
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+/// The `toWorkspaceFolders` and `getFolder` cases of platform/workspace/test/common/workspace.test.ts.

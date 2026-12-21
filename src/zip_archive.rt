@@ -1,0 +1,289 @@
+//! Stored and zip64 central-directory reads from exthost/src/zip.rs. Deflate is refused; extract plans bytes, it does not touch a disk.
+
+pub const MAX_READ_SIZE: usize = 64 << 20;
+
+const END_OF_CENTRAL_DIRECTORY: u32 = 0x0605_4b50;
+const CENTRAL_DIRECTORY_HEADER: u32 = 0x0201_4b50;
+const LOCAL_FILE_HEADER: u32 = 0x0403_4b50;
+const ZIP64_END_OF_CENTRAL_DIRECTORY_LOCATOR: u32 = 0x0706_4b50;
+const ZIP64_END_OF_CENTRAL_DIRECTORY: u32 = 0x0606_4b50;
+const ZIP64_EXTENDED_INFORMATION: u16 = 0x0001;
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Entry {
+    pub name: String,
+    pub mode: u32,
+    method: u16,
+    crc: u32,
+    compressed_size: u64,
+    size: u64,
+    header_offset: u64,
+}
+
+#[derive(Debug)]
+pub struct Archive {
+    bytes: Vec<u8>,
+    pub entries: Vec<Entry>,
+}
+
+pub fn crc32(data: &[u8]) -> u32 {
+    let mut crc = 0xffff_ffffu32;
+    for &byte in data {
+        crc ^= byte as u32;
+        for _ in 0..8 {
+            if crc & 1 != 0 {
+                crc = (crc >> 1) ^ 0xedb8_8320;
+            } else {
+                crc >>= 1;
+            }
+        }
+    }
+    !crc
+}
+
+fn u16_at(bytes: &[u8], at: usize) -> Result<u16, String> {
+    if at.saturating_add(2) > bytes.len() {
+        return Err("truncated zip field".into());
+    }
+    Ok((bytes[at] as u16) | ((bytes[at + 1] as u16) << 8))
+}
+
+fn u32_at(bytes: &[u8], at: usize) -> Result<u32, String> {
+    if at.saturating_add(4) > bytes.len() {
+        return Err("truncated zip field".into());
+    }
+    Ok((bytes[at] as u32) | ((bytes[at + 1] as u32) << 8) | ((bytes[at + 2] as u32) << 16) | ((bytes[at + 3] as u32) << 24))
+}
+
+fn u64_at(bytes: &[u8], at: usize) -> Result<u64, String> {
+    if at.saturating_add(8) > bytes.len() {
+        return Err("truncated zip field".into());
+    }
+    let mut value = 0u64;
+    for index in 0..8 {
+        value |= (bytes[at + index] as u64) << (8 * index);
+    }
+    Ok(value)
+}
+
+fn zip64_extended_information(extra: &[u8]) -> Result<Option<&[u8]>, String> {
+    let mut rest = extra;
+    while rest.len() >= 4 {
+        let id = u16_at(rest, 0)?;
+        let length = u16_at(rest, 2)? as usize;
+        if rest.len() < 4 + length {
+            return Ok(None);
+        }
+        let data = &rest[4..4 + length];
+        if id == ZIP64_EXTENDED_INFORMATION {
+            return Ok(Some(data));
+        }
+        rest = &rest[4 + length..];
+    }
+    Ok(None)
+}
+
+fn find_eocd(bytes: &[u8]) -> Result<usize, String> {
+    let search_from = bytes.len().saturating_sub(22 + 0xffff);
+    let mut at = bytes.len().saturating_sub(21);
+    while at > search_from {
+        at -= 1;
+        if u32_at(bytes, at)? == END_OF_CENTRAL_DIRECTORY {
+            return Ok(at);
+        }
+    }
+    Err("end of central directory record signature not found".into())
+}
+
+impl Archive {
+    pub fn open(bytes: Vec<u8>) -> Result<Archive, String> {
+        let end = find_eocd(&bytes)?;
+        let mut count = u16_at(&bytes, end + 10)? as u64;
+        let mut at = u32_at(&bytes, end + 16)? as u64;
+        if count == 0xffff || at == 0xffff_ffff {
+            if end < 20 || u32_at(&bytes, end - 20)? != ZIP64_END_OF_CENTRAL_DIRECTORY_LOCATOR {
+                return Err("invalid zip64 end of central directory locator signature".into());
+            }
+            let record = u64_at(&bytes, end - 12)?;
+            let record_at = usize::try_from(record).map_err(|_| "invalid zip64 end of central directory record signature".to_string())?;
+            if record.saturating_add(56) > bytes.len() as u64 || u32_at(&bytes, record_at)? != ZIP64_END_OF_CENTRAL_DIRECTORY {
+                return Err("invalid zip64 end of central directory record signature".into());
+            }
+            count = u64_at(&bytes, record_at + 32)?;
+            at = u64_at(&bytes, record_at + 48)?;
+        }
+        let mut entries = Vec::new();
+        let mut index = 0u64;
+        while index < count {
+            let header = usize::try_from(at).map_err(|_| "invalid central directory file header signature".to_string())?;
+            if at.saturating_add(46) > bytes.len() as u64 || u32_at(&bytes, header)? != CENTRAL_DIRECTORY_HEADER {
+                return Err("invalid central directory file header signature".into());
+            }
+            let flags = u16_at(&bytes, header + 8)?;
+            if flags & 1 != 0 {
+                return Err("encrypted entries are not supported".into());
+            }
+            let name_length = u16_at(&bytes, header + 28)? as usize;
+            let extra_length = u16_at(&bytes, header + 30)? as usize;
+            let comment_length = u16_at(&bytes, header + 32)? as usize;
+            let external_attributes = u32_at(&bytes, header + 38)?;
+            let name_at = header + 46;
+            let name_bytes = bytes.get(name_at..name_at + name_length).ok_or_else(|| "entry name past the end of the archive".to_string())?;
+            let unix_mode = match external_attributes >> 16 {
+                0 => 0o100644,
+                mode => mode,
+            };
+            let name = String::from_utf8_lossy(name_bytes).into_owned();
+            let mut size = u32_at(&bytes, header + 24)? as u64;
+            let mut compressed_size = u32_at(&bytes, header + 20)? as u64;
+            let mut header_offset = u32_at(&bytes, header + 42)? as u64;
+            if size == 0xffff_ffff || compressed_size == 0xffff_ffff || header_offset == 0xffff_ffff {
+                let extra_at = name_at + name_length;
+                let extra = bytes.get(extra_at..extra_at + extra_length).ok_or_else(|| "extra field past the end of the archive".to_string())?;
+                let info = zip64_extended_information(extra)?.ok_or_else(|| "expected zip64 extended information extra field".to_string())?;
+                let mut cursor = 0usize;
+                for (value, what) in [(&mut size, "uncompressed size"), (&mut compressed_size, "compressed size"), (&mut header_offset, "relative offset of local header")] {
+                    if *value == 0xffff_ffff {
+                        if cursor + 8 > info.len() {
+                            return Err(format!("zip64 extended information extra field does not include {what}"));
+                        }
+                        *value = u64_at(info, cursor)?;
+                        cursor += 8;
+                    }
+                }
+            }
+            entries.push(Entry {
+                name,
+                mode: unix_mode & 0o777,
+                method: u16_at(&bytes, header + 10)?,
+                crc: u32_at(&bytes, header + 16)?,
+                compressed_size,
+                size,
+                header_offset,
+            });
+            let step = 46u64 + name_length as u64 + extra_length as u64 + comment_length as u64;
+            at = at.saturating_add(step);
+            index += 1;
+        }
+        Ok(Archive { bytes, entries })
+    }
+
+    pub fn entry(&self, name: &str) -> Option<&Entry> {
+        self.entries.iter().find(|entry| entry.name == name)
+    }
+
+    pub fn read(&self, entry: &Entry) -> Result<Vec<u8>, String> {
+        if entry.size > MAX_READ_SIZE as u64 {
+            return Err(format!("entry too large to read into memory: {}", entry.name));
+        }
+        let mut contents = Vec::new();
+        self.copy(entry, &mut contents)?;
+        Ok(contents)
+    }
+
+    pub fn copy(&self, entry: &Entry, out: &mut Vec<u8>) -> Result<u64, String> {
+        if entry.method == 8 {
+            return Err("deflate is not in this slice".into());
+        }
+        let at = usize::try_from(entry.header_offset).map_err(|_| format!("invalid local file header signature: {}", entry.name))?;
+        if entry.header_offset.saturating_add(30) > self.bytes.len() as u64 || u32_at(&self.bytes, at)? != LOCAL_FILE_HEADER {
+            return Err(format!("invalid local file header signature: {}", entry.name));
+        }
+        let name_length = u16_at(&self.bytes, at + 26)? as u64;
+        let extra_length = u16_at(&self.bytes, at + 28)? as u64;
+        let start = entry.header_offset.saturating_add(30).saturating_add(name_length).saturating_add(extra_length);
+        let end = start.saturating_add(entry.compressed_size);
+        if end > self.bytes.len() as u64 {
+            return Err(format!("{} runs past the end of the archive", entry.name));
+        }
+        let start_at = start as usize;
+        let end_at = end as usize;
+        let data = &self.bytes[start_at..end_at];
+        if entry.method != 0 {
+            return Err(format!("unsupported compression method {}: {}", entry.method, entry.name));
+        }
+        let declared = usize::try_from(entry.size).map_err(|_| format!("{} inflates past its declared size", entry.name))?;
+        if data.len() > declared {
+            return Err(format!("{} inflates past its declared size", entry.name));
+        }
+        out.extend_from_slice(data);
+        let sum = crc32(data);
+        if data.len() as u64 != entry.size || sum != entry.crc {
+            return Err(format!("invalid CRC or size: {}", entry.name));
+        }
+        Ok(entry.size)
+    }
+
+    pub fn extract_plan(&self, source_path: &str) -> Result<Vec<(String, Vec<u8>)>, String> {
+        let prefix = format!("{source_path}/");
+        let mut plan = Vec::new();
+        for entry in &self.entries {
+            let Some(file_name) = entry.name.strip_prefix(&prefix).filter(|name| !name.is_empty()) else { continue };
+            if invalid_extract_name(file_name) {
+                return Err(format!("Error extracting {file_name}. Invalid file."));
+            }
+            if file_name.ends_with('/') || file_name.ends_with('\\') {
+                plan.push((file_name.to_string(), Vec::new()));
+                continue;
+            }
+            let mut bytes = Vec::new();
+            self.copy(entry, &mut bytes)?;
+            plan.push((file_name.to_string(), bytes));
+        }
+        Ok(plan)
+    }
+}
+
+fn invalid_extract_name(name: &str) -> bool {
+    if name.starts_with('/') || name.starts_with('\\') {
+        return true;
+    }
+    name.split(['/', '\\']).any(|segment| segment == ".." || segment.contains(':'))
+}
+
+fn push_u16(out: &mut Vec<u8>, value: u16) {
+    out.push((value & 0xff) as u8);
+    out.push((value >> 8) as u8);
+}
+
+fn push_u32(out: &mut Vec<u8>, value: u32) {
+    out.extend_from_slice(&[(value & 0xff) as u8, ((value >> 8) & 0xff) as u8, ((value >> 16) & 0xff) as u8, (value >> 24) as u8]);
+}
+
+pub fn write_stored(files: &[(&str, &[u8])]) -> Vec<u8> {
+    let mut out = Vec::new();
+    let mut central = Vec::new();
+    for (name, contents) in files {
+        let sum = crc32(contents);
+        let offset = out.len() as u32;
+        let fields = |out: &mut Vec<u8>| {
+            out.extend_from_slice(&[20, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
+            push_u32(out, sum);
+            push_u32(out, contents.len() as u32);
+            push_u32(out, contents.len() as u32);
+            push_u16(out, name.len() as u16);
+            push_u16(out, 0);
+        };
+        push_u32(&mut out, LOCAL_FILE_HEADER);
+        fields(&mut out);
+        out.extend_from_slice(name.as_bytes());
+        out.extend_from_slice(contents);
+        push_u32(&mut central, CENTRAL_DIRECTORY_HEADER);
+        central.extend_from_slice(&[20, 3]);
+        fields(&mut central);
+        central.extend_from_slice(&[0; 6]);
+        push_u32(&mut central, 0o100755u32 << 16);
+        push_u32(&mut central, offset);
+        central.extend_from_slice(name.as_bytes());
+    }
+    let central_offset = out.len() as u32;
+    out.extend_from_slice(&central);
+    push_u32(&mut out, END_OF_CENTRAL_DIRECTORY);
+    out.extend_from_slice(&[0; 4]);
+    push_u16(&mut out, files.len() as u16);
+    push_u16(&mut out, files.len() as u16);
+    push_u32(&mut out, central.len() as u32);
+    push_u32(&mut out, central_offset);
+    push_u16(&mut out, 0);
+    out
+}

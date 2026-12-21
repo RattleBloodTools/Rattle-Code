@@ -1,0 +1,70 @@
+//! vscode-userdata path joins and atomic-write names from files/src/user_data.rs. No disk and no watcher.
+
+pub const SCHEME: &str = "vscode-userdata";
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Resource {
+    pub scheme: String,
+    pub path: String,
+}
+
+impl Resource {
+    pub fn new(scheme: &str, path: &str) -> Resource {
+        Resource { scheme: scheme.to_string(), path: path.to_string() }
+    }
+}
+
+pub struct FileUserDataProvider {
+    user_home: String,
+}
+
+impl FileUserDataProvider {
+    pub fn new(user_home: &str) -> FileUserDataProvider {
+        FileUserDataProvider { user_home: user_home.to_string() }
+    }
+
+    pub fn enforce_atomic_write_file(&self, resource: &Resource) -> bool {
+        let path = &to_file_system_resource(resource).path;
+        let (Some(name), Some(location)) = (file_name(path), parent(path)) else { return false };
+        let key = |text: &str| text.to_lowercase();
+        let in_default_profile = key(location) == key(&self.user_home) && ["settings.json", "keybindings.json", "tasks.json"].contains(&name);
+        let profiles = profiles_home(&self.user_home);
+        let in_profile = parent(location).is_some_and(|profiles_dir: &str| key(profiles_dir) == key(&profiles))
+            && ["settings.json", "keybindings.json", "tasks.json", "extensions.json"].contains(&name);
+        in_default_profile || in_profile
+    }
+}
+
+pub fn to_file_system_resource(resource: &Resource) -> Resource {
+    Resource { scheme: "file".into(), path: resource.path.clone() }
+}
+
+pub fn to_user_data_resource(resource: &Resource) -> Resource {
+    Resource { scheme: SCHEME.into(), path: resource.path.clone() }
+}
+
+fn profiles_home(user_home: &str) -> String {
+    let sep = if user_home.contains('\\') && !user_home.contains('/') { '\\' } else { '/' };
+    format!("{}{sep}profiles", user_home.trim_end_matches(['/', '\\']))
+}
+
+fn trimmed_path(path: &str) -> &str {
+    let trimmed = path.trim_end_matches(['/', '\\']);
+    if trimmed.is_empty() { path } else { trimmed }
+}
+
+fn file_name(path: &str) -> Option<&str> {
+    let path = trimmed_path(path);
+    if path == "/" || path == "\\" {
+        return None;
+    }
+    let index = path.rfind(['/', '\\'])?;
+    let name = &path[index + 1..];
+    if name.is_empty() { None } else { Some(name) }
+}
+
+fn parent(path: &str) -> Option<&str> {
+    let path = trimmed_path(path);
+    let index = path.rfind(['/', '\\'])?;
+    if index == 0 { Some(&path[..1]) } else { Some(&path[..index]) }
+}
