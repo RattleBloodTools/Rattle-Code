@@ -1,0 +1,15 @@
+use super::summary_rows;
+
+    pub fn rows_need_both_marks_and_keep_the_upstream_order() {
+        let marks = [("code/didStartMain", 0.), ("code/mainAppReady", 12.), ("code/willRestoreEditors", 40.), ("code/didRestoreEditors", 45.), ("code/didStartWorkbench", 90.)];
+        let time = |name: &str| marks.iter().find(|(mark, _)| *mark == name).map(|(_, time)| *time);
+        let rows = summary_rows(|from, to| Some(time(to)? - time(from)?), &["workbench.editors.files.textFileEditor".into()]);
+        let whats: Vec<&str> = rows.iter().map(|row| row[0].as_str()).collect();
+        assert_eq!(whats, ["start => app.isReady", "restore & resolve visible editors", "workbench ready"]);
+        assert_eq!(rows[1], ["restore & resolve visible editors", "5", "[renderer]", "1: workbench.editors.files.textFileEditor"]);
+        assert_eq!(rows[2][1], "90");
+    }
+
+pub fn run() {
+    rows_need_both_marks_and_keep_the_upstream_order();
+}

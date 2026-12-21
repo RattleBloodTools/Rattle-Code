@@ -1,0 +1,31 @@
+// Adapted from RSCode native/crates/app/src/workbench/text_model_resolver.rs
+//! textModelResolverService.ts `ResourceModelCollection.providers`: the text content providers extensions register
+//! with `$registerTextContentProvider`, asked newest first for the text of a resource of their scheme. The model
+//! lifetime of `ResourceModelCollection` is `EditorGroup::release_models`.
+
+use crate::json_value::Value;
+
+/// Handles and schemes, newest first.
+#[derive(Default)]
+pub struct ContentProviders(Vec<(Value, String)>);
+
+impl ContentProviders {
+    /// `registerTextModelContentProvider`: `unshift`, the newest provider of a scheme is asked first.
+    pub fn register(&mut self, handle: Value, scheme: String) {
+        self.0.insert(0, (handle, scheme));
+    }
+
+    pub fn unregister(&mut self, handle: &Value) {
+        self.0.retain(|(registered, _)| registered != handle);
+    }
+
+    /// `hasTextModelContentProvider`.
+    pub fn has(&self, scheme: &str) -> bool {
+        self.0.iter().any(|(_, registered)| registered == scheme)
+    }
+
+    pub fn handles(&self, scheme: &str) -> Vec<Value> {
+        self.0.iter().filter(|(_, registered)| registered == scheme).map(|(handle, _)| handle.clone()).collect()
+    }
+}
+

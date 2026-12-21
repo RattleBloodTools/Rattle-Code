@@ -1,0 +1,22 @@
+
+    use super::*;
+
+    /// length.test.ts "Basic".
+    pub fn adding_a_length_with_lines_restarts_the_columns() {
+        let l1 = Length::new(100, 10);
+        assert_eq!(l1 + Length::new(100, 10), Length::new(200, 10));
+        assert_eq!(l1 + Length::new(0, 10), Length::new(100, 20));
+    }
+
+    /// length.test.ts "lengthDiffNonNeg".
+    pub fn the_length_until_an_earlier_offset_is_zero() {
+        assert_eq!(Length::new(100, 10).until(Length::new(100, 20)), Length::new(0, 10));
+        assert_eq!(Length::new(100, 10).until(Length::new(101, 20)), Length::new(1, 20));
+        assert_eq!(Length::new(101, 30).until(Length::new(101, 20)), Length::ZERO);
+        assert_eq!(Length::new(102, 10).until(Length::new(101, 20)), Length::ZERO);
+    }
+
+pub fn run() {
+    adding_a_length_with_lines_restarts_the_columns();
+    the_length_until_an_earlier_offset_is_zero();
+}

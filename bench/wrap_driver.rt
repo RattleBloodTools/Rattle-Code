@@ -1,0 +1,15 @@
+fn main() {
+    let mode = std::env::args().nth(1).expect("general or fast");
+    let options = word_wrap::WrapOptions { column: 100, viewport_wrapping: false, tab_size: 4, indent: word_wrap::WrappingIndent::Same, keep_all: false, wrap_on_escaped_line_feeds: false, columns_for_full_width_char: 2., two_cell_full_width: false, break_before: word_wrap::BREAK_BEFORE.into(), break_after: word_wrap::BREAK_AFTER.into() };
+    let classifier = word_wrap::Classifier::new(word_wrap::BREAK_BEFORE, word_wrap::BREAK_AFTER);
+    let mut count = 0;
+    for round in 0..10 {
+        for index in 0..22408 {
+            let text = format!("    let line_{index} = compute_value({round}, 42); // ASCII source line");
+            let result = match mode.as_str() { "general" => word_wrap::line_breaks_reference(&classifier, &text, &options, &[]), "fast" => word_wrap::line_breaks(&classifier, &text, &options, &[]), _ => panic!("unknown mode") };
+            assert!(result.is_none());
+            count += 1;
+        }
+    }
+    println!("OK {}", count);
+}

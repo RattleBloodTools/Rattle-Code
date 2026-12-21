@@ -1,0 +1,13 @@
+// Adapted from RSCode: native/crates/app/src/editor/edit.rs
+/// `IModelContentChange`: 1-based lines and UTF-16 columns and offsets in the text before the change.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ContentChange {
+    pub start_line: usize,
+    pub start_column: usize,
+    pub end_line: usize,
+    pub end_column: usize,
+    pub range_offset: usize,
+    pub range_length: usize,
+    pub text: String,
+}
+
