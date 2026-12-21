@@ -1,0 +1,230 @@
+
+
+use super::*;
+
+fn file_uri(path: &str) -> Value {
+    Value::Object(vec![("$mid".to_owned(),Value::from((1).clone())),("scheme".to_owned(),Value::String("file".to_owned())),("authority".to_owned(),Value::String("".to_owned())),("path".to_owned(),Value::from((path).clone())),("query".to_owned(),Value::String("".to_owned())),("fragment".to_owned(),Value::String("".to_owned()))].into_iter().collect())
+}
+
+fn code_cell(source: &str) -> Value {
+    Value::Object(vec![("cellKind".to_owned(),Value::from((CODE).clone())),("language".to_owned(),Value::String("typescript".to_owned())),("source".to_owned(),Value::from((source).clone())),("outputs".to_owned(),Value::Array(Vec::new())),("metadata".to_owned(),Value::Object(Map::new()))].into_iter().collect())
+}
+
+fn notebook(sources: &[&str]) -> NotebookModel {
+    let cells: Vec<Value> = sources.iter().map(|source| code_cell(source)).collect();
+    NotebookModel::new(file_uri("/w/a.nb"), "test", &Value::Object(vec![("metadata".to_owned(),Value::Object(Map::new())),("cells".to_owned(),Value::from((cells).clone()))].into_iter().collect()), Value::Object(Map::new())).0
+}
+
+fn texts(model: &NotebookModel, all: &[NewCellText]) -> Vec<String> {
+    model.cells.iter().map(|cell| all.iter().find(|text| text.uri == cell.uri).expect("created").source.clone()).collect()
+}
+
+
+fn cell_uris_encode_the_handle_in_base_7_and_the_scheme() {
+    let uri = cell_uri(&file_uri("/w/a.nb"), 0);
+    assert_eq!(uri["scheme"], CELL_SCHEME);
+    assert_eq!(uri["fragment"], "W0sZmlsZQ==");
+    assert_eq!(cell_uri(&file_uri("/w/a.nb"), 7)["fragment"], "X10sZmlsZQ==");
+    assert_eq!(parse_cell_uri(&cell_uri(&file_uri("/w/a.nb"), 50)), Some((file_uri("/w/a.nb"), 50)));
+}
+
+
+fn edits_apply_from_the_last_index_and_send_one_event() {
+    let (mut model, mut created) = {
+        let cells = vec![code_cell("a"), code_cell("b"), code_cell("c")];
+        NotebookModel::new(file_uri("/w/a.nb"), "test", &Value::Object(vec![("cells".to_owned(),Value::from((cells).clone()))].into_iter().collect()), Value::Object(Map::new()))
+    };
+    let edits = [Value::Object(vec![("editType".to_owned(),Value::from((1).clone())),("index".to_owned(),Value::from((0).clone())),("count".to_owned(),Value::from((1).clone())),("cells".to_owned(),Value::Array(Vec::new()))].into_iter().collect()), Value::Object(vec![("editType".to_owned(),Value::from((1).clone())),("index".to_owned(),Value::from((2).clone())),("count".to_owned(),Value::from((1).clone())),("cells".to_owned(),Value::Array(Vec::new()))].into_iter().collect())];
+    let applied = model.apply_edits(&edits).unwrap();
+    created.extend(applied.added);
+    assert_eq!(texts(&model, &created), ["b"]);
+    assert_eq!(applied.removed.len(), 2);
+    let event = applied.event.unwrap();
+    assert_eq!(event["versionId"], 1);
+    assert_eq!(event["rawEvents"][0]["changes"][0][0], 2);
+    assert_eq!(event["rawEvents"][1]["changes"][0][0], 0);
+    assert!(model.dirty);
+}
+
+
+fn inserted_cells_get_new_handles_and_their_text() {
+    let mut model = notebook(&["a"]);
+    let applied = model.apply_edits(&[Value::Object(vec![("editType".to_owned(),Value::from((1).clone())),("index".to_owned(),Value::from((0).clone())),("count".to_owned(),Value::from((0).clone())),("cells".to_owned(),Value::Array(vec![Value::from((code_cell("x")).clone()),Value::from((code_cell("y")).clone())]))].into_iter().collect())]).unwrap();
+    assert_eq!(model.cells.iter().map(|cell| cell.handle).collect::<Vec<_>>(), [1, 2, 0]);
+    assert_eq!(applied.added.iter().map(|text| text.source.as_str()).collect::<Vec<_>>(), ["x", "y"]);
+    let dto = &applied.event.unwrap()["rawEvents"][0]["changes"][0][2][0];
+    assert_eq!(dto["source"], Value::Array(vec![Value::String("x".to_owned())]));
+    assert_eq!(dto["handle"], 1);
+}
+
+
+fn transient_changes_leave_the_notebook_clean() {
+    let cells = vec![code_cell("a")];
+    let (mut model, _) = NotebookModel::new(file_uri("/w/a.nb"), "test", &Value::Object(vec![("cells".to_owned(),Value::from((cells).clone()))].into_iter().collect()), Value::Object(vec![("transientOutputs".to_owned(),Value::from((true).clone())),("transientCellMetadata".to_owned(),Value::Object(vec![("trusted".to_owned(),Value::from((true).clone()))].into_iter().collect()))].into_iter().collect()));
+    let output = Value::Object(vec![("outputId".to_owned(),Value::String("o1".to_owned())),("items".to_owned(),Value::Array(vec![Value::Object(vec![("mime".to_owned(),Value::String("text/plain".to_owned())),("valueBytes".to_owned(),Value::Array(vec![Value::from((104).clone()),Value::from((105).clone())]))].into_iter().collect())]))].into_iter().collect());
+    let applied = model.apply_edits(&[Value::Object(vec![("editType".to_owned(),Value::from((2).clone())),("index".to_owned(),Value::from((0).clone())),("outputs".to_owned(),Value::Array(vec![Value::from((output).clone())]))].into_iter().collect())]).unwrap();
+    assert_eq!(applied.event.unwrap()["rawEvents"][0]["outputs"][0]["items"][0]["valueBytes"], Value::Object(vec![("$vsbuffer".to_owned(),Value::String("aGk=".to_owned()))].into_iter().collect()));
+    model.apply_edits(&[Value::Object(vec![("editType".to_owned(),Value::from((8).clone())),("index".to_owned(),Value::from((0).clone())),("metadata".to_owned(),Value::Object(vec![("trusted".to_owned(),Value::from((true).clone()))].into_iter().collect()))].into_iter().collect())]).unwrap();
+    model.apply_edits(&[Value::Object(vec![("editType".to_owned(),Value::from((9).clone())),("handle".to_owned(),Value::from((0).clone())),("internalMetadata".to_owned(),Value::Object(vec![("executionOrder".to_owned(),Value::from((1).clone()))].into_iter().collect()))].into_iter().collect())]).unwrap();
+    assert!(!model.dirty);
+    assert_eq!(model.version_id, 3);
+    model.apply_edits(&[Value::Object(vec![("editType".to_owned(),Value::from((8).clone())),("index".to_owned(),Value::from((0).clone())),("metadata".to_owned(),Value::Object(vec![("inputCollapsed".to_owned(),Value::from((true).clone()))].into_iter().collect()))].into_iter().collect())]).unwrap();
+    assert!(model.dirty);
+    assert_eq!(model.cells[0].metadata, Value::Object(vec![("trusted".to_owned(),Value::from((true).clone())),("inputCollapsed".to_owned(),Value::from((true).clone()))].into_iter().collect()));
+}
+
+
+fn notebook_output_metadata_is_optional_in_the_dto() {
+    let output: Output = Output::from_value(&Value::Object(vec![("outputId".to_owned(),Value::String("o1".to_owned())),("items".to_owned(),Value::Array(Vec::new()))].into_iter().collect())).unwrap();
+    assert!(output.dto().get("metadata").is_none());
+
+    let output: Output = Output::from_value(&Value::Object(vec![("outputId".to_owned(),Value::String("o1".to_owned())),("items".to_owned(),Value::Array(Vec::new())),("metadata".to_owned(),Value::Object(vec![("custom".to_owned(),Value::from((true).clone()))].into_iter().collect()))].into_iter().collect())).unwrap();
+    assert_eq!(output.dto()["metadata"], Value::Object(vec![("custom".to_owned(),Value::from((true).clone()))].into_iter().collect()));
+}
+
+
+fn output_items_find_their_cell_by_output_id() {
+    let mut model = notebook(&["a", "b"]);
+    let output = Value::Object(vec![("outputId".to_owned(),Value::String("o1".to_owned())),("items".to_owned(),Value::Array(vec![Value::Object(vec![("mime".to_owned(),Value::String("text/plain".to_owned())),("valueBytes".to_owned(),Value::Array(vec![Value::from((1).clone())]))].into_iter().collect())]))].into_iter().collect());
+    model.apply_edits(&[Value::Object(vec![("editType".to_owned(),Value::from((2).clone())),("handle".to_owned(),Value::from((1).clone())),("outputs".to_owned(),Value::Array(vec![Value::from((output).clone())]))].into_iter().collect())]).unwrap();
+    let item = Value::Object(vec![("mime".to_owned(),Value::String("text/plain".to_owned())),("valueBytes".to_owned(),Value::Object(vec![("$vsbuffer".to_owned(),Value::String("Ag==".to_owned()))].into_iter().collect()))].into_iter().collect());
+    let applied = model.apply_edits(&[Value::Object(vec![("editType".to_owned(),Value::from((7).clone())),("outputId".to_owned(),Value::String("o1".to_owned())),("append".to_owned(),Value::from((true).clone())),("items".to_owned(),Value::Array(vec![Value::from((item).clone())]))].into_iter().collect())]).unwrap();
+    assert_eq!(model.cells[1].outputs[0].items.iter().map(|item| item.data.clone()).collect::<Vec<_>>(), [vec![1], vec![2]]);
+    assert_eq!(applied.event.unwrap()["rawEvents"][0]["index"], 1);
+    // An output no cell has any more drops the edit.
+    let applied = model.apply_edits(&[Value::Object(vec![("editType".to_owned(),Value::from((7).clone())),("outputId".to_owned(),Value::String("gone".to_owned())),("items".to_owned(),Value::Array(Vec::new()))].into_iter().collect())]).unwrap();
+    assert!(applied.event.is_none());
+}
+
+
+fn output_items_ignore_missing_output_with_explicit_index() {
+    let mut model = notebook(&["a"]);
+    // notebookCellTextModel.ts changeOutputItems ignores a missing output even when the cell is known.
+    for edit in [
+        Value::Object(vec![("editType".to_owned(),Value::from((7).clone())),("index".to_owned(),Value::from((0).clone())),("outputId".to_owned(),Value::String("gone".to_owned())),("items".to_owned(),Value::Array(Vec::new()))].into_iter().collect()),
+        Value::Object(vec![("editType".to_owned(),Value::from((7).clone())),("index".to_owned(),Value::from((0).clone())),("items".to_owned(),Value::Array(Vec::new()))].into_iter().collect()),
+    ] {
+        let applied = model.apply_edits(&[edit]).unwrap();
+        assert!(applied.event.is_none());
+        assert_eq!(model.version_id, 0);
+        assert!(!model.dirty);
+    }
+}
+
+
+fn snapshots_leave_out_transient_metadata() {
+    let cells = vec![Value::Object(vec![("cellKind".to_owned(),Value::from((CODE).clone())),("language".to_owned(),Value::String("python".to_owned())),("source".to_owned(),Value::String("x".to_owned())),("outputs".to_owned(),Value::Array(Vec::new())),("metadata".to_owned(),Value::Object(vec![("keep".to_owned(),Value::from((1).clone())),("drop".to_owned(),Value::from((2).clone()))].into_iter().collect()))].into_iter().collect())];
+    let (model, _) = NotebookModel::new(file_uri("/w/a.nb"), "test", &Value::Object(vec![("cells".to_owned(),Value::from((cells).clone())),("metadata".to_owned(),Value::Object(vec![("doc".to_owned(),Value::from((1).clone()))].into_iter().collect()))].into_iter().collect()), Value::Object(vec![("transientCellMetadata".to_owned(),Value::Object(vec![("drop".to_owned(),Value::from((true).clone()))].into_iter().collect()))].into_iter().collect()));
+    let snapshot = model.snapshot(|_| "x2".into());
+    assert_eq!(snapshot["cells"][0]["metadata"], Value::Object(vec![("keep".to_owned(),Value::from((1).clone()))].into_iter().collect()));
+    assert_eq!(snapshot["cells"][0]["source"], "x2");
+    assert_eq!(snapshot["metadata"], Value::Object(vec![("doc".to_owned(),Value::from((1).clone()))].into_iter().collect()));
+}
+
+/// notebookCommon.test.ts "Notebook stream compression".
+const STREAM_CASES: [(&str, &str); 22] = [
+    ("", ""),
+    ("plain\ntext", "plain\ntext"),
+    ("abcdef\rxy", "xycdef"),
+    ("abcdef\rxy\rz", "zycdef"),
+    ("xy\rlonger\rz", "zonger"),
+    ("abc\r", "abc\r"),
+    ("abc\r\r", "abc"),
+    ("abc\r\r\r", "abc"),
+    ("abcdef\rxy\r", "xycdef\r"),
+    ("abc\r\n", "abc\n"),
+    ("abc\r\r\n", "abc\n"),
+    ("abc\rx\ndef\ry", "xbc\nyef"),
+    ("abc\u{2028}def\rx\u{2029}ghi\ry", "abc\u{2028}xef\u{2029}yhi"),
+    ("\u{6f22}\u{5b57}\rX", "X\u{5b57}"),
+    ("\u{1f600}xyz\rA", "A\u{fffd}xyz"),
+    ("abc\x08\x08X\rY", "YX"),
+    ("a\n\x08", "a\n\x08"),
+    ("abc\r\x08X", "abcX"),
+    ("$$\r\r", "$"),
+    ("abc\r$xy", "abc\r$xy"),
+    ("abc\r$xy\nq\rr", "$xy\nr"),
+    ("price $5\nabcdef\rxy", "price $5\nxycdef"),
+];
+
+
+fn stream_compression_preserves_overwrite_line_ending_backspace_unicode_and_dollar_semantics() {
+    for (input, expected) in STREAM_CASES {
+        assert_eq!(String::from_utf8(compress_output_item_streams(vec![input.as_bytes().to_vec()])).unwrap(), expected, "{input:?}");
+    }
+}
+
+
+fn stream_compression_preserves_normalization_when_input_is_split_across_byte_buffers() {
+    for (input, expected) in STREAM_CASES {
+        let bytes = input.as_bytes();
+        for index in 0..=bytes.len() {
+            let result = compress_output_item_streams(vec![bytes[..index].to_vec(), bytes[index..].to_vec()]);
+            assert_eq!(String::from_utf8(result).unwrap(), expected, "{input:?} split at {index}");
+        }
+    }
+}
+
+
+fn stream_compression_combines_thousands_of_carriage_return_segments_on_one_line() {
+    let input = format!("abcdefghijklmnop{}\n", "\r01234567\rxy\rz".repeat(4000));
+    assert_eq!(compress_output_item_streams(vec![input.into_bytes()]), b"zy234567ijklmnop\n");
+}
+
+
+fn a_stream_moving_the_cursor_up_replaces_the_previous_last_line() {
+    assert_eq!(compress_output_item_streams(vec![b"1\n2\n".to_vec(), b"\x1b[A3\n".to_vec()]), b"1\n23\n");
+    assert_eq!(compress_output_item_streams(vec![b"no line feed".to_vec(), b"\x1b[Ax".to_vec()]), b"no line feed\x1b[Ax");
+}
+
+/// markupCell.ts creates a markup cell's editor in edit mode and disposes it with the row; a code template keeps
+/// its model after the row leaves, until listView.ts gives it to the next row, the last new row first.
+
+fn cell_list_editors_follow_the_rendered_rows() {
+    let mut list = CellList::default();
+    assert!(list.render(&[(1, true, false), (2, false, false), (3, true, false)]));
+    assert!(list.has_editor(1) && !list.has_editor(2) && list.has_editor(3));
+    assert!(list.render(&[(2, false, true), (3, true, false)]));
+    assert!(list.has_editor(1) && list.has_editor(2), "a released template keeps cell 1, markup 2 edits");
+    assert!(!list.render(&[(2, false, true), (3, true, false)]), "the same rows change no editor");
+    assert!(list.render(&[(4, true, false), (5, true, false)]));
+    assert!(!list.has_editor(1) && !list.has_editor(2) && !list.has_editor(3) && list.has_editor(4) && list.has_editor(5));
+}
+
+pub fn run(){backspace_equivalence();cell_uris_encode_the_handle_in_base_7_and_the_scheme();edits_apply_from_the_last_index_and_send_one_event();inserted_cells_get_new_handles_and_their_text();transient_changes_leave_the_notebook_clean();notebook_output_metadata_is_optional_in_the_dto();output_items_find_their_cell_by_output_id();output_items_ignore_missing_output_with_explicit_index();snapshots_leave_out_transient_metadata();stream_compression_preserves_overwrite_line_ending_backspace_unicode_and_dollar_semantics();stream_compression_preserves_normalization_when_input_is_split_across_byte_buffers();stream_compression_combines_thousands_of_carriage_return_segments_on_one_line();a_stream_moving_the_cursor_up_replaces_the_previous_last_line();cell_list_editors_follow_the_rendered_rows();}
+
+fn reference_backspace(mut text: Vec<u16>) -> Vec<u16> {
+    loop {
+        let mut kept = Vec::with_capacity(text.len());
+        let mut index = 0;
+        while index < text.len() {
+            if text[index] != u16::from(b'\n') && text.get(index + 1) == Some(&8) {
+                index += 2;
+                continue;
+            }
+            kept.push(text[index]);
+            index += 1;
+        }
+        if kept.len() == text.len() {
+            return kept;
+        }
+        text = kept;
+    }
+}
+
+fn backspace_equivalence(){
+    let alphabet=[97u16,10,8,0xd800,0xdc00];
+    let mut count=0;
+    for len in 0..=7 {
+        let mut cases=1usize;
+        for _ in 0..len {cases*=alphabet.len();}
+        for code in 0..cases {
+            let mut value=code;
+            let mut input=Vec::new();
+            for _ in 0..len{input.push(alphabet[value%alphabet.len()]);value/=alphabet.len();}
+            assert_eq!(fix_backspace(input.clone()),reference_backspace(input));
+            count+=1;
+        }
+    }
+    assert_eq!(count,97656);
+}

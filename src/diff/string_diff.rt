@@ -1,0 +1,39 @@
+// Adapted from RSCode: native/crates/diff/src/string_diff.rs
+//! `stringDiff` of base/common/diff/diff.ts, the char diff `computeMoreMinimalEdits` runs on a formatter's edit.
+//! Upstream runs `LcsDiff` over UTF-16 char codes; this runs the Myers diff of this crate over chars, which finds
+//! an edit script of the same length (they can pick different ones among equal-length scripts).
+
+use std::ops::Range;
+
+use crate::diff::algorithms::{Sequence, Timeout, myers};
+
+struct Chars(Vec<char>);
+
+impl Sequence for Chars {
+    fn element(&self, offset: usize) -> u32 {
+        self.0[offset] as u32
+    }
+
+    fn len(&self) -> usize {
+        self.0.len()
+    }
+
+    fn boundary_score(&self, _: usize) -> i32 {
+        0
+    }
+
+    fn strongly_equal(&self, offset1: usize, offset2: usize) -> bool {
+        self.0[offset1] == self.0[offset2]
+    }
+}
+
+/// The changed char ranges of `original` and `modified`, in order.
+pub fn string_diff(original: &str, modified: &str) -> Vec<(Range<usize>, Range<usize>)> {
+    let (original, modified) = (Chars(original.chars().collect()), Chars(modified.chars().collect()));
+    myers(&original, &modified, &Timeout::infinite())
+        .diffs
+        .into_iter()
+        .map(|diff| (diff.seq1.start..diff.seq1.end, diff.seq2.start..diff.seq2.end))
+        .collect()
+}
+

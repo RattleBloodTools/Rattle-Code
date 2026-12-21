@@ -1,0 +1,33 @@
+fn reference_backspace(mut text: Vec<u16>) -> Vec<u16> {
+    loop {
+        let mut kept = Vec::with_capacity(text.len());
+        let mut index = 0;
+        while index < text.len() {
+            if text[index] != u16::from(b'\n') && text.get(index + 1) == Some(&8) {
+                index += 2;
+                continue;
+            }
+            kept.push(text[index]);
+            index += 1;
+        }
+        if kept.len() == text.len() {
+            return kept;
+        }
+        text = kept;
+    }
+}
+
+fn main(){
+    let mode=std::env::args().nth(1).expect("reference or compact");
+    assert!(mode=="reference" || mode=="compact");
+    let count=4194304usize;
+    // Exact same input for both algorithms: 4M groups of four UTF-16 units (32 MiB).
+    // Each pass deletes only the non-overlapping pairs as in the original.
+    let mut input=Vec::with_capacity(count*4+1);
+    for _ in 0..count {input.extend_from_slice(&[97u16,97,8,10]);}
+    let result=if mode=="reference"{reference_backspace(input)}else{notebook::fix_backspace(input)};
+    assert_eq!(result.len(),count*2);
+    let mut checksum=0u64;
+    for (i,unit) in result.iter().enumerate(){assert_eq!(*unit,if i%2==0{97}else{10});checksum=checksum.wrapping_mul(16777619).wrapping_add(*unit as u64);}
+    println!("OK {} {}",count*4,checksum);
+}

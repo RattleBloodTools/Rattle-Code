@@ -1,0 +1,179 @@
+
+    use std::path::PathBuf;
+
+    use super::*;
+
+    fn lines(text: &str) -> Vec<String> {
+        text.split('\n').map(str::to_string).collect()
+    }
+
+    fn side(path: &str) -> Option<Side> {
+        Some(Side { scheme: "file".into(), path: PathBuf::from(path) })
+    }
+
+    fn computed(original: &[String], modified: &[String]) -> FileDiff {
+        let mut file = FileDiff::new(side("/a.txt"), side("/a.txt"), None);
+        file.update((original, 1), (modified, 1), DiffOptions::default(), 3, 3);
+        file
+    }
+
+    fn line(original: Option<usize>, modified: Option<usize>) -> Row {
+        Row::Line { original, modified }
+    }
+
+    
+    fn side_by_side_fills_the_shorter_side_and_inline_stacks_deleted_over_inserted() {
+        let (original, modified) = (lines("a\nb\nc"), lines("a\nB\nx\nc"));
+        let file = computed(&original, &modified);
+        assert_eq!(file.rows(&original, modified.len(), true, false, &[], &[]), vec![line(Some(0), Some(0)), line(Some(1), Some(1)), line(None, Some(2)), line(Some(2), Some(3))]);
+        assert_eq!(file.rows(&original, modified.len(), false, false, &[], &[]), vec![line(Some(0), Some(0)), line(Some(1), None), line(None, Some(1)), line(None, Some(2)), line(Some(2), Some(3))]);
+    }
+
+    
+    fn unchanged_regions_hide_behind_one_row_until_revealed() {
+        let original: Vec<String> = (1..=20).map(|line| format!("line {line}")).collect();
+        let mut modified = original.clone();
+        modified[9] = "changed".into();
+        let mut file = computed(&original, &modified);
+        let rows = file.rows(&original, modified.len(), true, false, &[], &[]);
+        // Lines 1-6 and 14-20 hide, 3 context lines on each side of line 10.
+        assert_eq!(rows[0], Row::Hidden { region: 0, lines: 6 });
+        assert_eq!(rows[1], line(Some(6), Some(6)));
+        assert_eq!(rows[8], Row::Hidden { region: 1, lines: 7 });
+        assert_eq!(rows.len(), 9);
+        file.unchanged[0].show_all();
+        assert_eq!(file.rows(&original, modified.len(), true, false, &[], &[]).len(), 14);
+    }
+
+    
+    fn view_zones_follow_their_line_and_leave_the_rest_to_the_fill() {
+        let (original, modified) = (lines("a\nb\nc"), lines("a\nB\nx\nc"));
+        let file = computed(&original, &modified);
+        let rows = file.rows(&original, modified.len(), true, false, &[(2, 30.)], &[(2, 50.), (3, 10.)]);
+        assert_eq!(rows[2], Row::Zones { original: Some(1), modified: Some(1), height: 50. });
+        assert_eq!(rows[4], Row::Zones { original: None, modified: Some(2), height: 10. });
+        // Inline, the original has no comments controller (`isEditorInlineOriginal`).
+        let rows = file.rows(&original, modified.len(), false, false, &[], &[(2, 50.)]);
+        assert_eq!(rows[3], Row::Zones { original: None, modified: Some(1), height: 50. });
+    }
+
+    
+    fn the_room_follows_the_last_line_even_when_it_hides() {
+        let (original, modified) = (lines("a\nb\nc"), lines("a\nB\nx\nc"));
+        let mut file = computed(&original, &modified);
+        file.room = (20., 40.);
+        let rows = file.rows(&original, modified.len(), true, false, &[], &[(4, 30.)]);
+        assert_eq!(rows.last(), Some(&Row::Zones { original: Some(2), modified: Some(3), height: 70. }));
+        let original: Vec<String> = (1..=20).map(|line| format!("line {line}")).collect();
+        let mut modified = original.clone();
+        modified[9] = "changed".into();
+        let mut file = computed(&original, &modified);
+        file.room = (0., 40.);
+        let rows = file.rows(&original, modified.len(), true, false, &[], &[]);
+        assert_eq!(rows[rows.len() - 2..], [Row::Hidden { region: 1, lines: 7 }, Row::Zones { original: None, modified: Some(19), height: 40. }]);
+    }
+
+    
+    fn an_added_file_diffs_against_an_empty_model() {
+        let modified = lines("one\ntwo");
+        let mut file = FileDiff::new(None, side("/new.txt"), None);
+        file.update((&empty_model(), 0), (&modified, 1), DiffOptions::default(), 3, 3);
+        assert_eq!(file.status(), Some("A"));
+        assert_eq!(file.rows(&empty_model(), modified.len(), true, false, &[], &[]), vec![line(Some(0), Some(0)), line(None, Some(1))]);
+    }
+
+    
+    fn changing_the_algorithm_realigns_an_added_file_with_a_final_newline() {
+        let modified = lines("added\n");
+        let mut file = FileDiff::new(None, side("/new.txt"), None);
+        let rows = |file: &FileDiff| file.rows(&empty_model(), modified.len(), true, false, &[], &[]);
+        file.update((&empty_model(), 0), (&modified, 1), DiffOptions::default(), 3, 3);
+        assert_eq!(rows(&file), [line(None, Some(0)), line(Some(0), Some(1))]);
+        let builtin = DiffOptions { algorithm: diff::DiffAlgorithm::Advanced, ..Default::default() };
+        file.update((&empty_model(), 0), (&modified, 1), builtin, 3, 3);
+        assert_eq!(rows(&file), [line(Some(0), Some(0)), line(None, Some(1))]);
+    }
+
+    
+    fn each_side_editor_gets_whitespace_where_its_side_has_no_line() {
+        let (original, modified) = (lines("a\nb\nc"), lines("a\nB\nx\nc"));
+        let file = computed(&original, &modified);
+        let rows = file.rows(&original, modified.len(), true, false, &[], &[]);
+        assert_eq!(file.side_layout(&rows, ZoneSide::Original, &[], 18., 24.), (vec![(2, 18.)], vec![]));
+        assert_eq!(file.side_layout(&rows, ZoneSide::Modified, &[], 18., 24.), (vec![], vec![]));
+        // Inline the deleted line is whitespace in the modified editor.
+        let rows = file.rows(&original, modified.len(), false, false, &[], &[]);
+        assert_eq!(file.side_layout(&rows, ZoneSide::Modified, &[], 18., 24.), (vec![(1, 18.)], vec![]));
+        // A comment zone of 50 below modified line 2 stays; the original fills it with 50 less its own 30.
+        let rows = file.rows(&original, modified.len(), true, false, &[(2, 30.)], &[(2, 50.)]);
+        assert_eq!(file.side_layout(&rows, ZoneSide::Modified, &[(2, 50.)], 18., 24.), (vec![], vec![]));
+        assert_eq!(file.side_layout(&rows, ZoneSide::Original, &[(2, 30.)], 18., 24.), (vec![(2, 38.)], vec![]));
+    }
+
+    
+    fn a_hidden_region_folds_its_lines_behind_the_placeholder() {
+        let original: Vec<String> = (1..=20).map(|line| format!("line {line}")).collect();
+        let mut modified = original.clone();
+        modified[9] = "changed".into();
+        let file = computed(&original, &modified);
+        let rows = file.rows(&original, modified.len(), true, false, &[], &[]);
+        assert_eq!(file.side_layout(&rows, ZoneSide::Modified, &[], 18., 24.), (vec![(0, 24.), (13, 24.)], vec![0..6, 13..20]));
+    }
+
+    
+    fn name_counts_files_and_collapse_all_flips_every_file() {
+        let mut input = MultiDiffInput::new(None, Some("Changes".into()), vec![FileDiff::new(side("/a"), side("/a"), None)]);
+        assert_eq!(input.name(), "Changes (1 file)");
+        input.files.push(FileDiff::new(side("/b"), None, None));
+        assert_eq!(input.name(), "Changes (2 files)");
+        assert_eq!(input.files[1].status(), Some("D"));
+        input.set_all_collapsed(true);
+        assert!(input.all_collapsed());
+        input.files[0].collapsed = false;
+        assert!(!input.all_collapsed());
+    }
+
+    
+    fn navigation_walks_the_changes_then_the_next_file_and_wraps() {
+        let original: Vec<String> = (1..=20).map(|line| format!("line {line}")).collect();
+        let mut modified = original.clone();
+        modified[1] = "two".into();
+        modified[17] = "eighteen".into();
+        let mut input = MultiDiffInput::new(None, None, vec![computed(&original, &modified), computed(&original, &modified)]);
+        input.files[1].collapsed = true;
+        assert_eq!(input.navigate(true), Some((0, Some(2))));
+        // Line 18 sits in no hidden region: 3 context lines after line 2 and before 18 hide lines 6-14.
+        assert_eq!(input.navigate(true), Some((0, Some(18))));
+        assert_eq!(input.navigate(true), Some((1, Some(2))));
+        assert!(!input.files[1].collapsed);
+        assert_eq!(input.navigate(false), Some((0, Some(18))));
+        assert_eq!(input.navigate(false), Some((0, Some(2))));
+        assert_eq!(input.navigate(false), Some((1, Some(18))));
+        input.reveal(0, Some(10));
+        assert!(input.files[0].unchanged.iter().all(|region| !region.hidden_modified().contains(10)));
+    }
+
+    /// multiDiffEditorWidget.test.ts: 'highlights text next to replaced text of an inline diff without the
+    /// replacement', and the change without inner changes of the legacy algorithm.
+    
+    fn an_original_range_maps_to_the_modified_document_around_replaced_and_deleted_text() {
+        let range = diff::Range::new;
+        let changes = diff::compute_diff(&lines("a\none foo two\nc\ngone\nd"), &lines("x\ny\na\none baz two\nc\nd"), DiffOptions::default()).changes;
+        assert_eq!(map_to_modified_document(range(2, 1, 2, 5), &changes), Some(range(4, 1, 4, 5)), "ends where the replaced text starts");
+        assert_eq!(map_to_modified_document(range(2, 8, 2, 12), &changes), Some(range(4, 8, 4, 12)), "starts where it ends");
+        assert_eq!(map_to_modified_document(range(3, 1, 3, 2), &changes), Some(range(5, 1, 5, 2)), "an unchanged line");
+        assert_eq!(map_to_modified_document(range(4, 2, 4, 3), &changes), None, "deleted text");
+
+        let legacy = [LineRangeMapping::new(LineRange::new(2, 3), LineRange::new(4, 5))];
+        assert_eq!(map_to_modified_document(range(2, 1, 2, 9), &legacy), Some(range(4, 1, 5, 1)));
+        assert_eq!(map_to_modified_document(range(2, 1, 4, 5), &legacy), Some(range(4, 1, 6, 5)));
+    }
+
+    
+    fn the_header_sticks_to_the_viewport_top_within_its_file() {
+        assert_eq!(sticky_header_top(100., 300., 0., 32.), 100.);
+        assert_eq!(sticky_header_top(100., 300., 150., 32.), 150.);
+        assert_eq!(sticky_header_top(100., 300., 1000., 32.), 368.);
+    }
+
+pub fn run(){side_by_side_fills_the_shorter_side_and_inline_stacks_deleted_over_inserted();unchanged_regions_hide_behind_one_row_until_revealed();view_zones_follow_their_line_and_leave_the_rest_to_the_fill();the_room_follows_the_last_line_even_when_it_hides();an_added_file_diffs_against_an_empty_model();changing_the_algorithm_realigns_an_added_file_with_a_final_newline();each_side_editor_gets_whitespace_where_its_side_has_no_line();a_hidden_region_folds_its_lines_behind_the_placeholder();name_counts_files_and_collapse_all_flips_every_file();navigation_walks_the_changes_then_the_next_file_and_wraps();an_original_range_maps_to_the_modified_document_around_replaced_and_deleted_text();the_header_sticks_to_the_viewport_top_within_its_file();}

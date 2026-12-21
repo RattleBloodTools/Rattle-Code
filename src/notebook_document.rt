@@ -1,0 +1,116 @@
+//! Notebook document commands that splice cells, select them, and switch kind through the notebook model.
+use crate::json_value::Value;
+use crate::notebook::{NotebookModel, MARKUP, CODE};
+
+#[derive(Clone, Debug)]
+pub struct CellDraft {
+    pub kind: u64,
+    pub language: String,
+    pub source: String,
+    pub mime: Option<String>,
+}
+
+pub struct NotebookDocument {
+    pub model: NotebookModel,
+    pub sources: Vec<String>,
+    pub focus: usize,
+    pub selections: Vec<(usize, usize)>,
+}
+
+impl NotebookDocument {
+    pub fn new(path: &str, cells: Vec<CellDraft>) -> Self {
+        let values: Vec<Value> = cells.iter().map(CellDraft::to_value).collect();
+        let data = obj(vec![("metadata", obj(Vec::new())), ("cells", Value::Array(values))]);
+        let (model, _) = NotebookModel::new(notebook_uri(path), "jupyter-notebook", &data, obj(Vec::new()));
+        let sources = cells.into_iter().map(|cell| cell.source).collect();
+        NotebookDocument { model, sources, focus: 0, selections: vec![(0, 1)] }
+    }
+
+    pub fn splice(&mut self, index: usize, count: usize, cells: Vec<CellDraft>) -> Result<(), String> {
+        let values: Vec<Value> = cells.iter().map(CellDraft::to_value).collect();
+        let edit = obj(vec![("editType", Value::from(1u32)), ("index", Value::from(index)), ("count", Value::from(count)), ("cells", Value::Array(values))]);
+        self.model.apply_edits(&[edit])?;
+        let sources: Vec<String> = cells.into_iter().map(|cell| cell.source).collect();
+        self.sources.splice(index..index + count, sources);
+        Ok(())
+    }
+
+    pub fn set_selections(&mut self, ranges: Vec<(usize, usize)>) {
+        self.focus = ranges.first().map_or(0, |range| range.0);
+        self.selections = ranges;
+    }
+
+    pub fn selected_indices(&self) -> Vec<usize> {
+        let len = self.model.cells.len();
+        let mut indices = Vec::new();
+        for (start, end) in &self.selections {
+            for index in *start..(*end).min(len) {
+                if !indices.contains(&index) {
+                    indices.push(index);
+                }
+            }
+        }
+        indices
+    }
+
+    pub fn set_metadata(&mut self, metadata: Value) -> Result<(), String> {
+        let edit = obj(vec![("editType", Value::from(5u32)), ("metadata", metadata)]);
+        self.model.apply_edits(&[edit])?;
+        Ok(())
+    }
+
+    pub fn append_output(&mut self, index: usize, output_id: &str, mime: &str, bytes: &[u8]) -> Result<(), String> {
+        let item = obj(vec![("mime", Value::from(mime)), ("data", Value::Array(bytes.iter().map(|byte| Value::from(*byte)).collect()))]);
+        let output = obj(vec![("outputId", Value::from(output_id)), ("metadata", obj(Vec::new())), ("items", Value::Array(vec![item]))]);
+        let edit = obj(vec![("editType", Value::from(2u32)), ("index", Value::from(index)), ("append", Value::from(true)), ("outputs", Value::Array(vec![output]))]);
+        self.model.apply_edits(&[edit])?;
+        Ok(())
+    }
+
+    pub fn set_language(&mut self, index: usize, language: &str) -> Result<(), String> {
+        let cell = self.model.cells.get(index).ok_or_else(|| format!("model index out of range {index}"))?;
+        let (kind, cell_language, mime) = (cell.kind, cell.language.clone(), cell.mime.clone());
+        let to_markup = language == "markdown" && cell_language != "markdown";
+        let to_code = language != "markdown" && kind == MARKUP;
+        if to_markup && kind == MARKUP { return Ok(()); }
+        if to_markup || to_code {
+            let kind = if to_markup { MARKUP } else { CODE };
+            let mime = if to_markup { Some("text/markdown".to_owned()) } else { mime };
+            let source = self.sources.get(index).cloned().unwrap_or_default();
+            let draft = CellDraft { kind, language: language.to_owned(), source, mime };
+            return self.splice(index, 1, vec![draft]);
+        }
+        let edit = obj(vec![("editType", Value::from(4u32)), ("index", Value::from(index)), ("language", Value::from(language))]);
+        self.model.apply_edits(&[edit])?;
+        Ok(())
+    }
+}
+
+impl CellDraft {
+    pub fn code(language: &str, source: &str) -> Self { CellDraft { kind: CODE, language: language.to_owned(), source: source.to_owned(), mime: None } }
+    pub fn markup(source: &str) -> Self { CellDraft { kind: MARKUP, language: "markdown".to_owned(), source: source.to_owned(), mime: Some("text/markdown".to_owned()) } }
+
+    fn to_value(&self) -> Value {
+        obj(vec![
+            ("cellKind", Value::from(self.kind)),
+            ("language", Value::from(self.language.as_str())),
+            ("source", Value::from(self.source.as_str())),
+            ("mime", match &self.mime { Some(mime) => Value::from(mime.as_str()), None => Value::Null }),
+            ("outputs", Value::Array(Vec::new())),
+            ("metadata", obj(Vec::new())),
+            ("internalMetadata", obj(Vec::new())),
+        ])
+    }
+}
+
+fn notebook_uri(path: &str) -> Value {
+    obj(vec![("$mid", Value::from(1u32)), ("scheme", Value::from("file")), ("authority", Value::from("")), ("path", Value::from(path)), ("query", Value::from("")), ("fragment", Value::from(""))])
+}
+
+fn obj(fields: Vec<(&str, Value)>) -> Value {
+    Value::Object(fields.into_iter().map(|(key, value)| (key.to_owned(), value)).collect())
+}
+
+pub fn cell_ranges(ranges: &[Value]) -> Vec<(usize, usize)> {
+    ranges.iter().map(|range| (range["start"].as_u64().unwrap_or(0) as usize, range["end"].as_u64().unwrap_or(0) as usize)).collect()
+}

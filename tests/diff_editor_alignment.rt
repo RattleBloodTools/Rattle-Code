@@ -1,0 +1,71 @@
+
+    use super::*;
+
+    fn lines(text: &str) -> Vec<String> {
+        text.split('\n').map(str::to_string).collect()
+    }
+
+    
+    fn a_selection_maps_through_the_changes_to_the_other_side() {
+        // "a", "b", "abc", "d" against "a", "X", "b", "aXYZbc", "d": a line inserted, then "XYZ" inserted into a line.
+        let inner = diff::RangeMapping { original: diff::Range::new(3, 2, 3, 2), modified: diff::Range::new(4, 2, 4, 5) };
+        let mappings = [LineRangeMapping::new(LineRange::new(2, 2), LineRange::new(2, 3)), LineRangeMapping { inner_changes: Some(vec![inner]), ..LineRangeMapping::new(LineRange::new(3, 4), LineRange::new(4, 5)) }];
+        let caret = |line, column| Selection::caret(Position::new(line, column));
+        assert_eq!(map_to_other_side(caret(0, 1), &mappings), caret(0, 1), "before every change");
+        assert_eq!(map_to_other_side(caret(1, 0), &mappings), caret(2, 0), "after the inserted line");
+        assert_eq!(map_to_other_side(caret(2, 2), &mappings), caret(3, 5), "after the inserted text");
+        assert_eq!(map_to_other_side(caret(2, 1), &mappings), Selection { anchor: Position::new(3, 1), head: Position::new(3, 4) }, "at the inserted text");
+        assert_eq!(map_to_other_side(caret(3, 0), &mappings), caret(4, 0), "after the changed line");
+    }
+
+    fn aligned(diff: &LinesDiff, original: &[String]) -> Vec<Alignment> {
+        range_alignment(diff, original, true, &[], &[], 1.)
+    }
+
+    
+    fn an_insertion_fills_the_original_side_both_side_by_side_and_inline() {
+        let (original, modified) = (lines("a\nb\nc"), lines("a\nx\ny\nb\nc"));
+        let diff = diff::compute_diff(&original, &modified, DiffOptions::default());
+        let alignments = aligned(&diff, &original);
+        assert_eq!(alignments, vec![Alignment { original: LineRange::new(2, 2), modified: LineRange::new(2, 4), original_height: 0., modified_height: 2., changed: true }]);
+        assert_eq!(view_zones(&diff, &alignments, true, 1.), vec![DiffZone { side: ZoneSide::Original, after_line: 1, height: 2., content: ZoneContent::Fill }]);
+        assert_eq!(view_zones(&diff, &alignments, false, 1.), vec![DiffZone { side: ZoneSide::Original, after_line: 1, height: 2., content: ZoneContent::Fill }]);
+    }
+
+    
+    fn a_deletion_fills_the_modified_side_and_inline_shows_the_deleted_lines_above() {
+        let (original, modified) = (lines("a\nb\nc\nd"), lines("a\nd"));
+        let diff = diff::compute_diff(&original, &modified, DiffOptions::default());
+        let alignments = aligned(&diff, &original);
+        assert_eq!(view_zones(&diff, &alignments, true, 1.), vec![DiffZone { side: ZoneSide::Modified, after_line: 1, height: 2., content: ZoneContent::Fill }]);
+        assert_eq!(
+            view_zones(&diff, &alignments, false, 1.),
+            vec![DiffZone { side: ZoneSide::Modified, after_line: 1, height: 2., content: ZoneContent::Deleted { original: LineRange::new(2, 4), change: 0 } }]
+        );
+    }
+
+    
+    fn inner_changes_split_a_change_into_aligned_stretches() {
+        // Two changed lines, each with unchanged text after its change: one stretch per line, the fill under line 2.
+        let (original, modified) = (lines("let a = 1;\nlet b = 1;\nz"), lines("let a = 2;\nlet b = 2;\nnew one\nnew two\nz"));
+        let diff = diff::compute_diff(&original, &modified, DiffOptions::default());
+        let alignments = aligned(&diff, &original);
+        assert_eq!(alignments.first().map(|a| (a.original, a.modified)), Some((LineRange::new(1, 2), LineRange::new(1, 2))));
+        assert_eq!(view_zones(&diff, &alignments, true, 1.).iter().map(|zone| (zone.side, zone.after_line, zone.height)).collect::<Vec<_>>(), vec![(ZoneSide::Original, 2, 2.)]);
+    }
+
+    
+    fn another_view_zone_of_one_side_fills_the_other() {
+        // A 50px zone below unchanged modified line 1 and a 30px one in the change (below modified line 3); line height 10.
+        let (original, modified) = (lines("a\nb\nc"), lines("a\nb\nx\nc"));
+        let diff = diff::compute_diff(&original, &modified, DiffOptions::default());
+        let zones = additional_heights([(3, 20.), (1, 50.), (3, 10.)].into_iter());
+        assert_eq!(zones, vec![(1, 50.), (3, 30.)]);
+        let alignments = range_alignment(&diff, &original, true, &[], &zones, 10.);
+        assert_eq!(view_zones(&diff, &alignments, true, 10.).iter().map(|zone| (zone.side, zone.after_line, zone.height)).collect::<Vec<_>>(), vec![(ZoneSide::Original, 1, 50.), (ZoneSide::Original, 2, 40.)]);
+        // The original side's zone below line 1 fills the modified side instead.
+        let alignments = range_alignment(&diff, &original, true, &[(1, 50.)], &[], 10.);
+        assert_eq!(view_zones(&diff, &alignments, true, 10.).iter().map(|zone| (zone.side, zone.after_line, zone.height)).collect::<Vec<_>>(), vec![(ZoneSide::Modified, 1, 50.), (ZoneSide::Original, 2, 10.)]);
+    }
+
+pub fn run(){a_selection_maps_through_the_changes_to_the_other_side();an_insertion_fills_the_original_side_both_side_by_side_and_inline();a_deletion_fills_the_modified_side_and_inline_shows_the_deleted_lines_above();inner_changes_split_a_change_into_aligned_stretches();another_view_zone_of_one_side_fills_the_other();}
