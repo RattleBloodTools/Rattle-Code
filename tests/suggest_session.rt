@@ -1,0 +1,65 @@
+use super::*;
+use crate::document_editor::Editor;
+use crate::editor_coords::{Position, Selection};
+use crate::json_value::Value;
+use crate::suggest::{CompletionItem, SnippetSort};
+
+fn at(line: usize, column: usize) -> Position {
+    Position::new(line, column)
+}
+
+fn obj(pairs: &[(&str, Value)]) -> Value {
+    Value::Object(pairs.iter().map(|(key, value)| ((*key).to_owned(), value.clone())).collect())
+}
+
+fn range(start_column: u64, end_column: u64) -> Value {
+    obj(&[("startLineNumber", Value::from(1u64)), ("startColumn", Value::from(start_column)), ("endLineNumber", Value::from(1u64)), ("endColumn", Value::from(end_column))])
+}
+
+fn item(label: &str) -> CompletionItem {
+    let dto = obj(&[
+        ("a", Value::from(label)),
+        ("h", Value::from(label)),
+        ("j", obj(&[("insert", range(7, 10)), ("replace", range(7, 10))])),
+    ]);
+    CompletionItem::from_dto(&dto, 1, false, false, at(0, 9), &Value::Null, |value| {
+        let column = |key: &str| value[key].as_u64().unwrap_or(1) as usize - 1;
+        let line = |key: &str| value[key].as_u64().unwrap_or(1) as usize - 1;
+        (Position::new(line("startLineNumber"), column("startColumn")), Position::new(line("endLineNumber"), column("endColumn")))
+    })
+}
+
+pub fn run() {
+    assert!(should_auto_trigger("hello", 5));
+    assert!(!should_auto_trigger("12", 2));
+    assert!(!suggest_typed_uses_trigger(true, "hello", 5));
+    let dot = trigger_character_decision("foo.", &[ProviderTriggers { handle: 7, triggers: vec![".".into()] }], false, &[]);
+    assert_eq!(dot.unwrap().options.trigger_kind, TRIGGER_CHARACTER);
+    assert!(trigger_character_decision("fooa", &[ProviderTriggers { handle: 7, triggers: vec![".".into()] }], false, &[]).is_none());
+    let retrigger = trigger_character_decision("foo.", &[ProviderTriggers { handle: 7, triggers: vec![".".into()] }], true, &[3]).unwrap();
+    assert!(retrigger.options.retrigger);
+    assert_eq!(retrigger.requested, vec![3, 7]);
+    let mut editor = Editor::new("hello wor", "\n", 16).unwrap();
+    editor.set_selections(vec![Selection::caret(at(0, 9))]);
+    let word = item("world");
+    let overwrite = overwrite_info(false, false, editor.selection().head, 9, 0, &word);
+    assert!(accept_into(&mut editor, &word, overwrite, InsertFlags::default()));
+    assert_eq!(editor.document().text(), "hello world");
+    let mut editor = Editor::new("aa\nhello wor", "\n", 16).unwrap();
+    editor.set_selections(vec![Selection::caret(at(1, 9))]);
+    let mut word = item("world");
+    word.position = at(1, 9);
+    word.edit_start = at(1, 6);
+    word.edit_insert_end = at(1, 9);
+    word.edit_replace_end = at(1, 9);
+    word.additional_text_edits = Value::Array(vec![obj(&[("range", obj(&[("startLineNumber", Value::from(1u64)), ("startColumn", Value::from(1u64)), ("endLineNumber", Value::from(1u64)), ("endColumn", Value::from(2u64))])), ("text", Value::from("Z"))])]);
+    let lines = editor.document().lines().to_vec();
+    let (additional, _) = accept_plan(&lines, &[(at(1, 9), at(1, 9))], &word, at(1, 9), overwrite_info(false, false, at(1, 9), 9, 0, &word));
+    assert_eq!(additional[0].2, "Z");
+    assert!(accept_into(&mut editor, &word, overwrite_info(false, false, at(1, 9), 9, 0, &word), InsertFlags::default()));
+    assert_eq!(editor.document().text(), "Za\nhello world");
+    let hidden = hidden_kinds(&["showColors"], false);
+    assert!(hidden.contains(&19) && hidden.contains(&22));
+    let ordered = ordered_by_provider(vec![item("b"), item("a")], SnippetSort::Inline);
+    assert_eq!(ordered[0].label, "a");
+}

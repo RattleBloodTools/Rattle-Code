@@ -1,0 +1,12 @@
+fn main() {
+    let args:Vec<String>=std::env::args().collect();
+    let mut text="x".repeat(32*1024*1024);
+    text.push_str("\u{1b}[31m\nred");
+    let runs=if args[1]=="reference" {debug_ansi::parse_reference(&text,Some(10000))} else {debug_ansi::parse(&text,Some(10000))};
+    assert_eq!(runs.len(),3);
+    assert_eq!(runs[0].0.len(),10000);
+    assert_eq!(runs[1].0,"\u{2026}");
+    assert_eq!(runs[2].0,"\nred");
+    assert_eq!(runs[2].1.foreground,Some(debug_ansi::AnsiColor::Theme(1)));
+    println!("OK 33554432 10000");
+}

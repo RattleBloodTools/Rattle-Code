@@ -1,0 +1,169 @@
+//! markerNavigationService.ts and the next/previous move of gotoError.ts, without the peek view.
+use std::sync::Arc;
+
+use crate::editor_coords::{char_column, utf16_column};
+use crate::json_value::Value;
+use crate::markers::{ERROR, INFO, Marker, MarkerService, ReadOptions, WARNING};
+use crate::word_operations::{DEFAULT_WORD_SEPARATORS, WordClassifier, word_at_position};
+
+type MarkerPosition = (usize, usize);
+
+pub struct MarkerList {
+    pub resource: Option<String>,
+    pub markers: Vec<Arc<Marker>>,
+    pub next: Option<usize>,
+}
+
+impl MarkerList {
+    pub fn new(resource: Option<String>, service: &MarkerService, by_position: bool) -> Self {
+        let mut list = MarkerList { resource, markers: Vec::new(), next: None };
+        list.update(service, by_position);
+        list
+    }
+
+    pub fn update(&mut self, service: &MarkerService, by_position: bool) -> bool {
+        let mut markers = service.read(ReadOptions { resource: self.resource.as_deref(), severities: Some(ERROR | WARNING | INFO), ..Default::default() });
+        markers.sort_by(|a, b| {
+            let by_range = range_of(a).cmp(&range_of(b));
+            let by_severity = b.severity.cmp(&a.severity);
+            a.resource.cmp(&b.resource).then(if by_position { by_range.then(by_severity) } else { by_severity.then(by_range) })
+        });
+        let same = |a: &Arc<Marker>, b: &Arc<Marker>| a.resource == b.resource && range_of(a) == range_of(b) && a.severity == b.severity && a.message == b.message;
+        if markers.len() == self.markers.len() && markers.iter().zip(&self.markers).all(|(a, b)| same(a, b)) {
+            return false;
+        }
+        self.markers = markers;
+        true
+    }
+
+    pub fn selected(&self) -> Option<(Arc<Marker>, usize, usize)> {
+        let index = self.next?;
+        Some((self.markers.get(index)?.clone(), index + 1, self.markers.len()))
+    }
+
+    pub fn init_index(&mut self, forward: bool, resource: &str, lines: &[String], position: MarkerPosition) {
+        let count = self.markers.len();
+        let next = match self.markers.iter().position(|marker| marker.resource == resource) {
+            None => {
+                let index = self.markers.partition_point(|marker| marker.resource.as_str() < resource);
+                if forward { index } else { (count + index - 1) % count }
+            }
+            Some(first) => {
+                let mut found = None;
+                for (index, marker) in self.markers.iter().enumerate().skip(first) {
+                    if marker.resource != resource {
+                        break;
+                    }
+                    let (start, end) = word_range(marker, lines);
+                    if contains((start, end), position) || position <= start {
+                        found = Some((index, !contains((start, end), position)));
+                        break;
+                    }
+                }
+                match found {
+                    None if forward => 0,
+                    None => count.saturating_sub(1),
+                    Some((index, true)) if !forward => index.checked_sub(1).unwrap_or(count.saturating_sub(1)),
+                    Some((index, _)) => index,
+                }
+            }
+        };
+        self.next = Some(next);
+    }
+
+    pub fn move_to(&mut self, forward: bool, resource: &str, lines: &[String], position: MarkerPosition) -> bool {
+        let count = self.markers.len();
+        if count == 0 {
+            return false;
+        }
+        let old = self.next;
+        match self.next {
+            None => self.init_index(forward, resource, lines, position),
+            Some(index) if forward => self.next = Some((index + 1) % count),
+            Some(index) => self.next = Some((index + count - 1) % count),
+        }
+        old != self.next
+    }
+
+    pub fn find(&self, resource: &str, position: MarkerPosition) -> Option<(Arc<Marker>, usize, usize)> {
+        let first = self.markers.iter().position(|marker| marker.resource == resource)?;
+        let index = (first..self.markers.len()).find(|&index| contains(range_of(&self.markers[index]), position))?;
+        Some((self.markers[index].clone(), index + 1, self.markers.len()))
+    }
+}
+
+pub fn range_of(marker: &Marker) -> (MarkerPosition, MarkerPosition) {
+    ((marker.start_line, marker.start_column), (marker.end_line, marker.end_column))
+}
+
+pub fn contains((start, end): (MarkerPosition, MarkerPosition), position: MarkerPosition) -> bool {
+    start <= position && position <= end
+}
+
+pub fn word_range(marker: &Marker, lines: &[String]) -> (MarkerPosition, MarkerPosition) {
+    let (start, end) = range_of(marker);
+    if start != end {
+        return (start, end);
+    }
+    let Some(line) = lines.get(start.0.saturating_sub(1)) else { return (start, end) };
+    let column = char_column(line, start.1.saturating_sub(1));
+    let classifier = WordClassifier::new(DEFAULT_WORD_SEPARATORS);
+    match word_at_position(&classifier, line, column) {
+        Some(word) => ((start.0, utf16_column(line, word.start) + 1), (start.0, utf16_column(line, word.end) + 1)),
+        None => (start, end),
+    }
+}
+
+pub fn message_lines(marker: &Marker) -> usize {
+    let related = marker.related_information.as_array().map_or(0, Vec::len);
+    marker.message.split('\n').count() + if related > 0 { 1 + related } else { 0 }
+}
+
+pub fn marker_detail(index: usize, total: usize) -> String {
+    if total > 1 {
+        format!("{index} of {total} problems")
+    } else {
+        format!("{index} of {total} problem")
+    }
+}
+
+pub fn marker_aria_label(marker: &Marker, lines: &[String]) -> String {
+    let severity = match marker.severity {
+        8 => "Error",
+        4 => "Warning",
+        2 => "Info",
+        1 => "Hint",
+        _ => "",
+    };
+    let label = format!("{severity}: {} at {}:{}. ", marker.message, marker.start_line, marker.start_column);
+    match marker.start_line.checked_sub(1).and_then(|line| lines.get(line)) {
+        Some(line) => format!("{line}, {label}"),
+        None => label,
+    }
+}
+
+pub fn marker_from(resource: &str, severity: u8, message: &str, start_line: usize, start_column: usize, end_line: usize, end_column: usize) -> Marker {
+    Marker::new("owner", resource, &Value::Object(vec![
+        ("severity".to_owned(), Value::from(severity as u64)),
+        ("message".to_owned(), Value::from(message)),
+        ("startLineNumber".to_owned(), Value::from(start_line)),
+        ("startColumn".to_owned(), Value::from(start_column)),
+        ("endLineNumber".to_owned(), Value::from(end_line)),
+        ("endColumn".to_owned(), Value::from(end_column)),
+    ].into_iter().collect())).unwrap_or(Marker {
+        owner: "owner".to_owned(),
+        resource: resource.to_owned(),
+        severity,
+        message: message.to_owned(),
+        source: None,
+        code: Value::Null,
+        start_line,
+        start_column,
+        end_line,
+        end_column,
+        tags: Vec::new(),
+        related_information: Value::Null,
+        model_version_id: None,
+        origin: None,
+    })
+}

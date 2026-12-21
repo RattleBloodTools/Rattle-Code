@@ -1,0 +1,17 @@
+fn main() {
+    let mode=std::env::args().nth(1).expect("batch or lazy");
+    let registry=config_registry::Registry::with_extensions(&[]);
+    let uri="vscode://schemas/settings/user";
+    let content=match mode.as_str() {
+        "batch"=>{
+            let schemas=config_json_schema::settings_schemas(&registry,false);
+            schemas.iter().find(|(id,_)|*id==uri).unwrap().1.to_string()
+        }
+        "lazy"=>config_json_schema::settings_schema_for(&registry,false,uri).unwrap().to_string(),
+        _=>panic!("unknown mode"),
+    };
+    // Deterministic digest of the exact UTF-8 representation; the test suite checks full byte equality.
+    let mut hash=14695981039346656037u64;
+    for byte in content.bytes(){hash=(hash^byte as u64).wrapping_mul(1099511628211);}
+    println!("OK {} {}",content.len(),hash);
+}

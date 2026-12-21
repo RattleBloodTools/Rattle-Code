@@ -1,0 +1,247 @@
+// Adapted from native/crates/app/src/workbench/named_layouts.rs. Part validation uses the native parts layout model.
+use crate::json_value::{Map,Value};
+use crate::workbench_layout::Part;
+use crate::editor_grid::{SerializedNode,Orientation,GroupLayout};
+use std::time::Duration;
+pub const ENABLED_SETTING: &str = "workbench.namedLayouts.enabled";
+/// `DEFAULT_NAMED_LAYOUT_ID`: the window's own layout while no named layout is active.
+const DEFAULT_ID: &str = "default";
+/// `<prefix><id>.name` and `<prefix><id>.<state key>` in the application storage, so that all profiles have them.
+const LAYOUT_PREFIX: &str = "workbench.namedLayouts.layout.";
+const NAME_SUFFIX: &str = ".name";
+/// The active layout of the window of a workspace.
+const ACTIVE_KEY: &str = "workbench.namedLayouts.activeLayout";
+/// The default layout's state while a named layout is active.
+const DEFAULT_STATE_KEY: &str = "workbench.namedLayouts.defaultLayout";
+const STATE_KEYS: [&str; 7] = ["sideBar", "panel", "auxiliaryBar", "editorGroups", "sideBarPinnedViewContainers", "panelPinnedViewContainers", "auxiliaryBarPinnedViewContainers"];
+const PARTS: [(&str, Part); 3] = [("sideBar", Part::SideBar), ("panel", Part::Panel), ("auxiliaryBar", Part::AuxiliaryBar)];
+/// abstractStorageService.ts `DEFAULT_FLUSH_INTERVAL`: how often the storage asks for the state to save
+/// (`onWillSaveState`), and so how often the active named layout saves the window's changes.
+const SAVE_INTERVAL: Duration = Duration::from_secs(60);
+const PINNED: [(&str, Part); 3] = [("sideBarPinnedViewContainers", Part::SideBar), ("panelPinnedViewContainers", Part::Panel), ("auxiliaryBarPinnedViewContainers", Part::AuxiliaryBar)];
+
+/// `INamedLayoutState`: each value under its state key, as upstream stores it.
+pub type LayoutState = Map;
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct NamedLayout {
+    pub id: String,
+    pub name: String,
+}
+
+pub fn layout_key(id: &str, key: &str) -> String {
+    format!("{LAYOUT_PREFIX}{id}.{key}")
+}
+
+/// `toFractions`: each row's or column's sizes as fractions of their sum, with four decimals.
+pub fn fractions(nodes: &[SerializedNode]) -> Vec<Value> {
+    let size = |node: &SerializedNode| match node {
+        SerializedNode::Leaf { size, .. } | SerializedNode::Branch { size, .. } => f64::from(*size),
+    };
+    let total: f64 = nodes.iter().map(size).sum();
+    let mut groups = Vec::new();
+    for node in nodes {
+        let mut group = Map::new();
+        if total > 0. && size(node) > 0. {
+            group.insert("size".into(), number((size(node) / total * 10000.).round() / 10000.));
+        }
+        if let SerializedNode::Branch { children, .. } = node {
+            group.insert("groups".into(), Value::Array(fractions(children)));
+        }
+        groups.push(Value::Object(group));
+    }
+    groups
+}
+
+/// A whole number as an integer, as `JSON.stringify` writes it.
+pub fn number(value: f64) -> Value {
+    if value.fract() == 0. { Value::from(value as i64) } else { Value::from(value) }
+}
+
+pub fn editor_groups_from_json(value: &Value) -> Option<(Orientation, Vec<GroupLayout>)> {
+    let orientation = if value["orientation"] == 1 { Orientation::Vertical } else { Orientation::Horizontal };
+    Some((orientation, group_layouts(value["groups"].as_array()?)))
+}
+
+pub fn group_layouts(groups: &[Value]) -> Vec<GroupLayout> {
+    groups.iter().map(|group| GroupLayout { size: group["size"].as_f64().map(|size| size as f32), groups: group["groups"].as_array().map(|groups| group_layouts(groups)).unwrap_or_default() }).collect()
+}
+
+/// `toNamedLayoutState`: the values of `read` that are valid; a part that is not keeps what the window shows.
+pub fn valid_layout_state(read: impl Fn(&str) -> Option<Value>) -> LayoutState {
+    let mut state = LayoutState::new();
+    for (key, part) in PARTS {
+        if let Some(value) = read(key).filter(|value| crate::parts_layout_state::PartsLayoutState::part_from_json(value,part).is_some()) {
+            state.insert(key.into(), value);
+        }
+    }
+    if let Some(value) = read("editorGroups").filter(is_editor_group_layout) {
+        state.insert("editorGroups".into(), value);
+    }
+    for (key, _) in PINNED {
+        if let Some(value) = read(key).filter(is_pinned_view_containers) {
+            state.insert(key.into(), value);
+        }
+    }
+    state
+}
+
+pub fn is_pinned_view_containers(value: &Value) -> bool {
+    value.as_array().is_some_and(|items| items.iter().all(|item| item["id"].is_string() && item["pinned"].is_boolean() && (item["order"].is_null() || item["order"].is_number())))
+}
+
+pub fn is_size(value: &Value) -> bool {
+    value.as_f64().is_some_and(|size| size.is_finite() && size >= 0.)
+}
+
+/// `isGroupLayoutArgument`: the grid turns a nested row or column of fewer than two groups into one group.
+pub fn is_group_layout(value: &Value) -> bool {
+    value.is_object() && (value["size"].is_null() || is_size(&value["size"])) && (value["groups"].is_null() || is_group_layouts(&value["groups"], 2))
+}
+
+pub fn is_group_layouts(value: &Value, minimum: usize) -> bool {
+    value.as_array().is_some_and(|groups| groups.len() >= minimum && groups.iter().all(is_group_layout))
+}
+
+pub fn is_editor_group_layout(value: &Value) -> bool {
+    (value["orientation"] == 0 || value["orientation"] == 1) && is_group_layouts(&value["groups"], 1)
+}
+
+/// `isSameEditorGroupLayout`: the same rows and columns, with sizes less than a hundredth apart.
+pub fn same_editor_group_layout(layout: &Value, other: Option<&Value>) -> bool {
+    fn same_groups(groups: &Value, other: &Value) -> bool {
+        let (Some(groups), Some(other)) = (groups.as_array(), other.as_array()) else { return false };
+        groups.len() == other.len()
+            && groups.iter().zip(other).all(|(group, other)| {
+                let size = |group: &Value| group["size"].as_f64().unwrap_or(0.);
+                (size(group) - size(other)).abs() < 0.01 && if group["groups"].is_null() { other["groups"].is_null() } else { same_groups(&group["groups"], &other["groups"]) }
+            })
+    }
+    other.is_some_and(|other| layout["orientation"] == other["orientation"] && same_groups(&layout["groups"], &other["groups"]))
+}
+
+/// `getChanges`: the values of each part of `state` that differ from `other`, and the editor groups and pinned view
+/// containers when they differ.
+pub fn changes(state: &LayoutState, other: &LayoutState) -> LayoutState {
+    let mut changed = LayoutState::new();
+    for (key, _) in PARTS {
+        let Some(Value::Object(part)) = state.get(key) else { continue };
+        let other_part = other.get(key);
+        let part_changes: Map = part.iter().filter(|(name, value)| other_part.and_then(|other| other.get(name.as_str())) != Some(value)).map(|(name, value)| (name.clone(), value.clone())).collect();
+        if !part_changes.is_empty() {
+            changed.insert(key.into(), Value::Object(part_changes));
+        }
+    }
+    if let Some(groups) = state.get("editorGroups").filter(|groups| !same_editor_group_layout(groups, other.get("editorGroups"))) {
+        changed.insert("editorGroups".into(), groups.clone());
+    }
+    for (key, _) in PINNED {
+        if let Some(pinned) = state.get(key).filter(|pinned| other.get(key) != Some(pinned)) {
+            changed.insert(key.into(), pinned.clone());
+        }
+    }
+    changed
+}
+
+/// `getChangedParts`: the parts of `state` with values that differ from `other`, whole, and the editor groups and
+/// pinned view containers that differ.
+pub fn changed_parts(state: &LayoutState, other: &LayoutState) -> LayoutState {
+    let mut changed = changes(state, other);
+    for (key, _) in PARTS {
+        if changed.contains_key(key) {
+            changed.insert(key.into(), state[key].clone());
+        }
+    }
+    changed
+}
+
+/// `withChanges`: each part of `state` with its changed values, or as `current` has it when `state` has none, and the
+/// changed editor groups.
+pub fn with_changes(state: &LayoutState, changed: &LayoutState, current: &LayoutState) -> LayoutState {
+    let mut result = LayoutState::new();
+    for (key, _) in PARTS {
+        let Some(Value::Object(part_changes)) = changed.get(key) else { continue };
+        let part = match state.get(key) {
+            Some(Value::Object(part)) => {
+                let mut part = part.clone();
+                part.extend(part_changes.clone());
+                Some(Value::Object(part))
+            }
+            _ => current.get(key).cloned(),
+        };
+        if let Some(part) = part {
+            result.insert(key.into(), part);
+        }
+    }
+    if let Some(groups) = changed.get("editorGroups") {
+        result.insert("editorGroups".into(), groups.clone());
+    }
+    result
+}
+
+pub fn with_pinned_view_container_changes(stored: &LayoutState, baseline: &LayoutState, changed: &LayoutState) -> LayoutState {
+    let mut result = LayoutState::new();
+    for (key, _) in PINNED {
+        if let Some(Value::Array(current)) = changed.get(key) {
+            let merged = merge_pinned_view_containers(stored.get(key).and_then(Value::as_array), baseline.get(key).and_then(Value::as_array), current);
+            result.insert(key.into(), Value::Array(merged));
+        }
+    }
+    result
+}
+
+/// `mergePinnedViewContainers`: the stored ones with what the window changed since its baseline, so that what another
+/// window changed of the other view containers stays: the window's pins, unpins and additions, and its order only when
+/// it reordered them. The stored ones the window does not have keep their place.
+pub fn merge_pinned_view_containers(stored: Option<&Vec<Value>>, baseline: Option<&Vec<Value>>, current: &[Value]) -> Vec<Value> {
+    let (Some(stored), Some(baseline)) = (stored, baseline) else { return with_pinned_view_containers(stored.map(Vec::as_slice), current) };
+    let find = |items: &[Value], id: &Value| items.iter().find(|item| item["id"] == *id).cloned();
+    let changed: Vec<Value> = current.iter().filter(|item| find(baseline, &item["id"]).map(|base| base["pinned"].clone()) != Some(item["pinned"].clone())).cloned().collect();
+    let common_order = |items: &[Value], other: &[Value]| items.iter().filter(|item| find(other, &item["id"]).is_some()).map(|item| item["id"].clone()).collect::<Vec<_>>();
+    if common_order(current, baseline) != common_order(baseline, current) {
+        // The window's order, with the stored pinned state of the view containers it did not pin or unpin.
+        let ordered = current.iter().map(|item| find(&changed, &item["id"]).unwrap_or_else(|| {
+            let mut item = item.clone();
+            if let Some(stored) = find(stored, &item["id"]) {
+                item.set("pinned",stored["pinned"].clone());
+            }
+            item
+        }));
+        return with_pinned_view_containers(Some(stored), &ordered.collect::<Vec<_>>());
+    }
+    let mut result: Vec<Value> = stored
+        .iter()
+        .map(|item| match find(&changed, &item["id"]) {
+            Some(changed) => {
+                let mut item = item.clone();
+                item.set("pinned",changed["pinned"].clone());
+                item
+            }
+            None => item.clone(),
+        })
+        .collect();
+    for (index, item) in current.iter().enumerate() {
+        if find(&result, &item["id"]).is_none() {
+            let at = if index == 0 { 0 } else { result.iter().position(|other| other["id"] == current[index - 1]["id"]).map_or(0, |position| position + 1) };
+            result.insert(at, item.clone());
+        }
+    }
+    result
+}
+
+/// `withPinnedViewContainers`: the bar's view containers as they are, with those only `state` has after the one they
+/// follow there.
+pub fn with_pinned_view_containers(state: Option<&[Value]>, current: &[Value]) -> Vec<Value> {
+    let mut result = current.to_vec();
+    let mut index = 0;
+    for item in state.unwrap_or_default() {
+        match result.iter().position(|other| other["id"] == item["id"]) {
+            Some(position) => index = position + 1,
+            None => {
+                result.insert(index, item.clone());
+                index += 1;
+            }
+        }
+    }
+    result
+}

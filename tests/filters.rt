@@ -1,0 +1,743 @@
+mod suite_0 {
+// Ported from src/vs/base/test/common/filters.test.ts and iconLabels.test.ts.
+
+use super::super::*;
+
+fn ok(result: Option<Matches>, expected: &[Range<usize>]) {
+    assert_eq!(result.expect("matches"), expected);
+}
+
+fn prefix_filter_ignore_case() {
+    ok(matches_prefix("alpha", "alpha"), &[0..5]);
+    ok(matches_prefix("alpha", "alphasomething"), &[0..5]);
+    assert!(matches_prefix("alpha", "alp").is_none());
+    ok(matches_prefix("a", "alpha"), &[0..1]);
+    ok(matches_prefix("ä", "Älpha"), &[0..1]);
+    assert!(matches_prefix("x", "alpha").is_none());
+    ok(matches_prefix("A", "alpha"), &[0..1]);
+    ok(matches_prefix("AlPh", "alPHA"), &[0..4]);
+    assert!(matches_prefix("T", "4").is_none());
+}
+
+fn camel_case_filter() {
+    assert!(matches_camel_case("", "").is_none());
+    ok(matches_camel_case("", "anything"), &[]);
+    ok(matches_camel_case("alpha", "alpha"), &[0..5]);
+    ok(matches_camel_case("AlPhA", "alpha"), &[0..5]);
+    ok(matches_camel_case("alpha", "alphasomething"), &[0..5]);
+    assert!(matches_camel_case("alpha", "alp").is_none());
+    ok(matches_camel_case("c", "CamelCaseRocks"), &[0..1]);
+    ok(matches_camel_case("cc", "CamelCaseRocks"), &[0..1, 5..6]);
+    ok(matches_camel_case("ccr", "CamelCaseRocks"), &[0..1, 5..6, 9..10]);
+    ok(matches_camel_case("cacr", "CamelCaseRocks"), &[0..2, 5..6, 9..10]);
+    ok(matches_camel_case("cacar", "CamelCaseRocks"), &[0..2, 5..7, 9..10]);
+    ok(matches_camel_case("ccarocks", "CamelCaseRocks"), &[0..1, 5..7, 9..14]);
+    ok(matches_camel_case("cr", "CamelCaseRocks"), &[0..1, 9..10]);
+    ok(matches_camel_case("fba", "FooBarAbe"), &[0..1, 3..5]);
+    ok(matches_camel_case("fbar", "FooBarAbe"), &[0..1, 3..6]);
+    ok(matches_camel_case("fbara", "FooBarAbe"), &[0..1, 3..7]);
+    ok(matches_camel_case("fbaa", "FooBarAbe"), &[0..1, 3..5, 6..7]);
+    ok(matches_camel_case("fbaab", "FooBarAbe"), &[0..1, 3..5, 6..8]);
+    ok(matches_camel_case("c2d", "canvasCreation2D"), &[0..1, 14..16]);
+    ok(matches_camel_case("cce", "_canvasCreationEvent"), &[1..2, 7..8, 15..16]);
+}
+
+fn camel_case_filter_19256() {
+    assert!(matches_camel_case("Debug Console", "Open: Debug Console").is_some());
+    assert!(matches_camel_case("Debug console", "Open: Debug Console").is_some());
+    assert!(matches_camel_case("debug console", "Open: Debug Console").is_some());
+}
+
+fn contiguous_sub_string() {
+    ok(matches_contiguous_sub_string("cela", "cancelAnimationFrame()"), &[3..7]);
+}
+
+fn empty_queries_match_empty() {
+    for label in ["", "Hello", " Hello", "$(zap)", "$(zap) ", "$(zap) Hello", "$(zap) $(zap) Hello"] {
+        ok(matches_fuzzy_icon_aware("", &parse_label_with_icons(label)), &[0..0]);
+    }
+    ok(matches_fuzzy("", "first"), &[0..0]);
+    ok(matches_contiguous_sub_string("", ""), &[0..0]);
+}
+
+fn fuzzy_wildcards_match_greedily() {
+    ok(matches_fuzzy("a*b", "xaxbxb"), &[1..6]);
+    ok(matches_fuzzy("A.B", "xa.b"), &[1..4]);
+    assert!(matches_fuzzy("a*c", "ab\nc").is_none());
+}
+
+fn fuzzy_icon_aware() {
+    ok(matches_fuzzy_icon_aware("ccr", &parse_label_with_icons("$(codicon)CamelCaseRocks$(codicon)")), &[10..11, 15..16, 19..20]);
+    ok(matches_fuzzy_icon_aware("ccr", &parse_label_with_icons("$(codicon) CamelCaseRocks $(codicon)")), &[11..12, 16..17, 20..21]);
+    ok(matches_fuzzy_icon_aware("iut", &parse_label_with_icons("$(codicon) Indent $(octico) Using $(octic) Tpaces")), &[11..12, 28..29, 43..44]);
+    ok(matches_fuzzy_icon_aware("using", &parse_label_with_icons("$(codicon) Indent Using Spaces")), &[18..23]);
+    ok(matches_fuzzy_icon_aware("codicon", &parse_label_with_icons("This $(codicon Indent Using Spaces")), &[7..14]);
+    ok(matches_fuzzy_icon_aware("indent", &parse_label_with_icons("This $codicon Indent Using Spaces")), &[14..20]);
+    ok(matches_fuzzy_icon_aware("unt", &parse_label_with_icons("$(primitive-dot) $(file-text) Untitled-1")), &[30..33]);
+    ok(matches_fuzzy_icon_aware("s", &parse_label_with_icons("$(loading~spin) start")), &[16..17]);
+}
+
+fn compare_anything_puts_prefix_then_suffix_matches_first() {
+    let mut labels = vec!["xfoo", "foobar", "foo", "barfoo2", "bar"];
+    labels.sort_by(|a, b| compare_anything(a, b, "foo"));
+    assert_eq!(labels, ["foo", "foobar", "xfoo", "bar", "barfoo2"]);
+    assert_eq!(compare_file_names("file2", "file10"), Ordering::Less);
+}
+
+fn matches_base_contiguous_sub_string_filter() {
+    ok(matches_base_contiguous_sub_string("cela", "cancelAnimationFrame()"), &[3..7]);
+    ok(matches_base_contiguous_sub_string("cafe", "café"), &[0..4]);
+    ok(matches_base_contiguous_sub_string("cafe", "caféBar"), &[0..4]);
+    ok(matches_base_contiguous_sub_string("resume", "résumé"), &[0..6]);
+    ok(matches_base_contiguous_sub_string("naïve", "naïve"), &[0..5]);
+    ok(matches_base_contiguous_sub_string("naive", "naïve"), &[0..5]);
+    ok(matches_base_contiguous_sub_string("aeou", "àéöü"), &[0..4]);
+}
+
+fn word_filter() {
+    ok(matches_words("alpha", "alpha"), &[0..5]);
+    ok(matches_words("alpha", "alphasomething"), &[0..5]);
+    assert!(matches_words("alpha", "alp").is_none());
+    ok(matches_words("a", "alpha"), &[0..1]);
+    assert!(matches_words("x", "alpha").is_none());
+    ok(matches_words("A", "alpha"), &[0..1]);
+    ok(matches_words("AlPh", "alPHA"), &[0..4]);
+    assert!(matches_words("Debug Console", "Open: Debug Console").is_some());
+
+    ok(matches_words("gp", "Git: Pull"), &[0..1, 5..6]);
+    ok(matches_words("g p", "Git: Pull"), &[0..1, 5..6]);
+    ok(matches_words("gipu", "Git: Pull"), &[0..2, 5..7]);
+
+    ok(matches_words("gp", "Category: Git: Pull"), &[10..11, 15..16]);
+    ok(matches_words("g p", "Category: Git: Pull"), &[10..11, 15..16]);
+    ok(matches_words("gipu", "Category: Git: Pull"), &[10..12, 15..17]);
+
+    assert!(matches_words("it", "Git: Pull").is_none());
+    assert!(matches_words("ll", "Git: Pull").is_none());
+
+    ok(matches_words("git: プル", "git: プル"), &[0..7]);
+    ok(matches_words("git プル", "git: プル"), &[0..3, 5..7]);
+
+    ok(matches_words("öäk", "Öhm: Älles Klar"), &[0..1, 5..6, 11..12]);
+
+    ok(matches_words("C++", "C/C++: command"), &[2..5]);
+
+    ok(matches_words(".", ":"), &[]);
+    ok(matches_words(".", "."), &[0..1]);
+
+    assert!(matches_words("bar", "foo-bar").is_some());
+    assert!(matches_words("bar test", "foo-bar test").is_some());
+    assert!(matches_words("fbt", "foo-bar test").is_some());
+    assert!(matches_words("bar test", "foo-bar (test)").is_some());
+    assert!(matches_words("foo bar", "foo (bar)").is_some());
+
+    assert!(matches_words("bar est", "foo-bar test").is_none());
+    assert!(matches_words("fo ar", "foo-bar test").is_none());
+    assert!(matches_words("for", "foo-bar test").is_none());
+
+    assert!(matches_words("foo bar", "foo-bar").is_some());
+    assert!(matches_words("foo bar", "123 foo-bar 456").is_some());
+    assert!(matches_words("foo-bar", "foo bar").is_some());
+    assert!(matches_words("foo:bar", "foo:bar").is_some());
+
+    // filters.test.ts 1.150.0 (#350472): the cases around the `canMatchWords` pre-check.
+    ok(matches_words("git:pull", "Git-Pull"), &[0..3, 4..8]);
+    ok(matches_words("cafe", "Café: Menu"), &[0..4]);
+    ok(matches_words("café", "Cafe: Menu"), &[0..4]);
+    ok(matches_words("한국", "gksrnr"), &[0..6]);
+    assert!(matches_contiguous_words("gipu", "Category: Git: Pull").is_none());
+    assert_eq!(matches_contiguous_words("pu", "Category: Git: Pull"), Some(vec![15..17]));
+}
+
+fn matches_words_with_korean_keys() {
+    ok(matches_words("랴ㅣㄷㄴ", "files"), &[0..5]);
+    ok(matches_words("ㅎㅑㅅ", "Git: Pull"), &[0..3]);
+    assert!(matches_words("ㅎㅑㅅ", "Pull").is_none());
+}
+
+fn matches_words_performance_309582() {
+    let targets = [
+        "workbench.action.terminal.focusNextLine",
+        "editor.action.clipboardCopyAction",
+        "workbench.action.editor.changeLanguageMode",
+        "editor.action.smartSelect.expand",
+        "workbench.action.files.saveAll",
+    ];
+    let start = std::time::Instant::now();
+    for _ in 0..1000 {
+        for target in targets {
+            matches_words("editor.action", target);
+        }
+    }
+    // Mocha's default timeout.
+    assert!(start.elapsed() < std::time::Duration::from_secs(2));
+}
+
+/// Ported from src/vs/base/test/common/naturalLanguage/korean.test.ts.
+fn korean_alt_chars() {
+    let jamo = [
+        ("ᄀ", "r"),
+        ("ᄁ", "R"),
+        ("ᄂ", "s"),
+        ("ᄃ", "e"),
+        ("ᄄ", "E"),
+        ("ᄅ", "f"),
+        ("ᄆ", "a"),
+        ("ᄇ", "q"),
+        ("ᄈ", "Q"),
+        ("ᄉ", "t"),
+        ("ᄊ", "T"),
+        ("ᄋ", "d"),
+        ("ᄌ", "w"),
+        ("ᄍ", "W"),
+        ("ᄎ", "c"),
+        ("ᄏ", "z"),
+        ("ᄐ", "x"),
+        ("ᄑ", "v"),
+        ("ᄒ", "g"),
+        ("ᆨ", "r"),
+        ("ᆩ", "R"),
+        ("ᆪ", "rt"),
+        ("ᆫ", "s"),
+        ("ᆬ", "sw"),
+        ("ᆭ", "sg"),
+        ("ᆮ", "e"),
+        ("ᆯ", "f"),
+        ("ᆰ", "fr"),
+        ("ᆱ", "fa"),
+        ("ᆲ", "fq"),
+        ("ᆳ", "ft"),
+        ("ᆴ", "fx"),
+        ("ᆵ", "fv"),
+        ("ᆶ", "fg"),
+        ("ᆷ", "a"),
+        ("ᆸ", "q"),
+        ("ᆹ", "qt"),
+        ("ᆺ", "t"),
+        ("ᆻ", "T"),
+        ("ᆼ", "d"),
+        ("ᆽ", "w"),
+        ("ᆾ", "c"),
+        ("ᆿ", "z"),
+        ("ᇀ", "x"),
+        ("ᇁ", "v"),
+        ("ᇂ", "g"),
+        ("ᅡ", "k"),
+        ("ᅢ", "o"),
+        ("ᅣ", "i"),
+        ("ᅤ", "O"),
+        ("ᅥ", "j"),
+        ("ᅦ", "p"),
+        ("ᅧ", "u"),
+        ("ᅨ", "P"),
+        ("ᅩ", "h"),
+        ("ᅪ", "hk"),
+        ("ᅫ", "ho"),
+        ("ᅬ", "hl"),
+        ("ᅭ", "y"),
+        ("ᅮ", "n"),
+        ("ᅯ", "nj"),
+        ("ᅰ", "np"),
+        ("ᅱ", "nl"),
+        ("ᅲ", "b"),
+        ("ᅳ", "m"),
+        ("ᅴ", "ml"),
+        ("ᅵ", "l"),
+        ("ㄱ", "r"),
+        ("ㄲ", "R"),
+        ("ㄳ", "rt"),
+        ("ㄴ", "s"),
+        ("ㄵ", "sw"),
+        ("ㄶ", "sg"),
+        ("ㄷ", "e"),
+        ("ㄸ", "E"),
+        ("ㄹ", "f"),
+        ("ㄺ", "fr"),
+        ("ㄻ", "fa"),
+        ("ㄼ", "fq"),
+        ("ㄽ", "ft"),
+        ("ㄾ", "fx"),
+        ("ㄿ", "fv"),
+        ("ㅀ", "fg"),
+        ("ㅁ", "a"),
+        ("ㅂ", "q"),
+        ("ㅃ", "Q"),
+        ("ㅄ", "qt"),
+        ("ㅅ", "t"),
+        ("ㅆ", "T"),
+        ("ㅇ", "d"),
+        ("ㅈ", "w"),
+        ("ㅉ", "W"),
+        ("ㅊ", "c"),
+        ("ㅋ", "z"),
+        ("ㅌ", "x"),
+        ("ㅍ", "v"),
+        ("ㅎ", "g"),
+        ("ㅏ", "k"),
+        ("ㅐ", "o"),
+        ("ㅑ", "i"),
+        ("ㅒ", "O"),
+        ("ㅓ", "j"),
+        ("ㅔ", "p"),
+        ("ㅕ", "u"),
+        ("ㅖ", "P"),
+        ("ㅗ", "h"),
+        ("ㅘ", "hk"),
+        ("ㅙ", "ho"),
+        ("ㅚ", "hl"),
+        ("ㅛ", "y"),
+        ("ㅜ", "n"),
+        ("ㅝ", "nj"),
+        ("ㅞ", "np"),
+        ("ㅟ", "nl"),
+        ("ㅠ", "b"),
+        ("ㅡ", "m"),
+        ("ㅢ", "ml"),
+        ("ㅣ", "l"),
+    ];
+    for (hangul, alt) in jamo {
+        assert_eq!(korean_keys(hangul), alt, "{hangul:?}");
+    }
+    // Compared in lower case: some upper case letters have no Hangul input.
+    let composed = [
+        ("ㅁㅊㅊㄷㄴ냐ㅠㅑㅣㅑ쇼", "accessibility"),
+        ("ㅁㅊ채ㅕㅜㅅ뚜샤시드둣ㄴ", "accountEntitlements"),
+        ("며야ㅐ쳗ㄴ", "audioCues"),
+        ("ㅠㄱㅁ찯셰먁채ㅣㅐ걐ㄷㄱ2ㅆ디듣ㅅ교", "bracketPairColorizer2Telemetry"),
+        ("ㅠㅕㅣㅏㄸ얏", "bulkEdit"),
+        ("ㅊ미ㅣㅗㅑㄷㄱㅁㄱ초ㅛ", "callHierarchy"),
+        ("촘ㅅ", "chat"),
+        ("챙ㄷㅁㅊ샤ㅐㅜㄴ", "codeActions"),
+        ("챙ㄷㄸ야색", "codeEditor"),
+        ("채ㅡㅡ뭉ㄴ", "commands"),
+        ("채ㅡㅡ둣ㄴ", "comments"),
+        ("채ㅜ럏ㄸ테ㅐㄳㄷㄱ", "configExporter"),
+        ("채ㅜㅅㄷㅌ스두ㅕ", "contextmenu"),
+        ("쳔새ㅡㄸ야색", "customEditor"),
+        ("ㅇ듀ㅕㅎ", "debug"),
+        ("ㅇ덱ㄷㅊㅁㅅㄷㅇㄸㅌㅅ두냐ㅐㅜㅡㅑㅎㄱㅁ색", "deprecatedExtensionMigrator"),
+        ("ㄷ얏ㄴㄷㄴ냐ㅐㅜㄴ", "editSessions"),
+        ("드ㅡㄷㅅ", "emmet"),
+        ("ㄷㅌㅅ두냐ㅐㅜㄴ", "extensions"),
+        ("ㄷㅌㅅㄷ구밌ㄷ그ㅑㅜ미", "externalTerminal"),
+        ("ㄷㅌㅅㄷ구미ㅕ갸ㅒㅔ둗ㄱ", "externalUriOpener"),
+        ("랴ㅣㄷㄴ", "files"),
+        ("래ㅣ야ㅜㅎ", "folding"),
+        ("래금ㅅ", "format"),
+        ("ㅑㅟ묘ㅗㅑㅜㅅㄴ", "inlayHints"),
+        ("ㅑㅟㅑㅜㄷ촘ㅅ", "inlineChat"),
+        ("ㅑㅜㅅㄷㄱㅁㅊ샾ㄷ", "interactive"),
+        ("ㅑㄴ녇", "issue"),
+        ("ㅏ됴ㅠㅑㅜ야ㅜㅎㄴ", "keybindings"),
+        ("ㅣ무혐ㅎㄷㅇㄷㅅㄷㅊ샤ㅐㅜ", "languageDetection"),
+        ("ㅣ무혐ㅎㄷㄴㅅㅁ션", "languageStatus"),
+        ("ㅣㅑㅡㅑ샤ㅜ얓ㅁ색", "limitIndicator"),
+        ("ㅣㅑㄴㅅ", "list"),
+        ("ㅣㅐㅊ미ㅗㅑㄴ새교", "localHistory"),
+        ("ㅣㅐㅊ미ㅑㅋㅁ샤ㅐㅜ", "localization"),
+        ("ㅣㅐㅎㄴ", "logs"),
+        ("ㅡ메ㅔㄷㅇㄸ얏ㄴ", "mappedEdits"),
+        ("ㅡㅁ가애주", "markdown"),
+        ("ㅡㅁ갇ㄱㄴ", "markers"),
+        ("ㅡㄷㄱㅎㄷㄸ야색", "mergeEditor"),
+        ("ㅡㅕㅣ샤얄ㄹㄸ야색", "multiDiffEditor"),
+        ("ㅜㅐㅅ듀ㅐㅐㅏ", "notebook"),
+        ("ㅐㅕ시ㅑㅜㄷ", "outline"),
+        ("ㅐㅕ세ㅕㅅ", "output"),
+        ("ㅔㄷㄱ래그뭋ㄷ", "performance"),
+        ("ㅔㄱㄷㄹㄷㄱ둧ㄷㄴ", "preferences"),
+        ("벼ㅑ참ㅊㅊㄷㄴㄴ", "quickaccess"),
+        ("ㄱ디며ㅜ촏ㄱ", "relauncher"),
+        ("ㄱ드ㅐㅅㄷ", "remote"),
+        ("ㄱ드ㅐㅅㄷ쎠ㅜㅜ디", "remoteTunnel"),
+        ("ㄴㅁ노", "sash"),
+        ("ㄴ츠", "scm"),
+        ("ㄴㄷㅁㄱ초", "search"),
+        ("ㄴㄷㅁㄱ초ㄸ야색", "searchEditor"),
+        ("놈ㄱㄷ", "share"),
+        ("누ㅑㅔㅔㄷㅅㄴ", "snippets"),
+        ("넫ㄷ초", "speech"),
+        ("네ㅣㅁ노", "splash"),
+        ("녁ㅍ됸", "surveys"),
+        ("ㅅㅁㅎㄴ", "tags"),
+        ("ㅅㅁ난", "tasks"),
+        ("ㅅ디듣ㅅ교", "telemetry"),
+        ("ㅅㄷ그ㅑㅜ미", "terminal"),
+        ("ㅅㄷ그ㅑㅜ미채ㅜㅅ갸ㅠ", "terminalContrib"),
+        ("ㅅㄷㄴ샤ㅜㅎ", "testing"),
+        ("소듣ㄴ", "themes"),
+        ("샤ㅡ디ㅑㅜㄷ", "timeline"),
+        ("쇼ㅔ도ㅑㄷㄱㅁㄱ초ㅛ", "typeHierarchy"),
+        ("ㅕㅔㅇㅁㅅㄷ", "update"),
+        ("ㅕ기", "url"),
+        ("ㅕㄴㄷㄱㅇㅁㅅ몌개랴ㅣㄷ", "userDataProfile"),
+        ("ㅕㄴㄷㄱㅇㅁㅅㅁ뇨ㅜㅊ", "userDataSync"),
+        ("ㅈ듀퍋ㅈ", "webview"),
+        ("ㅈ듀퍋졔무디", "webviewPanel"),
+        ("ㅈ듀퍋ㅈ퍋ㅈ", "webviewView"),
+        ("ㅈ디채ㅡ듀무ㅜㄷㄱ", "welcomeBanner"),
+        ("ㅈ디채ㅡㄷ야미ㅐㅎ", "welcomeDialog"),
+        ("ㅈ디채ㅡㄷㅎㄷㅅ샤ㅜㅎㄴㅅㅁㄳㄷㅇ", "welcomeGettingStarted"),
+        ("ㅈ디채ㅡㄷ퍋ㅈㄴ", "welcomeViews"),
+        ("ㅈ디채ㅡㄷㅉ미ㅏ소개ㅕ호", "welcomeWalkthrough"),
+        ("재가넴ㅊㄷ", "workspace"),
+        ("재가넴ㅊㄷㄴ", "workspaces"),
+    ];
+    for (hangul, alt) in composed {
+        assert_eq!(korean_keys(hangul).to_lowercase(), alt.to_lowercase(), "{hangul:?}");
+    }
+}
+
+fn korean_keys(hangul: &str) -> String {
+    hangul.chars().map(|c| korean::korean_alt_chars(c).unwrap_or_else(|| c.to_string())).collect()
+}
+
+pub fn run(){
+prefix_filter_ignore_case();
+camel_case_filter();
+camel_case_filter_19256();
+contiguous_sub_string();
+empty_queries_match_empty();
+fuzzy_wildcards_match_greedily();
+fuzzy_icon_aware();
+compare_anything_puts_prefix_then_suffix_matches_first();
+matches_base_contiguous_sub_string_filter();
+word_filter();
+matches_words_with_korean_keys();
+matches_words_performance_309582();
+korean_alt_chars();
+}
+}
+mod suite_1 {
+// Port of the fuzzyScore cases in base/test/common/filters.test.ts. fuzzyScoreGraceful and anyScore
+// have no port yet, so their assertions are left out.
+
+use super::super::*;
+
+const OPTIONS: FuzzyScoreOptions = FuzzyScoreOptions { first_match_can_be_weak: false, boost_full_match: true };
+
+fn assert_fuzzy_matches(pattern: &str, word: &str, decorated_word: Option<&str>, pattern_pos: usize, word_pos: usize, first_match_can_be_weak: bool) {
+    let options = FuzzyScoreOptions { first_match_can_be_weak, boost_full_match: true };
+    let result = fuzzy_score(pattern, &pattern.to_lowercase(), pattern_pos, word, &word.to_lowercase(), word_pos, options);
+    assert_eq!(result.is_some(), decorated_word.is_some(), "{pattern:?} on {word:?}");
+    let Some(decorated_word) = decorated_word else { return };
+    let chars: Vec<char> = word.chars().collect();
+    let mut actual_word = String::new();
+    let mut pos = 0;
+    for range in create_matches(result.as_ref()) {
+        actual_word.extend(&chars[pos..range.start]);
+        for ch in &chars[range.clone()] {
+            actual_word.push('^');
+            actual_word.push(*ch);
+        }
+        pos = range.end;
+    }
+    actual_word.extend(&chars[pos..]);
+    assert_eq!(actual_word, decorated_word);
+}
+
+fn assert_top_score(pattern: &str, expected: usize, words: &[&str]) {
+    let mut top_score = -(100 * 10);
+    let mut top_index = 0;
+    for (index, word) in words.iter().enumerate() {
+        if let Some(found) = fuzzy_score(pattern, &pattern.to_lowercase(), 0, word, &word.to_lowercase(), 0, OPTIONS) {
+            if found.score > top_score {
+                top_score = found.score;
+                top_index = index;
+            }
+        }
+    }
+    assert_eq!(top_index, expected, "{pattern} -> actual={} <> expected={}", words[top_index], words[expected]);
+}
+
+// fuzzyScore, #23215
+fn fuzzyscore_23215() {
+    assert_fuzzy_matches("tit", "win.tit", Some("win.^t^i^t"), 0, 0, false);
+    assert_fuzzy_matches("title", "win.title", Some("win.^t^i^t^l^e"), 0, 0, false);
+    assert_fuzzy_matches("WordCla", "WordCharacterClassifier", Some("^W^o^r^dCharacter^C^l^assifier"), 0, 0, false);
+    assert_fuzzy_matches("WordCCla", "WordCharacterClassifier", Some("^W^o^r^d^Character^C^l^assifier"), 0, 0, false);
+}
+
+// fuzzyScore, #23332
+fn fuzzyscore_23332() {
+    assert_fuzzy_matches("dete", "\"editor.quickSuggestionsDelay\"", None, 0, 0, false);
+}
+
+// fuzzyScore, #23190
+fn fuzzyscore_23190() {
+    assert_fuzzy_matches("c:\\do", "& 'C:\\Documents and Settings'", Some("& '^C^:^\\^D^ocuments and Settings'"), 0, 0, false);
+    assert_fuzzy_matches("c:\\do", "& 'c:\\Documents and Settings'", Some("& '^c^:^\\^D^ocuments and Settings'"), 0, 0, false);
+}
+
+// fuzzyScore, #23581
+fn fuzzyscore_23581() {
+    assert_fuzzy_matches("close", "css.lint.importStatement", Some("^css.^lint.imp^ort^Stat^ement"), 0, 0, false);
+    assert_fuzzy_matches("close", "css.colorDecorators.enable", Some("^css.co^l^orDecorator^s.^enable"), 0, 0, false);
+    assert_fuzzy_matches("close", "workbench.quickOpen.closeOnFocusOut", Some("workbench.quickOpen.^c^l^o^s^eOnFocusOut"), 0, 0, false);
+    assert_top_score("close", 2, &["css.lint.importStatement", "css.colorDecorators.enable", "workbench.quickOpen.closeOnFocusOut"]);
+}
+
+// fuzzyScore, #23458
+fn fuzzyscore_23458() {
+    assert_fuzzy_matches("highlight", "editorHoverHighlight", Some("editorHover^H^i^g^h^l^i^g^h^t"), 0, 0, false);
+    assert_fuzzy_matches("hhighlight", "editorHoverHighlight", Some("editor^Hover^H^i^g^h^l^i^g^h^t"), 0, 0, false);
+    assert_fuzzy_matches("dhhighlight", "editorHoverHighlight", None, 0, 0, false);
+}
+
+// fuzzyScore, #23746
+fn fuzzyscore_23746() {
+    assert_fuzzy_matches("-moz", "-moz-foo", Some("^-^m^o^z-foo"), 0, 0, false);
+    assert_fuzzy_matches("moz", "-moz-foo", Some("-^m^o^z-foo"), 0, 0, false);
+    assert_fuzzy_matches("moz", "-moz-animation", Some("-^m^o^z-animation"), 0, 0, false);
+    assert_fuzzy_matches("moza", "-moz-animation", Some("-^m^o^z-^animation"), 0, 0, false);
+}
+
+// fuzzyScore
+fn fuzzyscore() {
+    assert_fuzzy_matches("ab", "abA", Some("^a^bA"), 0, 0, false);
+    assert_fuzzy_matches("ccm", "cacmelCase", Some("^ca^c^melCase"), 0, 0, false);
+    assert_fuzzy_matches("bti", "the_black_knight", None, 0, 0, false);
+    assert_fuzzy_matches("ccm", "camelCase", None, 0, 0, false);
+    assert_fuzzy_matches("cmcm", "camelCase", None, 0, 0, false);
+    assert_fuzzy_matches("BK", "the_black_knight", Some("the_^black_^knight"), 0, 0, false);
+    assert_fuzzy_matches("KeyboardLayout=", "KeyboardLayout", None, 0, 0, false);
+    assert_fuzzy_matches("LLL", "SVisualLoggerLogsList", Some("SVisual^Logger^Logs^List"), 0, 0, false);
+    assert_fuzzy_matches("LLLL", "SVilLoLosLi", None, 0, 0, false);
+    assert_fuzzy_matches("LLLL", "SVisualLoggerLogsList", None, 0, 0, false);
+    assert_fuzzy_matches("TEdit", "TextEdit", Some("^Text^E^d^i^t"), 0, 0, false);
+    assert_fuzzy_matches("TEdit", "TextEditor", Some("^Text^E^d^i^tor"), 0, 0, false);
+    assert_fuzzy_matches("TEdit", "Textedit", Some("^Text^e^d^i^t"), 0, 0, false);
+    assert_fuzzy_matches("TEdit", "text_edit", Some("^text_^e^d^i^t"), 0, 0, false);
+    assert_fuzzy_matches("TEditDit", "TextEditorDecorationType", Some("^Text^E^d^i^tor^Decorat^ion^Type"), 0, 0, false);
+    assert_fuzzy_matches("TEdit", "TextEditorDecorationType", Some("^Text^E^d^i^torDecorationType"), 0, 0, false);
+    assert_fuzzy_matches("Tedit", "TextEdit", Some("^Text^E^d^i^t"), 0, 0, false);
+    assert_fuzzy_matches("ba", "?AB?", None, 0, 0, false);
+    assert_fuzzy_matches("bkn", "the_black_knight", Some("the_^black_^k^night"), 0, 0, false);
+    assert_fuzzy_matches("bt", "the_black_knight", Some("the_^black_knigh^t"), 0, 0, false);
+    assert_fuzzy_matches("ccm", "camelCasecm", Some("^camel^Casec^m"), 0, 0, false);
+    assert_fuzzy_matches("fdm", "findModel", Some("^fin^d^Model"), 0, 0, false);
+    assert_fuzzy_matches("fob", "foobar", Some("^f^oo^bar"), 0, 0, false);
+    assert_fuzzy_matches("fobz", "foobar", None, 0, 0, false);
+    assert_fuzzy_matches("foobar", "foobar", Some("^f^o^o^b^a^r"), 0, 0, false);
+    assert_fuzzy_matches("form", "editor.formatOnSave", Some("editor.^f^o^r^matOnSave"), 0, 0, false);
+    assert_fuzzy_matches("g p", "Git: Pull", Some("^Git:^ ^Pull"), 0, 0, false);
+    assert_fuzzy_matches("g p", "Git: Pull", Some("^Git:^ ^Pull"), 0, 0, false);
+    assert_fuzzy_matches("gip", "Git: Pull", Some("^G^it: ^Pull"), 0, 0, false);
+    assert_fuzzy_matches("gip", "Git: Pull", Some("^G^it: ^Pull"), 0, 0, false);
+    assert_fuzzy_matches("gp", "Git: Pull", Some("^Git: ^Pull"), 0, 0, false);
+    assert_fuzzy_matches("gp", "Git_Git_Pull", Some("^Git_Git_^Pull"), 0, 0, false);
+    assert_fuzzy_matches("is", "ImportStatement", Some("^Import^Statement"), 0, 0, false);
+    assert_fuzzy_matches("is", "isValid", Some("^i^sValid"), 0, 0, false);
+    assert_fuzzy_matches("lowrd", "lowWord", Some("^l^o^wWo^r^d"), 0, 0, false);
+    assert_fuzzy_matches("myvable", "myvariable", Some("^m^y^v^aria^b^l^e"), 0, 0, false);
+    assert_fuzzy_matches("no", "", None, 0, 0, false);
+    assert_fuzzy_matches("no", "match", None, 0, 0, false);
+    assert_fuzzy_matches("ob", "foobar", None, 0, 0, false);
+    assert_fuzzy_matches("sl", "SVisualLoggerLogsList", Some("^SVisual^LoggerLogsList"), 0, 0, false);
+    assert_fuzzy_matches("sllll", "SVisualLoggerLogsList", Some("^SVisua^l^Logger^Logs^List"), 0, 0, false);
+    assert_fuzzy_matches("Three", "HTMLHRElement", None, 0, 0, false);
+    assert_fuzzy_matches("Three", "Three", Some("^T^h^r^e^e"), 0, 0, false);
+    assert_fuzzy_matches("fo", "barfoo", None, 0, 0, false);
+    assert_fuzzy_matches("fo", "bar_foo", Some("bar_^f^oo"), 0, 0, false);
+    assert_fuzzy_matches("fo", "bar_Foo", Some("bar_^F^oo"), 0, 0, false);
+    assert_fuzzy_matches("fo", "bar foo", Some("bar ^f^oo"), 0, 0, false);
+    assert_fuzzy_matches("fo", "bar.foo", Some("bar.^f^oo"), 0, 0, false);
+    assert_fuzzy_matches("fo", "bar/foo", Some("bar/^f^oo"), 0, 0, false);
+    assert_fuzzy_matches("fo", "bar\\foo", Some("bar\\^f^oo"), 0, 0, false);
+}
+
+// fuzzyScore (first match can be weak)
+fn fuzzyscore_first_match_can_be_weak() {
+    assert_fuzzy_matches("Three", "HTMLHRElement", Some("H^TML^H^R^El^ement"), 0, 0, true);
+    assert_fuzzy_matches("tor", "constructor", Some("construc^t^o^r"), 0, 0, true);
+    assert_fuzzy_matches("ur", "constructor", Some("constr^ucto^r"), 0, 0, true);
+    assert_top_score("tor", 2, &["constructor", "Thor", "cTor"]);
+}
+
+// fuzzyScore, many matches
+fn fuzzyscore_many_matches() {
+    assert_fuzzy_matches("aaaaaa", "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", Some("^a^a^a^a^a^aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"), 0, 0, false);
+}
+
+// Freeze when fjfj -> jfjf, https://github.com/microsoft/vscode/issues/91807
+fn freeze_when_fjfj_jfjf_https_github_com_microsoft_vscode_issues_91807() {
+    assert_fuzzy_matches("jfjfj", "fjfjfjfjfjfjfjfjfjfjfj", None, 0, 0, false);
+    assert_fuzzy_matches("jfjfjfjfjfjfjfjfjfj", "fjfjfjfjfjfjfjfjfjfjfjfjfjfjfjfjfjfjfjfjfjfjfjfjfjfjfjfjfjfj", None, 0, 0, false);
+    assert_fuzzy_matches("jfjfjfjfjfjfjfjfjfjjfjfjfjfjfjfjfjfjfjjfjfjfjfjfjfjfjfjfjjfjfjfjfjfjfjfjfjfjjfjfjfjfjfjfjfjfjfjjfjfjfjfjfjfjfjfjfj", "fjfjfjfjfjfjfjfjfjfjfjfjfjfjfjfjfjfjfjfjfjfjfjfjfjfjfjfjfjfjfjfjfjfjfjfjfjfjfjfjfjfjfjfjfjfjfjfjfjfjfjfjfjfjfjfjfjfjfjfj", None, 0, 0, false);
+    assert_fuzzy_matches("jfjfjfjfjfjfjfjfjfj", "fJfjfjfjfjfjfjfjfjfjfjfjfjfjfjfjfjfjfjfjfjfjfjfjfjfjfjfjfjfj", Some("f^J^f^j^f^j^f^j^f^j^f^j^f^j^f^j^f^j^f^jfjfjfjfjfjfjfjfjfjfjfjfjfjfjfjfjfjfjfjfj"), 0, 0, false);
+    assert_fuzzy_matches("jfjfjfjfjfjfjfjfjfj", "fjfjfjfjfjfjfjfjfjfjfjfjfjfjfjfjfjfjfjfjfjfjfjfjfjfjfjfjfjfj", Some("f^j^f^j^f^j^f^j^f^j^f^j^f^j^f^j^f^j^f^jfjfjfjfjfjfjfjfjfjfjfjfjfjfjfjfjfjfjfjfj"), 0, 0, true);
+}
+
+// fuzzyScore, issue #26423
+fn fuzzyscore_issue_26423() {
+    assert_fuzzy_matches("baba", "abababab", None, 0, 0, false);
+    assert_fuzzy_matches("fsfsfs", "dsafdsafdsafdsafdsafdsafdsafasdfdsa", None, 0, 0, false);
+    assert_fuzzy_matches("fsfsfsfsfsfsfsf", "dsafdsafdsafdsafdsafdsafdsafasdfdsafdsafdsafdsafdsfdsafdsfdfdfasdnfdsajfndsjnafjndsajlknfdsa", None, 0, 0, false);
+}
+
+// Fuzzy IntelliSense matching vs Haxe metadata completion, #26995
+fn fuzzy_intellisense_matching_vs_haxe_metadata_completion_26995() {
+    assert_fuzzy_matches("f", ":Foo", Some(":^Foo"), 0, 0, false);
+    assert_fuzzy_matches("f", ":foo", Some(":^foo"), 0, 0, false);
+}
+
+// Separator only match should not be weak #79558
+fn separator_only_match_should_not_be_weak_79558() {
+    assert_fuzzy_matches(".", "foo.bar", Some("foo^.bar"), 0, 0, false);
+}
+
+// Cannot set property '1' of undefined, #26511
+fn cannot_set_property_1_of_undefined_26511() {
+    let word = "a".repeat(122);
+    let pattern = "a".repeat(119);
+    fuzzy_score(&pattern, &pattern.to_lowercase(), 0, &word, &word.to_lowercase(), 0, OPTIONS); // must not explode
+}
+
+// Vscode 1.12 no longer obeys 'sortText' in completion items (from language server), #26096
+fn vscode_1_12_no_longer_obeys_sorttext_in_completion_items_from_language_server_26096() {
+    assert_fuzzy_matches("  ", "  group", None, 2, 0, false);
+    assert_fuzzy_matches("  g", "  group", Some("  ^group"), 2, 0, false);
+    assert_fuzzy_matches("g", "  group", Some("  ^group"), 0, 0, false);
+    assert_fuzzy_matches("g g", "  groupGroup", None, 0, 0, false);
+    assert_fuzzy_matches("g g", "  group Group", Some("  ^group^ ^Group"), 0, 0, false);
+    assert_fuzzy_matches(" g g", "  group Group", Some("  ^group^ ^Group"), 1, 0, false);
+    assert_fuzzy_matches("zz", "zzGroup", Some("^z^zGroup"), 0, 0, false);
+    assert_fuzzy_matches("zzg", "zzGroup", Some("^z^z^Group"), 0, 0, false);
+    assert_fuzzy_matches("g", "zzGroup", Some("zz^Group"), 0, 0, false);
+}
+
+// patternPos isn't working correctly #79815
+fn patternpos_isn_t_working_correctly_79815() {
+    assert_fuzzy_matches("p", "prop", Some("^prop"), 0, 0, false);
+    assert_fuzzy_matches(":p", "prop", Some("^prop"), 1, 0, false);
+    assert_fuzzy_matches(":p", "prop", None, 2, 0, false);
+    assert_fuzzy_matches(":p", "proP", Some("pro^P"), 1, 1, false);
+    assert_fuzzy_matches(":p", "aprop", Some("a^prop"), 1, 0, true);
+    assert_fuzzy_matches(":p", "aprop", None, 1, 0, false);
+}
+
+// topScore - fuzzyScore
+fn topscore_fuzzyscore() {
+    assert_top_score("cons", 2, &["ArrayBufferConstructor", "Console", "console"]);
+    assert_top_score("Foo", 1, &["foo", "Foo", "foo"]);
+    assert_top_score("onMess", 1, &["onmessage", "onMessage", "onThisMegaEscape"]);
+    assert_top_score("CC", 1, &["camelCase", "CamelCase"]);
+    assert_top_score("cC", 0, &["camelCase", "CamelCase"]);
+    assert_top_score("p", 4, &["parse", "posix", "pafdsa", "path", "p"]);
+    assert_top_score("pa", 0, &["parse", "pafdsa", "path"]);
+    assert_top_score("log", 3, &["HTMLOptGroupElement", "ScrollLogicalPosition", "SVGFEMorphologyElement", "log", "logger"]);
+    assert_top_score("e", 2, &["AbstractWorker", "ActiveXObject", "else"]);
+    assert_top_score("workbench.sideb", 1, &["workbench.editor.defaultSideBySideLayout", "workbench.sideBar.location"]);
+    assert_top_score("editor.r", 2, &["diffEditor.renderSideBySide", "editor.overviewRulerlanes", "editor.renderControlCharacter", "editor.renderWhitespace"]);
+    assert_top_score("-mo", 1, &["-ms-ime-mode", "-moz-columns"]);
+    assert_top_score("convertModelPosition", 0, &["convertModelPositionToViewPosition", "convertViewToModelPosition"]);
+    assert_top_score("is", 0, &["isValidViewletId", "import statement"]);
+    assert_top_score("title", 1, &["files.trimTrailingWhitespace", "window.title"]);
+    assert_top_score("const", 1, &["constructor", "const", "cuOnstrul"]);
+}
+
+// Unexpected suggestion scoring, #28791
+fn unexpected_suggestion_scoring_28791() {
+    assert_top_score("_lines", 1, &["_lineStarts", "_lines"]);
+    assert_top_score("_lines", 1, &["_lineS", "_lines"]);
+    assert_top_score("_lineS", 0, &["_lineS", "_lines"]);
+}
+
+// HTML closing tag proposal filtered out #38880
+fn html_closing_tag_proposal_filtered_out_38880() {
+    assert_fuzzy_matches("\t\t<", "\t\t</body>", Some("^\t^\t^</body>"), 0, 0, false);
+    assert_fuzzy_matches("\t\t<", "\t\t</body>", Some("\t\t^</body>"), 2, 0, false);
+    assert_fuzzy_matches("\t<", "\t</body>", Some("\t^</body>"), 1, 0, false);
+}
+
+// List highlight filter: Not all characters from match are highlighterd #66923
+fn list_highlight_filter_not_all_characters_from_match_are_highlighterd_66923() {
+    assert_fuzzy_matches("foo", "barbarbarbarbarbarbarbarbarbarbarbarbarbarbarbar_foo", Some("barbarbarbarbarbarbarbarbarbarbarbarbarbarbarbar_^f^o^o"), 0, 0, false);
+}
+
+// Autocompletion is matched against truncated filterText to 54 characters #74133
+fn autocompletion_is_matched_against_truncated_filtertext_to_54_characters_74133() {
+    assert_fuzzy_matches("foo", "ffffffffffffffffffffffffffffbarbarbarbarbarbarbarbarbarbarbarbarbarbarbarbarbarbarbarbarbarbarbarbarbarbarbarbarbarbarbarbar_foo", Some("ffffffffffffffffffffffffffffbarbarbarbarbarbarbarbarbarbarbarbarbarbarbarbarbarbarbarbarbarbarbarbarbarbarbarbarbarbarbarbar_^f^o^o"), 0, 0, false);
+    assert_fuzzy_matches("Aoo", "Affffffffffffffffffffffffffffbarbarbarbarbarbarbarbarbarbarbarbarbarbarbarbarbarbarbarbarbarbarbarbarbarbarbarbarbarbar_foo", Some("^Affffffffffffffffffffffffffffbarbarbarbarbarbarbarbarbarbarbarbarbarbarbarbarbarbarbarbarbarbarbarbarbarbarbarbarbarbar_f^o^o"), 0, 0, false);
+    assert_fuzzy_matches("foo", "Gffffffffffffffffffffffffffffbarbarbarbarbarbarbarbarbarbarbarbarbarbarbarbarbarbarbarbarbarbarbarbarbarbarbarbarbarbarbarbar_foo", None, 0, 0, false);
+}
+
+// "Go to Symbol" with the exact method name doesn't work as expected #84787
+fn go_to_symbol_with_the_exact_method_name_doesn_t_work_as_expected_84787() {
+    let found = fuzzy_score(":get", ":get", 1, "get", "get", 0, FuzzyScoreOptions { first_match_can_be_weak: true, boost_full_match: true });
+    assert!(found.is_some());
+}
+
+// Wrong highlight after emoji #113404
+fn wrong_highlight_after_emoji_113404() {
+    assert_fuzzy_matches("di", "✨div classname=\"\"></div>", Some("✨^d^iv classname=\"\"></div>"), 0, 0, false);
+    assert_fuzzy_matches("di", "adiv classname=\"\"></div>", Some("adiv classname=\"\"></^d^iv>"), 0, 0, false);
+}
+
+// Suggestion is not highlighted #85826
+fn suggestion_is_not_highlighted_85826() {
+    assert_fuzzy_matches("SemanticTokens", "SemanticTokensEdits", Some("^S^e^m^a^n^t^i^c^T^o^k^e^n^sEdits"), 0, 0, false);
+}
+
+// IntelliSense completion not correctly highlighting text in front of cursor #115250
+fn intellisense_completion_not_correctly_highlighting_text_in_front_of_cursor_115250() {
+    assert_fuzzy_matches("lo", "log", Some("^l^og"), 0, 0, false);
+}
+
+// configurable full match boost
+fn configurable_full_match_boost() {
+    let prefix = "create";
+    let a = "createModelServices";
+    let b = "create";
+    let boost = FuzzyScoreOptions { first_match_can_be_weak: true, boost_full_match: true };
+    let score = |word: &str, word_start: usize, options| fuzzy_score(prefix, prefix, 0, word, &word.to_lowercase(), word_start, options).unwrap().score;
+
+    assert!(score(a, 0, boost) < score(b, 0, boost));
+
+    // also works with wordStart > 0 (https://github.com/microsoft/vscode/issues/187921)
+    let word_prefix = "$(symbol-function) ";
+    let start = word_prefix.chars().count();
+    assert!(score(&format!("{word_prefix}{a}"), start, boost) < score(&format!("{word_prefix}{b}"), start, boost));
+
+    let no_boost = FuzzyScoreOptions { first_match_can_be_weak: true, boost_full_match: false };
+    assert_eq!(score(a, 0, no_boost), score(b, 0, no_boost));
+}
+
+// Unexpected suggest highlighting ignores whole word match in favor of matching first letter#147423
+fn unexpected_suggest_highlighting_ignores_whole_word_match_in_favor_of_matching_first_letter_147423() {
+    assert_fuzzy_matches("i", "machine/{id}", Some("machine/{^id}"), 0, 0, false);
+    assert_fuzzy_matches("ok", "obobobf{ok}/user", Some("^obobobf{o^k}/user"), 0, 0, false);
+}
+
+
+pub fn run(){
+fuzzyscore_23215();
+fuzzyscore_23332();
+fuzzyscore_23190();
+fuzzyscore_23581();
+fuzzyscore_23458();
+fuzzyscore_23746();
+fuzzyscore();
+fuzzyscore_first_match_can_be_weak();
+fuzzyscore_many_matches();
+freeze_when_fjfj_jfjf_https_github_com_microsoft_vscode_issues_91807();
+fuzzyscore_issue_26423();
+fuzzy_intellisense_matching_vs_haxe_metadata_completion_26995();
+separator_only_match_should_not_be_weak_79558();
+cannot_set_property_1_of_undefined_26511();
+vscode_1_12_no_longer_obeys_sorttext_in_completion_items_from_language_server_26096();
+patternpos_isn_t_working_correctly_79815();
+topscore_fuzzyscore();
+unexpected_suggestion_scoring_28791();
+html_closing_tag_proposal_filtered_out_38880();
+list_highlight_filter_not_all_characters_from_match_are_highlighterd_66923();
+autocompletion_is_matched_against_truncated_filtertext_to_54_characters_74133();
+go_to_symbol_with_the_exact_method_name_doesn_t_work_as_expected_84787();
+wrong_highlight_after_emoji_113404();
+suggestion_is_not_highlighted_85826();
+intellisense_completion_not_correctly_highlighting_text_in_front_of_cursor_115250();
+configurable_full_match_boost();
+unexpected_suggest_highlighting_ignores_whole_word_match_in_favor_of_matching_first_letter_147423();
+}
+}
+pub fn run(){suite_0::run();suite_1::run();}

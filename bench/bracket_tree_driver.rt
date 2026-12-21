@@ -1,0 +1,36 @@
+use crate::bracket_tree::{BracketCache,DocumentBrackets,LanguageBrackets,Span,Style,StandardTokenType,line_brackets};
+use crate::json_value::parse_strict;
+use std::collections::HashMap;
+
+fn main() {
+    let mode=std::env::args().nth(1).expect("fresh or incremental");
+    assert!(mode=="fresh" || mode=="incremental");
+    let config=parse_strict(r#"{"brackets":[["{","}"],["(",")"],["[","]"]]}"#).unwrap();
+    let languages=HashMap::from([("test".to_owned(),LanguageBrackets::new("test",&config))]);
+    let style=Style{font_style:0,foreground:1,background:2};
+    let span=|text:&str| Span{end:text.len(),language:"test",token_type:StandardTokenType::Other,balanced_brackets:true,style};
+    let count=22408usize;
+    let mut lines:Vec<String>=(0..count).map(|_|"fn x() { let a = [1, 2]; }".to_owned()).collect();
+    let mut cache=BracketCache::new(count);
+    let mut checksum=0u64;
+    for step in 0..21usize {
+        let index=(step*997)%count;
+        if step>0 {
+            lines[index]="fn x() { let a = ([1, 2]); }".to_owned();
+            if mode=="incremental" {cache.accept_edit(index,index,1);}
+        }
+        let doc=if mode=="incremental" {
+            cache.document(&lines,|i|line_brackets(&lines[i],&[span(&lines[i])],&languages))
+        }else{
+            let spans:Vec<_>=lines.iter().map(|s|(s.as_str(),vec![span(s)])).collect();
+            DocumentBrackets::new(&spans,&languages)
+        };
+        let found=doc.line(index);
+        assert_eq!(found.len(),if step==0{6}else{8});
+        for b in found {checksum=checksum.wrapping_mul(31).wrapping_add((b.range.start+b.range.end) as u64);assert!(!b.invalid);}
+        if step==20 {
+            assert_eq!(doc.pairs_in_lines(0..count).len(),count*3+20);
+        }
+    }
+    println!("OK {checksum}");
+}

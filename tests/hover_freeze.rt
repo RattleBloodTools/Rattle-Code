@@ -1,0 +1,19 @@
+use super::*;
+use crate::layout_geometry::point;
+fn at(x:f32,y:f32)->Point<Pixels>{point(Pixels(x),Pixels(y))}
+fn delta()->ScrollDelta{ScrollDelta::Lines(crate::render_geometry::Point{x:0.,y:1.})}
+pub fn run(){
+ let mut freeze=HoverFreeze::default();let anchor=at(0.,0.);
+ freeze.heard(1,true);freeze.heard(2,true);freeze.heard(2,true);assert_eq!(freeze.hovered_listeners(),2);
+ freeze.note_wheel(0,anchor,TouchPhase::Moved,delta());assert!(freeze.frozen(99,anchor));assert!(!freeze.frozen(100,anchor));
+ assert!(freeze.hides_hover(true,50,anchor));assert!(!freeze.hides_hover(false,50,anchor));
+ assert!(freeze.release_unhovered(50,anchor,|_|false).is_empty());assert_eq!(freeze.release_unhovered(100,anchor,|id|id==2),vec![1]);
+ freeze.note_wheel(200,anchor,TouchPhase::Started,delta());assert!(freeze.frozen(10000,anchor));
+ assert!(freeze.note_pointer(10001,at(30.,0.),false));assert!(!freeze.frozen(10001,at(30.,0.)));
+ freeze.note_wheel(10002,at(30.,0.),TouchPhase::Moved,delta());assert!(!freeze.frozen(10002,at(30.,0.)));
+ freeze.note_wheel(10003,at(31.,0.),TouchPhase::Moved,delta());assert!(freeze.frozen(10003,at(31.,0.)));
+ freeze.note_wheel(10004,at(31.,0.),TouchPhase::Ended,delta());assert!(!freeze.frozen(10104,at(31.,0.)));
+ freeze.note_wheel(10200,anchor,TouchPhase::Moved,delta());assert!(!freeze.note_pointer(10201,at(8.,9.),false));assert!(freeze.frozen(10201,at(8.,9.)));
+ assert!(freeze.note_pointer(10202,at(8.,9.),true));assert!(!freeze.frozen(10202,at(8.,9.)));
+ freeze.set_enabled(false);freeze.note_wheel(10300,anchor,TouchPhase::Started,delta());assert!(!freeze.frozen(10300,anchor));
+}

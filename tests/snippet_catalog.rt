@@ -1,0 +1,22 @@
+use super::*;
+fn parse(){
+ let f=SnippetFile::parse(SnippetSource::User,Path::new("all.code-snippets"),None,None,r#"{
+ // a comment
+ "Example":{"prefix":["ex","exa"],"body":["$UNKNOWN","$CLIPBOARD"],"description":"Example","scope":"rust, python","include":"*.rs","exclude":"bad.rs"},
+ "Template":{"isFileTemplate":true,"body":"${1:value}"},
+ }"#);
+ assert_eq!(f.data.len(),3); assert_eq!(f.data[0].prefix,"ex");assert_eq!(f.data[1].prefix,"exa");
+ assert!(f.data[0].is_bogus());assert!(f.data[0].needs_clipboard());assert!(!f.data[0].uses_selection());
+ assert!(f.data[0].is_file_included("src/main.rs"));assert!(!f.data[0].is_file_included("src/bad.rs"));assert!(!f.data[0].is_file_included("a.py"));
+ let mut selected=Vec::new();f.select("rust",&mut selected);assert_eq!(selected.len(),3);
+ let filtered=filter_and_sort_snippets(selected,Some("main.rs"),SnippetGetOptions::default(),&HashSet::new(),&HashMap::new());assert_eq!(filtered.len(),2);
+ assert!(SnippetFile::parse(SnippetSource::User,Path::new("rust.json"),None,None,"{bad").data.is_empty());
+}
+fn files(){
+ assert_eq!(folder_snippet_file(Path::new("/a/rust.json"),SnippetSource::User).unwrap().default_scopes,Some(vec!["rust".to_string()]));
+ assert!(folder_snippet_file(Path::new("/a/rust.json"),SnippetSource::Workspace).is_none());
+ let mut files=Vec::new(); let contributions=crate::json_value::parse_strict(r#"[{"language":"rust","path":"snippets/a.json"},{"language":"python","path":"snippets/a.json"},{"language":"rust","path":"../escape.json"}]"#).unwrap();
+ let errors=add_extension_snippet_files(&mut files,"snippets",Path::new("/extension"),contributions.as_array().unwrap(),|id|id=="rust"||id=="python");
+ assert_eq!(errors.len(),1);assert_eq!(files.len(),1);assert_eq!(files[0].default_scopes,Some(vec!["rust".to_string(),"python".to_string()]));
+}
+pub fn run(){parse();files();}

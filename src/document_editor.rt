@@ -1,0 +1,736 @@
+//! Independent native document model adapted from RSCode editor/edit.rs.
+//! Coordinates are scalar columns; change events carry UTF-16 offsets and the document EOL.
+//! One edit batch is atomic with respect to range validation. History stores only changed text.
+//! Multi-view sharing, UI callbacks, token invalidation and grouped workspace undo are not wired here.
+use std::cmp::Reverse;
+use std::collections::VecDeque;
+use crate::editor_coords::{Position,Selection,end_of,text_between,utf16_column,char_column};
+use crate::cursor_engine as cursor;
+use crate::content_change::ContentChange;
+use crate::snippet_parser::Indentation;
+use crate::auto_indent_engine::{self,Model,LineTokens,Languages,Strategy};
+
+#[derive(Clone,Copy,Debug,PartialEq,Eq)]
+pub enum EditError {
+    InvalidRange,
+    OverlappingRanges,
+    InvalidSelectionCount,
+    InvalidEol,
+    VersionOverflow,
+}
+
+#[derive(Clone,Copy,Debug,PartialEq,Eq)]
+pub enum EditReason {
+    Cursor { kind: &'static str, detailed_source: &'static str },
+    Unknown(&'static str),
+    ApplyEdits,
+    EolChange,
+}
+pub fn command(id:&'static str)->EditReason {
+    EditReason::Cursor{kind:"executeCommands",detailed_source:id}
+}
+
+#[derive(Debug)]
+pub struct ContentChanged {
+    pub changes:Vec<ContentChange>,
+    pub version_id:u64,
+    pub is_undoing:bool,
+    pub is_redoing:bool,
+    pub reason:EditReason,
+    pub was_dirty:bool,
+}
+
+#[derive(Debug)]
+pub struct Document {
+    pub(crate) lines:Vec<String>,
+    pub(crate) eol:&'static str,
+    pub(crate) indentation:Indentation,
+    pub(crate) language_id:String,
+}
+impl Document {
+    pub fn lines(&self)->&[String]{ &self.lines }
+    pub fn text(&self)->String{ self.lines.join(self.eol) }
+    pub fn eol(&self)->&str{self.eol}
+    pub fn language_id(&self)->&str{&self.language_id}
+    pub fn indentation(&self)->Indentation{self.indentation}
+}
+
+/// Explicit language snapshot for the auto-indent commands. When syntax tokens are not
+/// provided, the caller opts into the plain-token path; it is not full grammar parity.
+pub struct AutoIndent<'a> {
+    pub languages:&'a Languages,
+    pub strategy:Strategy,
+    pub tokens:Option<&'a [LineTokens]>,
+}
+impl<'a> AutoIndent<'a> {
+    pub fn model<'b>(&'b self,doc:&'b Document,plain:&'b [LineTokens])->Model<'b> {
+        Model::new(&doc.lines,self.tokens.unwrap_or(plain),&doc.language_id,self.languages,self.strategy,doc.indentation).expect("valid indentation snapshot")
+    }
+}
+
+#[derive(Clone,Debug)]
+struct AppliedEdit {
+    start:Position,
+    removed:String,
+    inserted:String,
+}
+impl AppliedEdit {
+    fn bytes(&self)->usize {
+        self.removed.len().saturating_add(self.inserted.len()).saturating_add(std::mem::size_of::<Self>())
+    }
+}
+struct HistoryEntry {
+    edits:Vec<AppliedEdit>,
+    before:Vec<Selection>,
+    after:Vec<Selection>,
+    before_state:u64,
+    after_state:u64,
+    bytes:usize,
+}
+
+pub struct Editor {
+    document:Document,
+    pub(crate) selections:Vec<Selection>,
+    pub(crate) last_added:usize,
+    pub(crate) leftovers:Vec<(isize,isize)>,
+    pub(crate) column_select:Option<(crate::multicursor_engine::ColumnSelectData,Vec<Selection>)>,
+    pub(crate) selection_start:Option<((Position,Position),Selection)>,
+    version:u64,
+    state:u64,
+    saved_state:u64,
+    undo:VecDeque<HistoryEntry>,
+    redo:Vec<HistoryEntry>,
+    history_bytes:usize,
+    history_budget:usize,
+    last_error:Option<EditError>,
+}
+impl Editor {
+    pub fn new(text:&str,eol:&'static str,history_budget:usize)->Result<Self,EditError> {
+        if eol!="\n" && eol!="\r\n" {return Err(EditError::InvalidEol);}
+        let lines=normalize_line_breaks(text).split('\n').map(String::from).collect();
+        Ok(Self{document:Document{lines,eol,indentation:Indentation{tab_size:4,indent_size:None,insert_spaces:true},language_id:"plaintext".into()},
+            selections:vec![Selection::caret(Position::default())],last_added:0,leftovers:vec![(0,0)],column_select:None,selection_start:None,version:1,state:1,saved_state:1,
+            undo:VecDeque::new(),redo:Vec::new(),history_bytes:0,history_budget,last_error:None})
+    }
+    pub fn document(&self)->&Document{&self.document}
+    pub fn selections(&self)->&[Selection]{&self.selections}
+    pub fn selection(&self)->Selection{self.selections[0]}
+    pub fn version(&self)->u64{self.version}
+    pub fn alternative_version(&self)->u64{self.state}
+    pub fn is_dirty(&self)->bool{self.state!=self.saved_state}
+    pub fn mark_saved(&mut self){self.saved_state=self.state;}
+    pub fn can_undo(&self)->bool{!self.undo.is_empty()}
+    pub fn can_redo(&self)->bool{!self.redo.is_empty()}
+    pub fn history_bytes(&self)->usize{self.history_bytes}
+    pub fn last_error(&self)->Option<EditError>{self.last_error}
+    pub fn set_language(&mut self,id:&str){self.document.language_id=id.to_owned();}
+    pub fn set_indentation(&mut self,indentation:Indentation)->bool{
+        if indentation.tab_size==0||indentation.indent_size==Some(0){return false;}
+        self.document.indentation=indentation;true
+    }
+    pub fn set_selections(&mut self,selections:Vec<Selection>){
+        let leftovers=vec![(0,0);selections.len()];
+        self.set_cursor_states(selections,leftovers);
+    }
+    pub(crate) fn set_cursor_states(&mut self,mut selections:Vec<Selection>,mut leftovers:Vec<(isize,isize)>){
+        if selections.is_empty(){selections.push(Selection::caret(Position::default()));}
+        leftovers.resize(selections.len(),(0,0));
+        for selection in &mut selections {
+            selection.anchor=valid_position(&self.document.lines,selection.anchor);
+            selection.head=valid_position(&self.document.lines,selection.head);
+        }
+        self.last_added=selections.len()-1;
+        for i in cursor::normalize(&mut selections,&mut self.last_added){leftovers.remove(i);}
+        self.selections=selections;self.leftovers=leftovers;self.column_select=None;self.selection_start=None;
+    }
+    pub(crate) fn leftover(&self,index:usize)->(isize,isize){self.leftovers.get(index).copied().unwrap_or((0,0))}
+    pub fn last_added(&self)->usize{self.last_added}
+    pub fn clamp_position(&self,p:Position)->Position{valid_position(&self.document.lines,p)}
+    /// Logical horizontal movement; wrap/injection mappings belong to the view backend.
+    pub fn move_horizontally(&mut self,right:bool,select:bool){
+        let lines=&self.document.lines;
+        let moved=self.selections.iter().map(|s|{
+            let head=match (select||s.is_empty(),right){
+                (true,true)=>cursor::right(lines,s.head),(true,false)=>cursor::left(lines,s.head),
+                (false,true)=>s.end(),(false,false)=>s.start(),
+            };
+            if select{Selection{anchor:s.anchor,head}}else{Selection::caret(head)}
+        }).collect();self.set_selections(moved);
+    }
+    /// Every call is already an independent undo group in this native model.
+    /// Continuous typing groups will be integrated with workspace UndoRedoService later.
+    pub(crate) fn push_undo_stop(&mut self){}
+    fn clear_redo(&mut self){
+        for entry in &self.redo{self.history_bytes-=entry.bytes;}
+        self.redo.clear();
+    }
+    fn record(&mut self,entry:HistoryEntry){
+        self.clear_redo();
+        // Never retain a partial transaction. An oversized edit invalidates earlier history.
+        if entry.bytes>self.history_budget{self.undo.clear();self.history_bytes=0;return;}
+        while self.history_bytes>self.history_budget-entry.bytes {
+            if let Some(old)=self.undo.pop_front(){self.history_bytes-=old.bytes;}else{break;}
+        }
+        self.history_bytes+=entry.bytes;self.undo.push_back(entry);
+    }
+    fn validate(&self,replaces:&[Replace])->Result<(),EditError>{
+        let lines=&self.document.lines;
+        for e in replaces {
+            if e.start>e.end||valid_position(lines,e.start)!=e.start||valid_position(lines,e.end)!=e.end{return Err(EditError::InvalidRange);}
+        }
+        let mut ranges:Vec<_>=replaces.iter().map(|e|(e.start,e.end)).collect();
+        ranges.sort();
+        for pair in ranges.windows(2){if pair[0].1>pair[1].0{return Err(EditError::OverlappingRanges);}}
+        if self.version==u64::MAX{return Err(EditError::VersionOverflow);}Ok(())
+    }
+    fn replace(&mut self,start:Position,end:Position,text:&str)->(AppliedEdit,ContentChange){
+        let lines=&mut self.document.lines;
+        let eol=self.document.eol;
+        let removed=text_between(lines,start,end);
+        let change=ContentChange{
+            start_line:start.line+1,start_column:utf16_column(&lines[start.line],start.column)+1,
+            end_line:end.line+1,end_column:utf16_column(&lines[end.line],end.column)+1,
+            range_offset:document_offset(lines,eol.len(),start),
+            range_length:removed.encode_utf16().count()+removed.matches('\n').count()*(eol.len()-1),
+            text:text.replace('\n',eol),
+        };
+        let prefix:String=lines[start.line].chars().take(start.column).collect();
+        let suffix:String=lines[end.line].chars().skip(end.column).collect();
+        let joined=prefix+text+&suffix;
+        lines.splice(start.line..=end.line,joined.split('\n').map(String::from));
+        (AppliedEdit{start,removed,inserted:text.to_owned()},change)
+    }
+    fn apply(&mut self,mut replaces:Vec<Replace>,reason:EditReason)->Result<Option<ContentChanged>,EditError>{
+        replaces.retain(|r|!r.is_noop());
+        self.validate(&replaces)?;
+        if replaces.is_empty(){return Ok(None);}
+        // Apply descending positions, last insertion first for stable ties.
+        replaces.reverse();replaces.sort_by_key(|r|Reverse((r.start,r.end)));
+        let before=self.selections.clone();let before_state=self.state;let was_dirty=self.is_dirty();
+        let mut edits=Vec::new();let mut changes=Vec::new();
+        for r in replaces {let (e,c)=self.replace(r.start,r.end,&r.text);edits.push(e);changes.push(c);}
+        self.version+=1;self.state=self.version;
+        let bytes=edits.iter().fold(std::mem::size_of::<HistoryEntry>(),|sum,e|sum.saturating_add(e.bytes())).saturating_add(before.len()*2*std::mem::size_of::<Selection>());
+        self.record(HistoryEntry{edits,before:before.clone(),after:before,before_state,after_state:self.state,bytes});
+        Ok(Some(ContentChanged{changes,version_id:self.version,is_undoing:false,is_redoing:false,reason,was_dirty}))
+    }
+    fn finish_selection(&mut self,selections:Vec<Selection>){
+        self.set_selections(selections);
+        if let Some(mut entry)=self.undo.pop_back(){
+            if entry.after_state!=self.state{self.undo.push_back(entry);return;}
+            self.history_bytes-=entry.bytes;
+            entry.bytes=entry.bytes.saturating_sub(entry.after.len()*std::mem::size_of::<Selection>()).saturating_add(self.selections.len()*std::mem::size_of::<Selection>());
+            entry.after=self.selections.clone();self.record(entry);
+        }
+    }
+    /// Combine consecutive changes of one command into a single undo entry. If a
+    /// budget eviction broke the chain, retain no misleading partial undo group.
+    pub(crate) fn group_history_after(&mut self,before_state:u64){
+        if before_state==self.state{return;}
+        let Some(last)=self.undo.back() else{return;};
+        if last.after_state!=self.state{return;}
+        let mut expected=self.state;let mut entries=Vec::new();
+        while expected!=before_state{
+            let Some(entry)=self.undo.pop_back() else{self.undo.clear();self.history_bytes=0;return;};
+            self.history_bytes-=entry.bytes;
+            if entry.after_state!=expected{self.undo.clear();self.history_bytes=0;return;}
+            expected=entry.before_state;entries.push(entry);
+        }
+        let mut first=entries.pop().expect("nonempty group");
+        while let Some(next)=entries.pop(){
+            first.edits.extend(next.edits);first.after=next.after;first.after_state=next.after_state;
+        }
+        first.bytes=first.edits.iter().fold(std::mem::size_of::<HistoryEntry>(),|sum,e|sum.saturating_add(e.bytes())).saturating_add((first.before.len()+first.after.len())*std::mem::size_of::<Selection>());
+        self.record(first);
+    }
+    pub fn undo(&mut self)->Option<ContentChanged>{
+        if self.version==u64::MAX{return None;}
+        let entry=self.undo.pop_back()?;let was_dirty=self.is_dirty();let mut changes=Vec::new();
+        for e in entry.edits.iter().rev(){let (_,c)=self.replace(e.start,end_of(e.start,&e.inserted),&e.removed);changes.push(c);}
+        self.version+=1;self.state=entry.before_state;self.set_selections(entry.before.clone());self.redo.push(entry);
+        Some(ContentChanged{changes,version_id:self.version,is_undoing:true,is_redoing:false,reason:EditReason::ApplyEdits,was_dirty})
+    }
+    pub fn redo(&mut self)->Option<ContentChanged>{
+        if self.version==u64::MAX{return None;}
+        let entry=self.redo.pop()?;let was_dirty=self.is_dirty();let mut changes=Vec::new();
+        for e in &entry.edits{let (_,c)=self.replace(e.start,end_of(e.start,&e.removed),&e.inserted);changes.push(c);}
+        self.version+=1;self.state=entry.after_state;self.set_selections(entry.after.clone());self.undo.push_back(entry);
+        Some(ContentChanged{changes,version_id:self.version,is_undoing:false,is_redoing:true,reason:EditReason::ApplyEdits,was_dirty})
+    }
+    pub fn try_execute_edits(&mut self,edits:Vec<(Position,Position,String,bool)>,end_selections:Option<Vec<Selection>>,reason:EditReason)->Result<Option<ContentChanged>,EditError>{
+        self.execute_tracked_internal(edits,end_selections,reason,false)
+    }
+    pub fn execute_edits_tracking_primary(&mut self,edits:Vec<(Position,Position,String)>,reason:EditReason)->Option<ContentChanged>{
+        self.last_error=None;
+        match self.execute_tracked_internal(edits.into_iter().map(|(s,e,t)|(s,e,t,false)).collect(),None,reason,true){Ok(c)=>c,Err(e)=>{self.last_error=Some(e);None}}
+    }
+    fn execute_tracked_internal(&mut self,edits:Vec<(Position,Position,String,bool)>,end_selections:Option<Vec<Selection>>,reason:EditReason,primary:bool)->Result<Option<ContentChanged>,EditError>{
+        let eol_len=self.document.eol.len();
+        let mut edits:Vec<_>=edits.into_iter().filter(|(s,e,t,_)|s!=e||!t.is_empty()).collect();
+        // Keep forceMoveMarkers in exactly the same descending order as the model events.
+        let mut indices:Vec<_>=(0..edits.len()).rev().collect();
+        indices.sort_by_key(|&i|Reverse((edits[i].0,edits[i].1)));
+        let forces:Vec<_>=indices.iter().map(|&i|edits[i].3).collect();
+        let markers:Vec<_>=self.selections.iter().take(if primary{1}else{self.selections.len()}).map(|s|{let sticks=if primary{track_selection_sticks(&self.document.lines,*s)}else{[true,false]};(document_offset(&self.document.lines,eol_len,s.start()),document_offset(&self.document.lines,eol_len,s.end()),sticks)}).collect();
+        let replaces=edits.drain(..).map(|(s,e,t,_)|Replace::new(s,e,normalize_line_breaks(&t))).collect();
+        let Some(change)=self.apply(replaces,reason)? else{return Ok(None)};
+        let selections=match end_selections {
+            Some(s)=>s,
+            None=>self.selections.iter().zip(markers).map(|(sel,(mut start,mut end,[a,b]))|{
+                for (c,&force) in change.changes.iter().zip(&forces){let from=c.range_offset;let to=from+c.range_length;let n=c.text.encode_utf16().count();start=accept_edit(start,a,from,to,n,force);end=accept_edit(end,b,from,to,n,force);}
+                let mut start=document_position(&self.document.lines,eol_len,start);let end=document_position(&self.document.lines,eol_len,end);
+                if sel.is_empty()&&!primary{start=end;}
+                if sel.head<sel.anchor{Selection{anchor:end,head:start}}else{Selection{anchor:start,head:end}}
+            }).collect()
+        };
+        self.finish_selection(selections);Ok(Some(change))
+    }
+    pub fn execute_edits(&mut self,edits:Vec<(Position,Position,String,bool)>,end_selections:Option<Vec<Selection>>,reason:EditReason)->Option<ContentChanged>{
+        self.last_error=None;
+        match self.try_execute_edits(edits,end_selections,reason){Ok(c)=>c,Err(e)=>{self.last_error=Some(e);None}}
+    }
+    pub fn execute_commands(&mut self,mut commands:Vec<Command>,reason:EditReason)->Option<ContentChanged>{
+        self.last_error=None;
+        if commands.len()!=self.selections.len(){self.last_error=Some(EditError::InvalidSelectionCount);return None;}
+        for c in &mut commands {c.edits.retain(|e|!e.is_noop());for e in &mut c.edits{e.text=normalize_line_breaks(&e.text);}}
+        if commands.iter().all(|c|c.edits.is_empty()){return None;}
+        let mut dropped=losers(commands.iter().map(|c|c.edits.as_slice()));
+        for &i in &dropped{commands[i].edits.clear();}
+        let replaces:Vec<_>=commands.iter().flat_map(|c|c.edits.iter().cloned()).collect();
+        if let Err(e)=self.validate(&replaces){self.last_error=Some(e);return None;}
+        let eol_len=self.document.eol.len();let lines=&self.document.lines;
+        let offset=|p|document_offset(lines,eol_len,p);
+        if commands.iter().any(|c|c.tracked.is_some_and(|s|valid_position(lines,s.anchor)!=s.anchor||valid_position(lines,s.head)!=s.head)){self.last_error=Some(EditError::InvalidRange);return None;}
+        let markers:Vec<_>=commands.iter().map(|c|c.tracked.map(|s|([offset(s.start()),offset(s.end())],track_selection_sticks(lines,s)))).collect();
+        let mut by_start=Vec::new();
+        for (i,c) in commands.iter().enumerate(){for (j,e) in c.edits.iter().enumerate(){by_start.push((offset(e.start),offset(e.end),e.text.replace('\n',self.document.eol).encode_utf16().count(),i,j));}}
+        by_start.sort_by_key(|&(s,e,..)|(s,e));
+        let mut inverse=Vec::new();let mut delta=0isize;
+        for (s,e,n,i,j) in by_start{let new=(s as isize+delta) as usize;inverse.push((i,j,new,new+n));delta+=n as isize-(e-s) as isize;}
+        inverse.sort_by_key(|&(i,j,..)|(i,j));
+        let before=self.selections.clone();
+        let change=match self.apply(replaces,reason){Ok(Some(c))=>c,Ok(None)=>return None,Err(e)=>{self.last_error=Some(e);return None;}};
+        let position=|o|document_position(&self.document.lines,eol_len,o);
+        let mut selections=Vec::new();
+        for (i,(c,marker)) in commands.into_iter().zip(markers).enumerate(){
+            if c.edits.is_empty(){selections.push(before[i]);continue;}
+            let tracked=c.tracked.zip(marker).map(|(s,([mut start,mut end],[a,b]))|{
+                for c in &change.changes{let from=c.range_offset;let to=from+c.range_length;let n=c.text.encode_utf16().count();start=accept_edit(start,a,from,to,n,false);end=accept_edit(end,b,from,to,n,false);}
+                let (start,end)=(position(start),position(end));if s.head<s.anchor{Selection{anchor:end,head:start}}else{Selection{anchor:start,head:end}}
+            });
+            let ranges:Vec<_>=inverse.iter().filter(|e|e.0==i).map(|&(_,_,s,e)|(position(s),position(e))).collect();
+            selections.push((c.cursor_state)(tracked,&ranges));
+        }
+        dropped.sort_by(|a,b|b.cmp(a));for i in dropped{selections.remove(i);}
+        self.finish_selection(selections);Some(change)
+    }
+    pub fn apply_cursor_edits(&mut self,mut edits:Vec<CursorEdit>,reason:EditReason)->Option<ContentChanged>{
+        if edits.len()!=self.selections.len(){self.last_error=Some(EditError::InvalidSelectionCount);return None;}
+        for (e,s) in edits.iter_mut().zip(&self.selections){e.replaces.retain(|r|!r.is_noop());if e.replaces.is_empty(){e.after=*s;}}
+        for i in losers(edits.iter().map(|e|e.replaces.as_slice())){edits[i]=CursorEdit::new(Vec::new(),self.selections[i]);}
+        let ranges:Vec<_>=edits.iter().flat_map(|e|e.replaces.iter().cloned()).collect();
+        if let Err(e)=self.validate(&ranges){self.last_error=Some(e);return None;}
+        let after=selections_after(&edits,&self.selections);
+        let raw=edits.into_iter().flat_map(|e|e.replaces.into_iter().map(|r|(r.start,r.end,r.text,false))).collect();
+        self.execute_edits(raw,Some(after),reason)
+    }
+    pub fn type_text(&mut self,text:&str)->Option<ContentChanged>{
+        let text=normalize_line_breaks(text);
+        let edits=self.selections.iter().map(|s|CursorEdit::replace(s.start(),s.end(),text.clone(),end_of(s.start(),&text))).collect();
+        self.apply_cursor_edits(edits,EditReason::Cursor{kind:"type",detailed_source:"keyboard"})
+    }
+    pub fn delete(&mut self,left:bool)->Option<ContentChanged>{
+        let edits=self.selections.iter().map(|s|{
+            let (start,end)=if left{cursor::delete_left_range(&self.document.lines,*s,self.document.indentation)}else{cursor::delete_right_range(&self.document.lines,*s)};
+            CursorEdit::replace(start,end,String::new(),start)
+        }).collect();
+        self.apply_cursor_edits(edits,command(if left{"deleteLeft"}else{"deleteRight"}))
+    }
+    pub fn shift(&mut self,unshift:bool,auto:AutoIndent,reason:EditReason)->Option<ContentChanged>{
+        let plain:Vec<_>=self.document.lines.iter().map(|l|LineTokens::plain(l,&self.document.language_id)).collect();
+        let model=auto.model(&self.document,&plain);
+        let edits=self.selections.iter().map(|s|shift_edit(&model,*s,unshift)).collect();
+        self.apply_cursor_edits(edits,reason)
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct Replace {
+    pub start: Position,
+    pub end: Position,
+    pub text: String,
+}
+
+impl Replace {
+    pub fn new(start: Position, end: Position, text: impl Into<String>) -> Self {
+        Replace { start, end, text: text.into() }
+    }
+
+    fn is_noop(&self) -> bool {
+        self.start == self.end && self.text.is_empty()
+    }
+}
+
+/// What one cursor's command edits and where that cursor ends up, given in the text after its own
+/// edits (`ICommand.getEditOperations` and `computeCursorState`); edits of cursors before it move it.
+#[derive(Clone, Debug)]
+pub struct CursorEdit {
+    pub replaces: Vec<Replace>,
+    pub after: Selection,
+}
+
+/// An `ICommand` for `execute_commands`: its edits in the order it adds them, the selection it tracks
+/// (`trackSelection`), and its `computeCursorState` from that selection after the edits and the ranges its
+/// edits' texts take then (the inverse edit operations, in its order).
+pub struct Command {
+    pub edits: Vec<Replace>,
+    pub tracked: Option<Selection>,
+    pub cursor_state: Box<dyn FnOnce(Option<Selection>, &[(Position, Position)]) -> Selection>,
+}
+
+impl CursorEdit {
+    pub fn new(replaces: Vec<Replace>, after: Selection) -> Self {
+        CursorEdit { replaces, after }
+    }
+
+    pub(crate) fn replace(start: Position, end: Position, text: String, caret: Position) -> Self {
+        CursorEdit { replaces: vec![Replace { start, end, text }], after: Selection::caret(caret) }
+    }
+}
+
+fn shift_edit(model: &Model, selection: Selection, unshift: bool) -> CursorEdit {
+    let indent_empty = selection.start().line == selection.end().line;
+    let mut replaces = Vec::new();
+    let mut extra_spaces = 0;
+    for line in cursor::shift_lines(selection) {
+        extra_spaces = model.shift_extra_spaces(line, extra_spaces);
+        let Some((indent_end, indent)) = cursor::shift_line_edit(&model.lines[line], model.indentation, unshift, indent_empty, extra_spaces) else { continue };
+        replaces.push(Replace { start: Position::new(line, 0), end: Position::new(line, indent_end), text: indent });
+    }
+    let moved = |position: Position| match replaces.iter().find(|replace| replace.start.line == position.line) {
+        // A selection over whole lines keeps starting at column 0.
+        Some(_) if position.column == 0 && !selection.is_empty() => position,
+        Some(replace) if position.column >= replace.end.column => Position::new(position.line, position.column - replace.end.column + replace.text.chars().count()),
+        Some(replace) => Position::new(position.line, position.column.min(replace.text.chars().count())),
+        None => position,
+    };
+    let after = Selection { anchor: moved(selection.anchor), head: moved(selection.head) };
+    CursorEdit::new(replaces, after)
+}
+
+/// `_getLoserCursorMap`: with the edits sorted by their end, last first, an edit starting before the end
+/// of the next one overlaps it; the cursor with the higher index loses all its edits.
+fn losers<'a>(edits: impl Iterator<Item = &'a [Replace]>) -> Vec<usize> {
+    let mut operations: Vec<(usize, Position, Position)> = edits.enumerate().flat_map(|(index, replaces)| replaces.iter().map(move |replace| (index, replace.start, replace.end))).collect();
+    operations.sort_by_key(|&(_, start, end)| Reverse((end, start)));
+    let mut losers = Vec::new();
+    let mut at = 1;
+    while at < operations.len() {
+        let (previous, current) = (operations[at - 1], operations[at]);
+        if previous.0 == current.0 || previous.1 >= current.2 {
+            at += 1;
+            continue;
+        }
+        let loser = previous.0.max(current.0);
+        losers.push(loser);
+        operations.retain(|operation| operation.0 != loser);
+        at = at.saturating_sub(1).max(1);
+    }
+    losers
+}
+
+/// Each cursor's selection after all edits: its own edits are in `after`, and every edit of an other
+/// cursor that starts before its own moves it.
+pub fn selections_after(edits: &[CursorEdit], before: &[Selection]) -> Vec<Selection> {
+    let mut all: Vec<(usize, &Replace)> = edits.iter().enumerate().flat_map(|(index, edit)| edit.replaces.iter().map(move |replace| (index, replace))).collect();
+    all.sort_by_key(|edit| Reverse(edit.1.start));
+    edits
+        .iter()
+        .enumerate()
+        .map(|(index, edit)| {
+            let own_start = edit.replaces.iter().map(|replace| replace.start).min().unwrap_or(before[index].start());
+            let mut after = edit.after;
+            for (_, replace) in all.iter().filter(|(other, replace)| *other != index && replace.start < own_start) {
+                after = Selection { anchor: shifted(after.anchor, replace), head: shifted(after.head, replace) };
+            }
+            after
+        })
+        .collect()
+}
+
+/// Where a position at or after `replace` goes once it is applied.
+fn shifted(position: Position, replace: &Replace) -> Position {
+    let new_end = end_of(replace.start, &replace.text);
+    if position < replace.end {
+        return new_end;
+    }
+    if position.line == replace.end.line {
+        return Position::new(new_end.line, new_end.column + position.column - replace.end.column);
+    }
+    Position::new(position.line + new_end.line - replace.end.line, position.column)
+}
+
+fn track_selection_sticks(lines: &[String], selection: Selection) -> [bool; 2] {
+    match selection.is_empty() {
+        true => [selection.head.column == cursor::line_len(lines, selection.head.line); 2],
+        false => [false, true],
+    }
+}
+
+fn accept_edit(marker: usize, stick_to_previous: bool, start: usize, end: usize, inserted: usize, force_move: bool) -> usize {
+    #[derive(PartialEq)]
+    enum Move {
+        MarkerDefined,
+        Forced,
+        ForcedStay,
+    }
+    let stays_before = |check: usize, semantics: Move| match marker.cmp(&check) {
+        std::cmp::Ordering::Less => true,
+        std::cmp::Ordering::Greater => false,
+        std::cmp::Ordering::Equal => match semantics {
+            Move::Forced => false,
+            Move::ForcedStay => true,
+            Move::MarkerDefined => stick_to_previous,
+        },
+    };
+    let deleted = end - start;
+    let common = deleted.min(inserted);
+    let semantics = if force_move { Move::Forced } else if deleted > 0 { Move::ForcedStay } else { Move::MarkerDefined };
+    if stays_before(start, semantics) {
+        return marker;
+    }
+    if common > 0 && !force_move && stays_before(start + common, if deleted > inserted { Move::ForcedStay } else { Move::MarkerDefined }) {
+        return marker;
+    }
+    if stays_before(end, if force_move { Move::Forced } else { Move::MarkerDefined }) {
+        return start + inserted;
+    }
+    (marker + inserted).saturating_sub(deleted)
+}
+
+/// The model offset of a position: UTF-16 code units, each line break counted as the document's EOL.
+pub fn document_offset(lines: &[String], eol_len: usize, position: Position) -> usize {
+    lines[..position.line].iter().map(|line| line.encode_utf16().count() + eol_len).sum::<usize>() + utf16_column(&lines[position.line], position.column)
+}
+
+pub fn document_position(lines: &[String], eol_len: usize, mut offset: usize) -> Position {
+    for (index, line) in lines.iter().enumerate() {
+        let length = line.encode_utf16().count();
+        if offset <= length || index == lines.len() - 1 {
+            return Position::new(index, char_column(line, offset.min(length)));
+        }
+        offset = offset.saturating_sub(length + eol_len);
+    }
+    unreachable!("a document has at least one line")
+}
+
+fn valid_position(lines: &[String], position: Position) -> Position {
+    if position.line >= lines.len() {
+        return cursor::last_position(lines);
+    }
+    Position::new(position.line, position.column.min(cursor::line_len(lines, position.line)))
+}
+
+fn normalize_line_breaks(text: &str) -> String {
+    text.replace("\r\n", "\n").replace('\r', "\n")
+}
+
+
+impl Editor {
+    /// `TabOperation.getCommands` per cursor: a blank line takes the indentation the language's rules give it,
+    /// an empty or in-line selection jumps to the next indent stop, a selection over whole lines indents them.
+    pub fn tab(&mut self, auto: AutoIndent) -> Option<ContentChanged> {
+        let document = self.document();
+        let lines = &document.lines;
+        let indentation = document.indentation;
+        let plain:Vec<_>=lines.iter().map(|l|LineTokens::plain(l,&document.language_id)).collect();
+        let model = auto.model(document,&plain);
+        let edits = self.selections.iter().copied().map(|selection| {
+            let (start, end) = (selection.start(), selection.end());
+            let whole_lines = start.line != end.line || (start.column == 0 && end.column == cursor::line_len(lines, end.line));
+            if !selection.is_empty() && whole_lines {
+                return shift_edit(&model, selection, false);
+            }
+            let line = &lines[start.line];
+            if selection.is_empty() && line.chars().all(|c| c == ' ' || c == '\t') {
+                let indent = cursor::normalize_indentation(&model.tab_indent(start.line).unwrap_or_else(|| "\t".into()), indentation);
+                if !line.starts_with(&indent) {
+                    let line_start = Position::new(start.line, 0);
+                    let caret = end_of(line_start, &indent);
+                    return CursorEdit::replace(line_start, Position::new(start.line, cursor::line_len(lines, start.line)), indent, caret);
+                }
+            }
+            let text = cursor::tab_text(line, start.column, indentation);
+            let caret = end_of(start, &text);
+            CursorEdit::replace(start, end, text, caret)
+        }).collect();
+        self.apply_cursor_edits(edits, command("tab"))
+    }
+
+    /// Shift+Tab: `ShiftCommand` unshift over each cursor's lines.
+    pub fn outdent(&mut self, auto: AutoIndent) -> Option<ContentChanged> {
+        self.shift(true, auto, command("outdent"))
+    }
+
+}
+
+/// What copy puts on the clipboard (`ClipboardStoredMetadata`).
+#[derive(Debug, PartialEq)]
+pub struct Copied {
+    pub text: String,
+    pub from_empty_selection: bool,
+    pub is_block: bool,
+    pub multicursor_text: Option<Vec<String>>,
+}
+
+/// A paste's text and the clipboard metadata that came with it (`PastePayload`).
+#[derive(Clone, Copy)]
+pub struct Pasted<'a> {
+    pub text: &'a str,
+    pub paste_on_new_line: bool,
+    pub multicursor_text: Option<&'a [String]>,
+    pub is_block: bool,
+}
+
+pub(crate) fn overtype_end(lines: &[String], selection: Selection, text: &str) -> Position {
+    let end = selection.end();
+    let delta = (text.chars().count() + usize::from(selection.is_empty())).saturating_sub(1);
+    Position::new(end.line, (end.column + delta).min(cursor::line_len(lines, end.line)))
+}
+
+
+impl Editor {
+    /// `PasteOperation.getEdits`: text replaces each selection. A column block copy at one cursor pastes as a
+    /// block with `spread`. A whole line copied from an empty selection goes in above each empty cursor
+    /// (`pasteOnNewLine`); with as many pieces as cursors, or with `spread` as many lines, each cursor gets one.
+    /// With `overtype` (overtype input mode and `editor.overtypeOnPaste`) the text also replaces as many chars
+    /// after the selection.
+    pub fn paste(&mut self, pasted: Pasted, spread: bool, overtype: bool) -> Option<ContentChanged> {
+        let Pasted { text, paste_on_new_line, multicursor_text, is_block } = pasted;
+        let reason = EditReason::Cursor { kind: "paste", detailed_source: "keyboard" };
+        if is_block && spread && self.selections.len() == 1 {
+            let rows: Vec<String> = normalize_line_breaks(text).split('\n').map(String::from).collect();
+            let command = crate::clipboard_engine::column_selection_paste(&self.document().lines, self.selection(), &rows, self.document().indentation.tab_size, overtype);
+            self.push_undo_stop();
+            let change = self.execute_commands(vec![command], reason);
+            self.push_undo_stop();
+            return change;
+        }
+        let text = normalize_line_breaks(text);
+        if let Some(pieces) = self.distributed_paste(&text, paste_on_new_line, multicursor_text, spread) {
+            let mut order: Vec<usize> = (0..self.selections.len()).collect();
+            order.sort_by_key(|&index| (self.selections[index].start(), self.selections[index].end()));
+            let mut edits = vec![CursorEdit::new(Vec::new(), Selection::caret(Position::default())); order.len()];
+            for (index, piece) in order.into_iter().zip(pieces) {
+                let selection = self.selections[index];
+                let end = if overtype { overtype_end(&self.document().lines, selection, &piece) } else { selection.end() };
+                edits[index] = CursorEdit::replace(selection.start(), end, piece.clone(), end_of(selection.start(), &piece));
+            }
+            return self.apply_cursor_edits(edits, reason);
+        }
+        // `_simplePaste`: one non-empty selection turns `pasteOnNewLine` off for the cursors after it.
+        let mut on_new_line = paste_on_new_line && text.find('\n') == Some(text.len() - 1);
+        let mut edits = Vec::new();
+        for &selection in &self.selections {
+            on_new_line &= selection.is_empty();
+            let head = selection.head;
+            if on_new_line {
+                let start = Position::new(head.line, 0);
+                edits.push(CursorEdit::replace(start, start, text.clone(), Position::new(head.line + 1, head.column)));
+                continue;
+            }
+            let end = if overtype { overtype_end(&self.document().lines, selection, &text) } else { selection.end() };
+            edits.push(CursorEdit::replace(selection.start(), end, text.clone(), end_of(selection.start(), &text)));
+        }
+        self.apply_cursor_edits(edits, reason)
+    }
+
+    /// `_distributePasteToCursors`.
+    fn distributed_paste(&self, text: &str, paste_on_new_line: bool, multicursor_text: Option<&[String]>, spread: bool) -> Option<Vec<String>> {
+        let count = self.selections.len();
+        if count == 1 {
+            return None;
+        }
+        if let Some(pieces) = multicursor_text.filter(|pieces| pieces.len() == count) {
+            return Some(pieces.iter().map(|piece| normalize_line_breaks(piece)).collect());
+        }
+        if paste_on_new_line || !spread {
+            return None;
+        }
+        let lines: Vec<String> = text.strip_suffix('\n').unwrap_or(text).split('\n').map(String::from).collect();
+        (lines.len() == count).then_some(lines)
+    }
+
+    /// `DeleteOperations.cut`: each selection; with `emptySelectionClipboard` an empty cursor's whole line with
+    /// a line break next to it, the last line's break before it unless an earlier cut already reached that line.
+    pub fn cut(&mut self, empty_selection_clipboard: bool) -> Option<ContentChanged> {
+        let document = self.document();
+        let lines = &document.lines;
+        let mut order: Vec<usize> = (0..self.selections.len()).collect();
+        order.sort_by_key(|&index| self.selections[index].start());
+        let mut edits = vec![CursorEdit::new(Vec::new(), Selection::caret(Position::default())); order.len()];
+        let mut last_cut_end_line = None;
+        for index in order {
+            let selection = self.selections[index];
+            edits[index] = match (selection.is_empty(), empty_selection_clipboard) {
+                (false, _) => CursorEdit::replace(selection.start(), selection.end(), String::new(), selection.start()),
+                (true, false) => CursorEdit::new(Vec::new(), selection),
+                (true, true) => {
+                    let line = selection.head.line;
+                    let (start, end) = if line + 1 < lines.len() {
+                        (Position::new(line, 0), Position::new(line + 1, 0))
+                    } else if line > 0 && last_cut_end_line != Some(line) {
+                        (cursor::line_end(lines, Position::new(line - 1, 0)), cursor::line_end(lines, Position::new(line, 0)))
+                    } else {
+                        (Position::new(line, 0), cursor::line_end(lines, Position::new(line, 0)))
+                    };
+                    last_cut_end_line = Some(end.line);
+                    match start == end {
+                        true => CursorEdit::new(Vec::new(), selection),
+                        false => CursorEdit::replace(start, end, String::new(), start),
+                    }
+                }
+            };
+        }
+        drop(document);
+        self.apply_cursor_edits(edits, EditReason::Cursor { kind: "cut", detailed_source: "keyboard" })
+    }
+
+    /// `getPlainTextToCopy`: each selection in document order; with `emptySelectionClipboard` an empty one
+    /// as its whole line with the line break, once per line. Several pieces also travel apart as
+    /// `multicursorText`; `isFromEmptySelection` holds for one empty cursor only, `isBlock` for a column selection.
+    pub fn copy_text(&self, empty_selection_clipboard: bool) -> Copied {
+        let document = self.document();
+        let lines = &document.lines;
+        let eol = document.eol;
+        let mut selections = self.selections.clone();
+        selections.sort_by_key(|selection| (selection.start(), selection.end()));
+        let whole_lines = empty_selection_clipboard && selections.iter().any(Selection::is_empty);
+        let mut pieces = Vec::new();
+        let mut previous_line = None;
+        for selection in selections {
+            let line = selection.start().line;
+            if !selection.is_empty() {
+                pieces.push(text_between(lines, selection.start(), selection.end()).replace('\n', eol));
+            } else if whole_lines && previous_line != Some(line) {
+                pieces.push(format!("{}{eol}", lines[line]));
+            }
+            previous_line = Some(line);
+        }
+        let from_empty_selection = empty_selection_clipboard && self.selections.len() == 1 && self.selection().is_empty();
+        let multicursor_text = (pieces.len() > 1).then(|| pieces.clone());
+        Copied { text: pieces.join(eol), from_empty_selection, is_block: self.is_column_selection(), multicursor_text }
+    }
+
+}
+
+/// A decoration's model offsets through a change, with the default `AlwaysGrowsWhenTypingAtEdges`.
+pub(crate) fn track_decoration([mut start, mut end]: [usize; 2], change: &ContentChanged) -> [usize; 2] {
+    for change in &change.changes {
+        let (from, to, inserted) = (change.range_offset, change.range_offset + change.range_length, change.text.encode_utf16().count());
+        start = accept_edit(start, true, from, to, inserted, false);
+        end = accept_edit(end, false, from, to, inserted, false);
+    }
+    [start, end]
+}
+

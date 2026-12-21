@@ -1,0 +1,94 @@
+use super::*;
+
+
+fn file(path: &str) -> Value {
+    crate::json_value::Value::Object(vec![("scheme".to_owned(), crate::json_value::Value::from(("file").clone())), ("authority".to_owned(), crate::json_value::Value::from(("").clone())), ("path".to_owned(), crate::json_value::Value::from((path).clone()))].into_iter().collect())
+}
+
+fn score_matches_language_selector_ts() {
+    let uri = file("/testbed/file.fb");
+    let score = |selector: Value| score(&selector, &uri, "farboo", true);
+    assert_eq!(score(crate::json_value::Value::Object(crate::json_value::Map::new())), 0);
+    assert_eq!(score(crate::json_value::Value::Null), 0);
+    assert_eq!(score(crate::json_value::Value::from(("").clone())), 0);
+    assert_eq!(score(crate::json_value::Value::Object(vec![("language".to_owned(), crate::json_value::Value::from(("*").clone()))].into_iter().collect())), 5);
+    assert_eq!(score(crate::json_value::Value::from(("*").clone())), 5);
+    assert_eq!(score(crate::json_value::Value::from(("farboo").clone())), 10);
+    assert_eq!(score(crate::json_value::Value::Object(vec![("language".to_owned(), crate::json_value::Value::from(("farboo").clone())), ("scheme".to_owned(), crate::json_value::Value::from(("").clone()))].into_iter().collect())), 10);
+    assert_eq!(score(crate::json_value::Value::Object(vec![("language".to_owned(), crate::json_value::Value::from(("farboo").clone())), ("scheme".to_owned(), crate::json_value::Value::from(("*").clone()))].into_iter().collect())), 10);
+    assert_eq!(score(crate::json_value::Value::Object(vec![("scheme".to_owned(), crate::json_value::Value::from(("*").clone()))].into_iter().collect())), 5);
+    assert_eq!(score(crate::json_value::Value::Object(vec![("language".to_owned(), crate::json_value::Value::from(("farboo").clone())), ("scheme".to_owned(), crate::json_value::Value::from(("http").clone()))].into_iter().collect())), 0);
+    assert_eq!(score(crate::json_value::Value::Object(vec![("pattern".to_owned(), crate::json_value::Value::from(("**/*.fb").clone()))].into_iter().collect())), 10);
+    assert_eq!(score(crate::json_value::Value::Object(vec![("pattern".to_owned(), crate::json_value::Value::from(("**/*.fb").clone())), ("scheme".to_owned(), crate::json_value::Value::from(("file").clone()))].into_iter().collect())), 10);
+    assert_eq!(score(crate::json_value::Value::Object(vec![("pattern".to_owned(), crate::json_value::Value::from(("**/*.ts").clone()))].into_iter().collect())), 0);
+    assert_eq!(score(crate::json_value::Value::Array(vec![crate::json_value::Value::from(("fooLang").clone()), crate::json_value::Value::from(("*").clone())])), 5);
+    assert_eq!(score(crate::json_value::Value::Array(vec![crate::json_value::Value::from(("*").clone()), crate::json_value::Value::from(("farboo").clone())])), 10);
+    assert_eq!(score(crate::json_value::Value::Object(vec![("language".to_owned(), crate::json_value::Value::from(("farboo").clone())), ("notebookType".to_owned(), crate::json_value::Value::from(("*").clone()))].into_iter().collect())), 0);
+    let relative = crate::json_value::Value::Object(vec![("pattern".to_owned(), crate::json_value::Value::Object(vec![("baseUri".to_owned(), crate::json_value::Value::from((file("/home/user/Desktop")).clone())), ("pattern".to_owned(), crate::json_value::Value::from(("*.json").clone()))].into_iter().collect()))].into_iter().collect());
+    assert_eq!(super::score(&relative, &file("/home/user/Desktop/test.json"), "json", true), 10);
+}
+
+fn score_needs_access_to_all_models_for_unsynchronized_documents() {
+    let uri = file("/my/file.js");
+    assert_eq!(score(&crate::json_value::Value::from(("javascript").clone()), &uri, "javascript", false), 0);
+    assert_eq!(score(&crate::json_value::Value::Object(vec![("language".to_owned(), crate::json_value::Value::from(("javascript").clone())), ("scheme".to_owned(), crate::json_value::Value::from(("file").clone())), ("hasAccessToAllModels".to_owned(), crate::json_value::Value::from((true).clone()))].into_iter().collect()), &uri, "javascript", false), 10);
+    assert_eq!(score(&crate::json_value::Value::Array(vec![crate::json_value::Value::from(("fooLang").clone()), crate::json_value::Value::from(("*").clone()), crate::json_value::Value::Object(vec![("language".to_owned(), crate::json_value::Value::from(("*").clone())), ("hasAccessToAllModels".to_owned(), crate::json_value::Value::from((true).clone()))].into_iter().collect())]), &uri, "javascript", false), 5);
+}
+
+fn ordered_sorts_by_score_then_builtin_then_newest() {
+    let mut features = LanguageFeatures::default();
+    features.register("$registerHoverProvider", vec![crate::json_value::Value::from((1).clone()), crate::json_value::Value::Array(vec![crate::json_value::Value::Object(vec![("language".to_owned(), crate::json_value::Value::from(("*").clone()))].into_iter().collect())])]);
+    features.register("$registerHoverProvider", vec![crate::json_value::Value::from((2).clone()), crate::json_value::Value::Array(vec![crate::json_value::Value::Object(vec![("language".to_owned(), crate::json_value::Value::from(("typescript").clone())), ("isBuiltin".to_owned(), crate::json_value::Value::from((true).clone()))].into_iter().collect())])]);
+    features.register("$registerHoverProvider", vec![crate::json_value::Value::from((3).clone()), crate::json_value::Value::Array(vec![crate::json_value::Value::Object(vec![("language".to_owned(), crate::json_value::Value::from(("typescript").clone()))].into_iter().collect())])]);
+    features.register("$registerHoverProvider", vec![crate::json_value::Value::from((4).clone()), crate::json_value::Value::Array(vec![crate::json_value::Value::Object(vec![("language".to_owned(), crate::json_value::Value::from(("typescript").clone()))].into_iter().collect())])]);
+    features.register("$registerHoverProvider", vec![crate::json_value::Value::from((5).clone()), crate::json_value::Value::Array(vec![crate::json_value::Value::Object(vec![("language".to_owned(), crate::json_value::Value::from(("markdown").clone()))].into_iter().collect())])]);
+    features.register("$registerDocumentHighlightProvider", vec![crate::json_value::Value::from((6).clone()), crate::json_value::Value::Array(vec![crate::json_value::Value::Object(vec![("language".to_owned(), crate::json_value::Value::from(("typescript").clone()))].into_iter().collect())])]);
+    let uri = file("/src/main.ts");
+    let candidate = Candidate { uri: &uri, language: "typescript" };
+    let handles = |features: &LanguageFeatures| features.ordered("$registerHoverProvider", &candidate).iter().map(|registration| registration.handle).collect::<Vec<_>>();
+    assert_eq!(handles(&features), [4, 3, 2, 1]);
+    assert_eq!(features.unregister(4).as_deref(), Some("$registerHoverProvider"));
+    assert_eq!(features.unregister(4), None);
+    assert_eq!(handles(&features), [3, 2, 1]);
+    features.register("$registerHoverProvider", vec![crate::json_value::Value::from((7).clone()), crate::json_value::Value::Array(vec![crate::json_value::Value::Object(vec![("language".to_owned(), crate::json_value::Value::from(("typescript").clone())), ("exclusive".to_owned(), crate::json_value::Value::from((true).clone()))].into_iter().collect())])]);
+    assert_eq!(handles(&features), [7]);
+}
+
+/// extHost.protocol.ts `MainThreadLanguageFeaturesShape`: each `$register*` method's arguments land in the named
+/// field of their position.
+fn register_decodes_each_method_at_its_protocol_positions() {
+    let mut features = LanguageFeatures::default();
+    let selector = crate::json_value::Value::Array(vec![crate::json_value::Value::Object(vec![("language".to_owned(), crate::json_value::Value::from(("rust").clone()))].into_iter().collect())]);
+    let extension = crate::json_value::Value::Object(vec![("value".to_owned(), crate::json_value::Value::from(("pub.ext").clone())), ("_lower".to_owned(), crate::json_value::Value::from(("pub.ext").clone()))].into_iter().collect());
+    features.register("$registerNavigateTypeSupport", vec![crate::json_value::Value::from((1).clone()), crate::json_value::Value::from((true).clone())]);
+    features.register("$registerCompletionsProvider", vec![crate::json_value::Value::from((2).clone()), selector.clone(), crate::json_value::Value::Array(vec![crate::json_value::Value::from((".").clone()), crate::json_value::Value::from(("::").clone())]), crate::json_value::Value::from((true).clone()), extension.clone()]);
+    features.register("$registerCodeActionSupport", vec![crate::json_value::Value::from((3).clone()), selector.clone(), crate::json_value::Value::Object(vec![("providedKinds".to_owned(), crate::json_value::Value::Array(vec![crate::json_value::Value::from(("quickfix").clone())]))].into_iter().collect()), crate::json_value::Value::from(("Fix").clone()), crate::json_value::Value::from(("pub.ext").clone()), crate::json_value::Value::from((true).clone())]);
+    features.register("$registerDocumentSemanticTokensProvider", vec![crate::json_value::Value::from((4).clone()), selector.clone(), crate::json_value::Value::Object(vec![("tokenTypes".to_owned(), crate::json_value::Value::Array(vec![crate::json_value::Value::from(("type").clone())]))].into_iter().collect()), crate::json_value::Value::from((40).clone())]);
+    features.register("$registerRangeFormattingSupport", vec![crate::json_value::Value::from((5).clone()), selector.clone(), extension.clone(), crate::json_value::Value::from(("Formatter").clone()), crate::json_value::Value::from((true).clone())]);
+    features.register("$registerOnTypeFormattingSupport", vec![crate::json_value::Value::from((6).clone()), selector.clone(), crate::json_value::Value::Array(vec![crate::json_value::Value::from(("}").clone())]), extension.clone()]);
+    features.register("$registerInlayHintsProvider", vec![crate::json_value::Value::from((7).clone()), selector.clone(), crate::json_value::Value::from((true).clone()), crate::json_value::Value::from((70).clone()), crate::json_value::Value::from(("Hints").clone())]);
+    features.register("$registerCodeLensSupport", vec![crate::json_value::Value::from((8).clone()), selector.clone(), crate::json_value::Value::from((80).clone())]);
+    features.register("$registerFoldingRangeProvider", vec![crate::json_value::Value::from((9).clone()), selector.clone(), extension.clone(), crate::json_value::Value::from((90).clone())]);
+    features.register("$registerDocumentSymbolProvider", vec![crate::json_value::Value::from((10).clone()), selector.clone(), crate::json_value::Value::from(("Outline").clone())]);
+    let inline = vec![crate::json_value::Value::from((11).clone()), selector.clone(), crate::json_value::Value::from((false).clone()), crate::json_value::Value::from(("pub.ext").clone()), crate::json_value::Value::from(("1.0.0").clone()), crate::json_value::Value::from(("group").clone()), crate::json_value::Value::Array(vec![]), crate::json_value::Value::from(("Inline").clone()), crate::json_value::Value::from((25).clone()), crate::json_value::Value::Array(vec![])];
+    features.register("$registerInlineCompletionsSupport", inline);
+    let at = |handle| features.registration(handle).unwrap();
+    assert_eq!((at(1).selector.clone(), at(1).supports_resolve), (Value::Null, true));
+    assert_eq!((at(2).selector.clone(), at(2).trigger_characters.clone(), at(2).supports_resolve), (selector.clone(), vec![".".to_owned(), "::".to_owned()], true));
+    assert_eq!((at(3).metadata["providedKinds"][0].clone(), at(3).supports_resolve), (crate::json_value::Value::from(("quickfix").clone()), true));
+    assert_eq!((at(4).metadata["tokenTypes"][0].clone(), at(4).event_handle), (crate::json_value::Value::from(("type").clone()), Some(40)));
+    assert_eq!((at(5).extension_id.as_str(), at(5).display_name.as_deref(), at(5).supports_ranges), ("pub.ext", Some("Formatter"), true));
+    assert_eq!((at(6).trigger_characters.clone(), at(6).extension_id.as_str()), (vec!["}".to_owned()], "pub.ext"));
+    assert_eq!((at(7).supports_resolve, at(7).event_handle), (true, Some(70)));
+    assert_eq!(at(8).event_handle, Some(80));
+    assert_eq!((at(9).extension_id.as_str(), at(9).event_handle), ("pub.ext", Some(90)));
+    assert_eq!(at(10).display_name.as_deref(), Some("Outline"));
+    assert_eq!((at(11).extension_id.as_str(), at(11).group_id.as_deref(), at(11).debounce_delay_ms), ("pub.ext", Some("group"), Some(25)));
+}
+
+pub fn run() {
+    score_matches_language_selector_ts();
+    score_needs_access_to_all_models_for_unsynchronized_documents();
+    ordered_sorts_by_score_then_builtin_then_newest();
+    register_decodes_each_method_at_its_protocol_positions();
+}

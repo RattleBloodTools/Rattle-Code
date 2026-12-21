@@ -1,0 +1,103 @@
+use super::*;
+use crate::document_editor::EditReason;
+use crate::editor_coords::Position;
+use crate::save_participants::SaveParticipants;
+
+fn trim() -> SaveParticipants {
+    SaveParticipants { trim_trailing_whitespace: true, trim_in_regex_and_strings: false, insert_final_newline: false, trim_final_newlines: false, spared_cursors: Vec::new() }
+}
+
+fn type_at_start(file: &mut TextFile, text: &str) {
+    let at = Position::new(0, 0);
+    file.editor.execute_edits(vec![(at, at, text.to_owned(), false)], None, EditReason::Unknown("type"));
+}
+
+fn a_newer_different_size_on_disk_conflicts_until_ignored() {
+    let mut file = TextFile::open("file:///w/a.txt", "one", "utf8", 10).unwrap();
+    type_at_start(&mut file, "x");
+    assert_eq!(file.text(), "xone");
+    assert_eq!(file.size, 3);
+    assert_eq!(file.conflicts(11, 17, true, false), true);
+    assert_eq!(file.save(false, true, &trim(), 11, 17, true, false, 20), SaveOutcome::Conflict);
+    assert_eq!(file.editor.is_dirty(), true);
+    assert_eq!(file.text(), "xone");
+    assert_eq!(file.save(false, true, &trim(), 11, 17, true, true, 20), SaveOutcome::Saved);
+    assert_eq!(file.text(), "xone");
+    assert_eq!(file.size, 4);
+    assert_eq!(file.mtime, 20);
+    assert_eq!(file.editor.is_dirty(), false);
+}
+
+fn skip_participants_keeps_trailing_spaces_and_a_normal_save_trims_them() {
+    let mut file = TextFile::open("file:///w/a.txt", "one", "utf8", 1).unwrap();
+    file.insert_at_end("  ");
+    assert_eq!(file.save(false, true, &trim(), 1, 3, false, false, 2), SaveOutcome::Saved);
+    assert_eq!(file.text(), "one  ");
+    file.insert_at_end(" ");
+    assert_eq!(file.text(), "one   ");
+    assert_eq!(file.save(false, false, &trim(), 2, 5, false, false, 3), SaveOutcome::Saved);
+    assert_eq!(file.text(), "one");
+    assert_eq!(TextFile::participant_steps(false, false), vec!["codeActions", "format", "trimTrailingWhitespace", "insertFinalNewline", "trimFinalNewlines"]);
+    assert_eq!(TextFile::participant_steps(true, false).len(), 0);
+}
+
+fn revert_restores_the_disk_text_and_undo_returns_the_edit() {
+    let mut file = TextFile::open("file:///w/a.txt", "one\ntwo", "utf8bom", 1).unwrap();
+    type_at_start(&mut file, "x");
+    assert_eq!(file.text(), "xone\ntwo");
+    assert_eq!(file.revert(Some("one\ntwo"), 4), true);
+    assert_eq!(file.text(), "one\ntwo");
+    assert_eq!(file.encoding, "utf8bom");
+    assert_eq!(file.editor.is_dirty(), false);
+    file.editor.undo();
+    assert_eq!(file.text(), "xone\ntwo");
+    assert_eq!(file.editor.is_dirty(), true);
+    assert_eq!(file.revert(None, 4), false);
+    assert_eq!(file.text(), "xone\ntwo");
+    assert_eq!(file.editor.is_dirty(), false);
+}
+
+fn present_and_deleted_files_reload_only_a_clean_model() {
+    let mut file = TextFile::open("file:///w/a.txt", "one", "utf8", 1).unwrap();
+    assert_eq!(file.note_present("two\nlines", 2), true);
+    assert_eq!(file.text(), "two\nlines");
+    type_at_start(&mut file, "x");
+    assert_eq!(file.note_present("three", 3), false);
+    assert_eq!(file.text(), "xtwo\nlines");
+    assert_eq!(file.note_deleted(true, true), false);
+    assert_eq!(file.orphan, true);
+    assert_eq!(file.note_deleted(true, true), false);
+    assert_eq!(file.note_present("back", 4), false);
+    assert_eq!(file.orphan, false);
+    assert_eq!(file.text(), "xtwo\nlines");
+    file.editor.mark_saved();
+    assert_eq!(file.note_deleted(true, true), true);
+    assert_eq!(file.note_deleted(false, true), false);
+    assert_eq!(file.orphan, true);
+}
+
+fn language_readonly_and_messages() {
+    let mut file = TextFile::open("file:///w/a.foo", "one", "utf8", 1).unwrap();
+    assert_eq!(file.reassigned_language("markdown"), Some("markdown".to_owned()));
+    file.preferred_language = true;
+    assert_eq!(file.reassigned_language("markdown"), None);
+    file.preferred_language = false;
+    file.editor.set_language("markdown");
+    assert_eq!(file.reassigned_language("markdown"), None);
+    file.readonly = true;
+    file.insert_at_end("x");
+    assert_eq!(file.save(true, true, &trim(), 1, 3, false, false, 2), SaveOutcome::Refused);
+    let mut settings = TextFile::open("vscode-settings:/user", "one", "utf8", 1).unwrap();
+    settings.insert_at_end("x");
+    assert_eq!(settings.save(true, true, &trim(), 1, 3, false, false, 2), SaveOutcome::SkippedClean);
+    assert_eq!(conflict_message("a.txt"), "Failed to save 'a.txt': The content of the file is newer. Please compare your version with the file contents or overwrite the content of the file with your changes.");
+    assert_eq!(locked_message("a.txt"), "Failed to save 'a.txt': File is read-only. Select 'Overwrite' to attempt to make it writeable.");
+}
+
+pub fn run() {
+    a_newer_different_size_on_disk_conflicts_until_ignored();
+    skip_participants_keeps_trailing_spaces_and_a_normal_save_trims_them();
+    revert_restores_the_disk_text_and_undo_returns_the_edit();
+    present_and_deleted_files_reload_only_a_clean_model();
+    language_readonly_and_messages();
+}

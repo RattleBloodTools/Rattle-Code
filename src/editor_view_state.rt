@@ -1,0 +1,249 @@
+//! Per-file cursors, scroll and folds, kept newest-first up to 100 entries.
+use crate::editor_coords::{Position, Selection, char_column, utf16_column};
+use crate::folding_engine::{FoldSource, FoldingModel, LineMemento};
+use crate::json_value::{Map, Value};
+
+pub const STORAGE_KEY: &str = "memento/workbench.editors.files.textFileEditor";
+const MEMENTO_KEY: &str = "textEditorViewState";
+pub const LIMIT: usize = 100;
+const GROUP_ID: &str = "0";
+const FOLDING_CONTRIBUTION: &str = "editor.contrib.folding";
+const SCROLL_BEYOND_LAST_COLUMN: f32 = 4.;
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Viewport {
+    pub width: f32,
+    pub height: f32,
+    pub char_width: f32,
+    pub line_height: f32,
+    pub top_whitespace: f32,
+    pub vertical_scrollbar_width: f32,
+    pub horizontal_scrollbar_height: f32,
+    pub scroll_beyond_last_line: bool,
+}
+
+impl Default for Viewport {
+    fn default() -> Self {
+        Viewport { width: 0., height: 0., char_width: 0., line_height: 18., top_whitespace: 0., vertical_scrollbar_width: 14., horizontal_scrollbar_height: 12., scroll_beyond_last_line: true }
+    }
+}
+
+impl Viewport {
+    pub fn line_top(&self, view_line: usize) -> f32 {
+        self.top_whitespace + view_line as f32 * self.line_height
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct EditorView {
+    pub lines: Vec<String>,
+    pub selections: Vec<Selection>,
+    pub folding: FoldingModel,
+    pub scroll_top: f32,
+    pub scroll_left: f32,
+    pub folded_imports: bool,
+    pub max_line_width: f32,
+    pub force_scroll_beyond_off: bool,
+}
+
+impl EditorView {
+    pub fn from_text(text: &str) -> Self {
+        EditorView {
+            lines: text.split('\n').map(String::from).collect(),
+            selections: vec![Selection::caret(Position::default())],
+            folding: FoldingModel::default(),
+            scroll_top: 0.,
+            scroll_left: 0.,
+            folded_imports: false,
+            max_line_width: 0.,
+            force_scroll_beyond_off: false,
+        }
+    }
+
+    pub fn view_line_count(&self) -> usize {
+        self.folding.view_line_count(self.lines.len())
+    }
+
+    pub fn view_line(&self, line: usize) -> usize {
+        let line = line.min(self.lines.len().saturating_sub(1));
+        self.folding.view_line(line)
+    }
+
+    pub fn model_line(&self, view_line: usize) -> usize {
+        self.folding.model_line(view_line)
+    }
+
+    pub fn line_top(&self, view_line: usize, viewport: Viewport) -> f32 {
+        viewport.line_top(view_line)
+    }
+
+    pub fn view_line_at(&self, offset: f32, viewport: Viewport) -> usize {
+        let offset = (offset - viewport.top_whitespace).max(0.);
+        (offset / viewport.line_height).floor() as usize
+    }
+
+    pub fn scroll_width(&self, viewport: Viewport) -> f32 {
+        viewport.width.max(self.max_line_width + SCROLL_BEYOND_LAST_COLUMN * viewport.char_width + viewport.vertical_scrollbar_width)
+    }
+
+    pub fn scroll_height(&self, viewport: Viewport) -> f32 {
+        let lines = self.line_top(self.view_line_count(), viewport);
+        if !viewport.scroll_beyond_last_line || self.force_scroll_beyond_off {
+            let horizontal = if self.scroll_width(viewport) > viewport.width { viewport.horizontal_scrollbar_height } else { 0. };
+            return viewport.height.max(lines + horizontal);
+        }
+        viewport.height.max(lines + (viewport.height - viewport.line_height).max(0.))
+    }
+
+    pub fn set_scroll(&mut self, top: f32, left: f32, viewport: Viewport) -> bool {
+        let top = top.trunc().min(self.scroll_height(viewport).trunc() - viewport.height.trunc()).max(0.);
+        let left = left.trunc().min(self.scroll_width(viewport).trunc() - viewport.width.trunc()).max(0.);
+        let moved = (top, left) != (self.scroll_top, self.scroll_left);
+        self.scroll_top = top;
+        self.scroll_left = left;
+        moved
+    }
+
+    pub fn view_state(&self, viewport: Viewport) -> Value {
+        let position = |position: Position| object(&[("lineNumber", Value::from(position.line + 1)), ("column", Value::from(utf16_column(&self.lines[position.line], position.column) + 1))]);
+        let cursor_state: Vec<Value> = self.selections.iter().map(|selection| object(&[("inSelectionMode", Value::from(selection.anchor != selection.head)), ("selectionStart", position(selection.anchor)), ("position", position(selection.head))])).collect();
+        let count = self.view_line_count().max(1);
+        let first_view_line = self.view_line_at(self.scroll_top, viewport).min(count - 1);
+        let first_position = Position::new(self.model_line(first_view_line), 0);
+        let mut folding = object(&[("lineCount", Value::from(self.lines.len())), ("foldedImports", Value::from(self.folded_imports))]);
+        if let Some(regions) = self.folding.get_memento(&self.lines) {
+            folding.set("collapsedRegions", Value::from(regions.iter().map(line_memento_json).collect::<Vec<_>>()));
+        }
+        object(&[
+            ("cursorState", Value::from(cursor_state)),
+            ("viewState", object(&[("scrollLeft", Value::from(self.scroll_left as f64)), ("firstPosition", position(first_position)), ("firstPositionDeltaTop", Value::from((self.line_top(first_view_line, viewport) - self.scroll_top) as f64))])),
+            ("contributionsState", object(&[(FOLDING_CONTRIBUTION, folding)])),
+        ])
+    }
+
+    pub fn restore_view_state(&mut self, state: &Value, viewport: Viewport) {
+        let Some(view_state) = state.as_object().and_then(|map| map.get("viewState")) else { return };
+        let Some(cursor_state) = state["cursorState"].as_array() else { return };
+        let selections: Vec<Selection> = cursor_state.iter().filter_map(|cursor| {
+            let head = self.position_from_json(&cursor["position"])?;
+            let anchor = match cursor["inSelectionMode"].as_bool() {
+                Some(true) => self.position_from_json(&cursor["selectionStart"])?,
+                _ => head,
+            };
+            Some(Selection { anchor, head })
+        }).collect();
+        if !selections.is_empty() {
+            self.selections = selections;
+        }
+        let folding = &state["contributionsState"][FOLDING_CONTRIBUTION];
+        self.folded_imports = folding["foldedImports"].as_bool().unwrap_or(false);
+        if let Some(regions) = folding["collapsedRegions"].as_array().filter(|regions| !regions.is_empty()) {
+            let regions: Vec<LineMemento> = regions.iter().filter_map(line_memento_from_json).collect();
+            self.folding.apply_memento(&self.lines, &regions);
+        }
+        let Some(first_position) = self.position_from_json(&view_state["firstPosition"]) else { return };
+        let delta = view_state["firstPositionDeltaTop"].as_f64().unwrap_or(0.) as f32;
+        let top = self.line_top(self.view_line(first_position.line), viewport) - delta;
+        let left = view_state["scrollLeft"].as_f64().unwrap_or(0.) as f32;
+        self.set_scroll(top, left, viewport);
+    }
+
+    fn position_from_json(&self, position: &Value) -> Option<Position> {
+        let line = (position["lineNumber"].as_u64()? as usize).clamp(1, self.lines.len()) - 1;
+        let column = char_column(&self.lines[line], (position["column"].as_u64()? as usize).max(1) - 1);
+        Some(Position::new(line, column))
+    }
+}
+
+pub fn scroll_beyond_last_line_enabled(value: Option<&Value>) -> bool {
+    match value {
+        Some(Value::Bool(false)) => false,
+        Some(Value::String(text)) if text == "false" => false,
+        _ => true,
+    }
+}
+
+#[derive(Default)]
+pub struct ViewStates {
+    entries: Vec<(String, Value)>,
+}
+
+impl ViewStates {
+    pub fn from_memento(raw: &str) -> Self {
+        Self::from_memento_key(raw, MEMENTO_KEY)
+    }
+
+    pub fn from_memento_key(raw: &str, key: &str) -> Self {
+        let Ok(memento) = crate::json_value::parse_strict(raw) else { return Self::default() };
+        let mut states = Self::default();
+        for entry in memento[key].as_array().into_iter().flatten() {
+            if let (Some(resource), Some(groups)) = (entry.at(0).and_then(Value::as_str), entry.at(1)) {
+                states.entries.push((resource.to_owned(), groups.clone()));
+            }
+        }
+        states.entries.truncate(LIMIT);
+        states
+    }
+
+    pub fn to_memento(&self) -> String {
+        self.to_memento_key(MEMENTO_KEY)
+    }
+
+    pub fn to_memento_key(&self, key: &str) -> String {
+        let entries: Vec<Value> = self.entries.iter().map(|(resource, groups)| Value::from(vec![Value::from(resource.clone()), groups.clone()])).collect();
+        crate::json_value::stringify(&object(&[(key, Value::from(entries))]))
+    }
+
+    pub fn save(&mut self, resource: &str, state: Value) {
+        let mut groups = self.take(resource).unwrap_or_else(|| object(&[]));
+        groups.set(GROUP_ID, state);
+        self.entries.push((resource.to_owned(), groups));
+        if self.entries.len() > LIMIT {
+            self.entries.remove(0);
+        }
+    }
+
+    pub fn load(&mut self, resource: &str) -> Option<Value> {
+        let groups = self.take(resource)?;
+        let state = groups.as_object().and_then(|map| map.get(GROUP_ID)).cloned();
+        self.entries.push((resource.to_owned(), groups));
+        state
+    }
+
+    fn take(&mut self, resource: &str) -> Option<Value> {
+        let index = self.entries.iter().position(|(entry, _)| entry == resource)?;
+        Some(self.entries.remove(index).1)
+    }
+}
+
+fn object(entries: &[(&str, Value)]) -> Value {
+    let mut map = Map::new();
+    for (key, value) in entries {
+        map.insert((*key).to_string(), value.clone());
+    }
+    Value::Object(map)
+}
+
+fn line_memento_json(memento: &LineMemento) -> Value {
+    let source = memento.source.map(|source| match source {
+        FoldSource::Provider => 0,
+        FoldSource::UserDefined => 1,
+        FoldSource::Recovered => 2,
+    });
+    object(&[("startLineNumber", Value::from(memento.start)), ("endLineNumber", Value::from(memento.end)), ("isCollapsed", Value::from(memento.collapsed)), ("source", Value::from(source)), ("checksum", Value::from(memento.checksum.map(|checksum| checksum as u64)))])
+}
+
+fn line_memento_from_json(value: &Value) -> Option<LineMemento> {
+    let source = value["source"].as_u64().map(|source| match source {
+        1 => FoldSource::UserDefined,
+        2 => FoldSource::Recovered,
+        _ => FoldSource::Provider,
+    });
+    Some(LineMemento {
+        start: value["startLineNumber"].as_u64()? as usize,
+        end: value["endLineNumber"].as_u64()? as usize,
+        checksum: value["checksum"].as_u64().map(|checksum| checksum as u32),
+        collapsed: value["isCollapsed"].as_bool(),
+        source,
+    })
+}

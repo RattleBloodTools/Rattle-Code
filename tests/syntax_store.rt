@@ -1,0 +1,19 @@
+use super::*;
+use crate::textmate_grammar::GrammarConfiguration;
+use crate::textmate_raw::RawGrammarSource;
+use crate::textmate_registry::Registry;
+fn sample()->Rc<Grammar>{
+ let raw=RawGrammarSource::parse(r#"{"scopeName":"source.test","patterns":[{"begin":"/\\*","end":"\\*/","name":"comment.block"},{"match":"[0-9]+","name":"constant.numeric"}]}"#,"sample.json").unwrap().instantiate(None);
+ Rc::new(Grammar::new(raw,&GrammarConfiguration::default(),&Registry::default()))
+}
+fn snapshot(s:&mut TokenStore,lines:&[String])->Vec<Vec<(usize,usize,String)>>{
+ (0..lines.len()).map(|i|s.line_tokens(lines,i).unwrap().iter().map(|t|(t.start,t.end,t.scopes.scope_name.clone())).collect()).collect()
+}
+pub fn run(){
+ let grammar=sample();let mut lines=vec!["1".into(),"/* c".into(),"middle".into(),"*/ 2".into(),"3".into()];let mut s=TokenStore::new(grammar.clone(),lines.len());
+ assert!(s.begin_background_tokenization());assert!(!s.begin_background_tokenization());assert_eq!(s.tokenize_for(&lines,Duration::from_secs(1),2).unwrap(),2);assert_eq!(s.first_untrusted_line(),Some(2));
+ assert_eq!(s.token_type_at(&lines,2,0).unwrap(),StandardTokenType::Comment);snapshot(&mut s,&lines);
+ s.accept_edit(1,"/* c","4").unwrap();lines[1]="4".into();assert_eq!(s.tokenize_to(&lines,4).unwrap(),3);assert_eq!(snapshot(&mut s,&lines),snapshot(&mut TokenStore::new(grammar.clone(),lines.len()),&lines));
+ s.accept_edit(2,"middle","/*\ninside").unwrap();lines.splice(2..3,["/*".into(),"inside".into()]);assert_eq!(snapshot(&mut s,&lines),snapshot(&mut TokenStore::new(grammar,lines.len()),&lines));
+ assert!(s.accept_edit(99,"","x").is_err());s.reset(0);assert_eq!(s.tokenize_for(&[],Duration::from_secs(1),2).unwrap(),0);
+}

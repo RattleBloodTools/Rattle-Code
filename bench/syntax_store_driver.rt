@@ -1,0 +1,20 @@
+use std::rc::Rc;
+use crate::textmate_grammar::{Grammar,GrammarConfiguration};
+use crate::textmate_raw::RawGrammarSource;
+use crate::textmate_registry::Registry;
+use crate::syntax_store::TokenStore;
+fn main(){
+ let mode=std::env::args().nth(1).expect("fresh or incremental");assert!(mode=="fresh"||mode=="incremental");
+ let raw=RawGrammarSource::parse(r#"{"scopeName":"source.bench","patterns":[{"begin":"/\\*","end":"\\*/","name":"comment.block"},{"match":"[0-9]+","name":"constant.numeric"}]}"#,"bench.json").unwrap().instantiate(None);
+ let grammar=Rc::new(Grammar::new(raw,&GrammarConfiguration::default(),&Registry::default()));
+ let mut lines:Vec<String>=(0..4096).map(|i|format!("let value = {i}; /* comment */")).collect();
+ let mut store=TokenStore::new(grammar.clone(),lines.len());store.tokenize_to(&lines,lines.len()-1).unwrap();
+ let mut checksum=0u64;
+ for edit in 0..12usize {
+  let i=(edit*317+9)%lines.len();let old=lines[i].clone();let new=format!("let changed = {}; /* comment */",edit*193);
+  if mode=="incremental"{store.accept_edit(i,&old,&new).unwrap();}else{store.reset(lines.len());}
+  lines[i]=new;store.tokenize_to(&lines,lines.len()-1).unwrap();
+  for i in 0..lines.len(){for t in store.line_tokens(&lines,i).unwrap(){checksum=checksum.wrapping_mul(31).wrapping_add((t.start*3+t.end*7) as u64);for name in t.scopes.names(){for b in name.bytes(){checksum=checksum.wrapping_mul(31).wrapping_add(b as u64);}}}}
+ }
+ println!("OK 49152 {checksum}");
+}

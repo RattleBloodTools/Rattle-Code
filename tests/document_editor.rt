@@ -1,0 +1,42 @@
+use super::*;
+fn at(l:usize,c:usize)->Position{Position::new(l,c)}
+fn sel(a:Position,b:Position)->Selection{Selection{anchor:a,head:b}}
+fn multi_cursor_and_history(){
+    let mut ed=Editor::new("abc\ndef\nxyz","\r\n",1<<20).unwrap();
+    ed.set_selections(vec![sel(at(0,1),at(0,2)),Selection::caret(at(2,1))]);
+    let old=ed.selections.clone();
+    let changed=ed.type_text("🦀\r\n!").unwrap();
+    assert_eq!(ed.document().text(),"a🦀\r\n!c\r\ndef\r\nx🦀\r\n!yz");
+    assert_eq!(changed.changes.len(),2);
+    assert_eq!(changed.changes[0].range_offset,11);
+    assert_eq!(changed.changes[1].range_offset,1);
+    assert_eq!(ed.selections(),[Selection::caret(at(1,1)),Selection::caret(at(4,1))]);
+    assert!(ed.is_dirty());let after=ed.document().text();let next=ed.selections.clone();
+    ed.undo().unwrap();assert_eq!(ed.document().text(),"abc\r\ndef\r\nxyz");assert_eq!(ed.selections(),old);assert!(!ed.is_dirty());
+    ed.redo().unwrap();assert_eq!(ed.document().text(),after);assert_eq!(ed.selections(),next);
+}
+fn validates_before_mutation(){
+    let mut ed=Editor::new("abcdef","\n",1024).unwrap();
+    let bad=vec![(at(0,1),at(0,4),"!".into(),false),(at(0,3),at(0,5),"?".into(),false)];
+    assert_eq!(ed.try_execute_edits(bad,None,command("x")).unwrap_err(),EditError::OverlappingRanges);
+    assert_eq!(ed.document().text(),"abcdef");assert_eq!(ed.version(),1);
+    let bad=vec![(at(0,1),at(1,0),"!".into(),false)];
+    assert_eq!(ed.try_execute_edits(bad,None,command("x")).unwrap_err(),EditError::InvalidRange);
+    assert!(!ed.can_undo());
+}
+fn history_budget_and_branch(){
+    let mut ed=Editor::new("abc","\n",1024).unwrap();
+    ed.type_text("x").unwrap();ed.mark_saved();ed.type_text("y").unwrap();assert!(ed.is_dirty());
+    ed.undo().unwrap();assert!(!ed.is_dirty());ed.type_text("z").unwrap();assert!(!ed.can_redo());
+    for _ in 0..100{ed.type_text("0").unwrap();assert!(ed.history_bytes()<=1024);}
+    let old=ed.document().text();let mut count=0;while ed.undo().is_some(){count+=1;}
+    assert!(count>0&&count<100);while ed.redo().is_some(){}assert_eq!(ed.document().text(),old);
+    ed.type_text(&"a".repeat(2048)).unwrap();assert!(!ed.can_undo());assert_eq!(ed.history_bytes(),0);
+}
+fn stable_ties_and_grapheme_delete(){
+    let mut ed=Editor::new("x","\n",1<<20).unwrap();
+    ed.try_execute_edits(vec![(at(0,0),at(0,0),"a".into(),false),(at(0,0),at(0,0),"b".into(),false)],None,command("test")).unwrap();
+    assert_eq!(ed.document().text(),"abx");ed.undo();assert_eq!(ed.document().text(),"x");ed.redo();assert_eq!(ed.document().text(),"abx");
+    let mut ed=Editor::new("e\u{301}x","\n",1<<20).unwrap();ed.delete(false);assert_eq!(ed.document().text(),"x");ed.undo();assert_eq!(ed.document().text(),"e\u{301}x");
+}
+pub fn run(){multi_cursor_and_history();validates_before_mutation();history_budget_and_branch();stable_ties_and_grapheme_delete();}

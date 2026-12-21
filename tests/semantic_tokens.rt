@@ -1,0 +1,172 @@
+use super::*;
+use crate::token_style::color_from_hex;
+use crate::json_value::{Map,Number};
+const UNDEFINED_STYLE: [Option<bool>; 3] = [None, None, None];
+const UNSET_STYLE: [Option<bool>; 3] = [Some(false), Some(false), Some(false)];
+
+/// What tokenStyleResolving.test.ts `tokenStyleAsString` compares: the foreground, then bold, underline, italic.
+fn summary(style: &TokenStyle) -> (Option<String>, [Option<bool>; 3]) {
+    (style.foreground.clone(), [style.bold, style.underline, style.italic])
+}
+
+/// `ts(foreground, styleFlags)`, flags as bold, underline, italic.
+fn ts(foreground: &str, flags: [Option<bool>; 3]) -> (Option<String>, [Option<bool>; 3]) {
+    (Some(color_from_hex(foreground)), flags)
+}
+
+/// `assertTokenStyles`: each key is `type.modifier...`.
+fn assert_token_styles(theme: &SemanticTheme, expected: &[(&str, (Option<String>, [Option<bool>; 3]))], language: &str) {
+    for (classifier, expected) in expected {
+        let mut parts = classifier.split('.');
+        let token_type = parts.next().unwrap();
+        let modifiers: Vec<&str> = parts.collect();
+        assert_eq!(summary(&theme.get_token_style_metadata(token_type, &modifiers, language)), *expected, "{classifier}");
+    }
+}
+
+fn custom_theme(registry: TokenClassificationRegistry, semantic_rules: Value, textmate_rules: Value) -> SemanticTheme {
+    let mut rules = Vec::new();
+    read_semantic_token_customizations(&Value::Object([("enabled".to_owned(),Value::Bool(true)),("rules".to_owned(),semantic_rules)].into_iter().collect()), None, &mut rules);
+    SemanticTheme::new(registry, ThemeKind::Dark, Vec::new(), rules, textmate_rules.as_array().unwrap())
+}
+
+fn probe(scopes: &[&[&str]]) -> Vec<Vec<String>> {
+    scopes.iter().map(|scope| scope.iter().map(|s| s.to_string()).collect()).collect()
+}
+
+
+fn resolve_scopes() {
+    let textmate_rules = Value::Array(vec![Value::Object([("scope".to_owned(),Value::String("variable".to_owned())),("settings".to_owned(),Value::Object([("fontStyle".to_owned(),Value::String("".to_owned())),("foreground".to_owned(),Value::String("#F8F8F2".to_owned()))].into_iter().collect()))].into_iter().collect()),Value::Object([("scope".to_owned(),Value::String("keyword.operator".to_owned())),("settings".to_owned(),Value::Object([("fontStyle".to_owned(),Value::String("italic bold underline".to_owned())),("foreground".to_owned(),Value::String("#F92672".to_owned()))].into_iter().collect()))].into_iter().collect()),Value::Object([("scope".to_owned(),Value::String("storage".to_owned())),("settings".to_owned(),Value::Object([("fontStyle".to_owned(),Value::String("italic".to_owned())),("foreground".to_owned(),Value::String("#F92672".to_owned()))].into_iter().collect()))].into_iter().collect()),Value::Object([("scope".to_owned(),Value::Array(vec![Value::String("storage.type".to_owned()),Value::String("meta.structure.dictionary.json string.quoted.double.json".to_owned())])),("settings".to_owned(),Value::Object([("foreground".to_owned(),Value::String("#66D9EF".to_owned()))].into_iter().collect()))].into_iter().collect()),Value::Object([("scope".to_owned(),Value::String("entity.name.type, entity.name.class, entity.name.namespace, entity.name.scope-resolution".to_owned())),("settings".to_owned(),Value::Object([("fontStyle".to_owned(),Value::String("underline".to_owned())),("foreground".to_owned(),Value::String("#A6E22E".to_owned()))].into_iter().collect()))].into_iter().collect())]);
+    let theme = custom_theme(TokenClassificationRegistry::new(), Value::Object(Map::new()), textmate_rules);
+    let resolve = |scopes: &[&[&str]]| theme.resolve_scopes(&probe(scopes)).map(|style| summary(&style));
+
+    assert_eq!(resolve(&[&["variable"]]), Some(ts("#F8F8F2", UNSET_STYLE)), "variable");
+    assert_eq!(resolve(&[&["keyword.operator"]]), Some(ts("#F92672", [Some(true), Some(true), Some(true)])), "keyword");
+    assert_eq!(resolve(&[&["keyword"]]), None, "keyword");
+    assert_eq!(resolve(&[&["keyword.operators"]]), None, "keyword.operators");
+    assert_eq!(resolve(&[&["storage"]]), Some(ts("#F92672", [Some(false), Some(false), Some(true)])), "storage");
+    assert_eq!(resolve(&[&["storage.type"]]), Some(ts("#66D9EF", [Some(false), Some(false), Some(true)])), "storage.type");
+    assert_eq!(resolve(&[&["entity.name.class"]]), Some(ts("#A6E22E", [Some(false), Some(true), Some(false)])), "entity.name.class");
+    assert_eq!(resolve(&[&["meta.structure.dictionary.json", "string.quoted.double.json"]]), Some(ts("#66D9EF", UNDEFINED_STYLE)), "json property");
+    assert_eq!(resolve(&[&["source.json", "meta.structure.dictionary.json", "string.quoted.double.json"]]), Some(ts("#66D9EF", UNDEFINED_STYLE)), "json property");
+    assert_eq!(resolve(&[&["keyword"], &["storage.type"], &["entity.name.class"]]), Some(ts("#66D9EF", [Some(false), Some(false), Some(true)])), "storage.type");
+}
+
+
+fn resolve_scopes_match_most_specific() {
+    let textmate_rules = Value::Array(vec![Value::Object([("scope".to_owned(),Value::String("entity.name.type".to_owned())),("settings".to_owned(),Value::Object([("fontStyle".to_owned(),Value::String("underline".to_owned())),("foreground".to_owned(),Value::String("#A6E22E".to_owned()))].into_iter().collect()))].into_iter().collect()),Value::Object([("scope".to_owned(),Value::String("entity.name.type.class".to_owned())),("settings".to_owned(),Value::Object([("foreground".to_owned(),Value::String("#FF00FF".to_owned()))].into_iter().collect()))].into_iter().collect()),Value::Object([("scope".to_owned(),Value::String("entity.name".to_owned())),("settings".to_owned(),Value::Object([("foreground".to_owned(),Value::String("#FFFFFF".to_owned()))].into_iter().collect()))].into_iter().collect())]);
+    let theme = custom_theme(TokenClassificationRegistry::new(), Value::Object(Map::new()), textmate_rules);
+    let style = theme.resolve_scopes(&probe(&[&["entity.name.type.class"]])).unwrap();
+    assert_eq!(summary(&style), ts("#FF00FF", [Some(false), Some(true), Some(false)]));
+}
+
+
+fn rule_matching() {
+    let rules = Value::Object([("type".to_owned(),Value::String("#ff0000".to_owned())),("class".to_owned(),Value::Object([("foreground".to_owned(),Value::String("#0000ff".to_owned())),("italic".to_owned(),Value::Bool(true))].into_iter().collect())),("*.static".to_owned(),Value::Object([("bold".to_owned(),Value::Bool(true))].into_iter().collect())),("*.declaration".to_owned(),Value::Object([("italic".to_owned(),Value::Bool(true))].into_iter().collect())),("*.async.static".to_owned(),Value::Object([("italic".to_owned(),Value::Bool(true)),("underline".to_owned(),Value::Bool(true))].into_iter().collect())),("*.async".to_owned(),Value::Object([("foreground".to_owned(),Value::String("#000fff".to_owned())),("underline".to_owned(),Value::Bool(true))].into_iter().collect()))].into_iter().collect());
+    let theme = custom_theme(TokenClassificationRegistry::new(), rules, Value::Array(vec![]));
+    assert_token_styles(
+        &theme,
+        &[
+            ("type", ts("#ff0000", UNDEFINED_STYLE)),
+            ("type.static", ts("#ff0000", [Some(true), None, None])),
+            ("type.static.declaration", ts("#ff0000", [Some(true), None, Some(true)])),
+            ("class", ts("#0000ff", [None, None, Some(true)])),
+            ("class.static.declaration", ts("#0000ff", [Some(true), None, Some(true)])),
+            ("class.declaration", ts("#0000ff", [None, None, Some(true)])),
+            ("class.declaration.async", ts("#000fff", [None, Some(true), Some(true)])),
+            ("class.declaration.async.static", ts("#000fff", [Some(true), Some(true), Some(true)])),
+        ],
+        "typescript",
+    );
+}
+
+
+fn super_type() {
+    let mut registry = TokenClassificationRegistry::new();
+    registry.register_token_type("myTestInterface", Some("interface"));
+    registry.register_token_type("myTestSubInterface", Some("myTestInterface"));
+
+    let rules = Value::Object([("interface".to_owned(),Value::String("#ff0000".to_owned())),("myTestInterface".to_owned(),Value::Object([("italic".to_owned(),Value::Bool(true))].into_iter().collect())),("interface.static".to_owned(),Value::Object([("bold".to_owned(),Value::Bool(true))].into_iter().collect()))].into_iter().collect());
+    let theme = custom_theme(registry.clone(), rules, Value::Array(vec![]));
+    assert_token_styles(&theme, &[("myTestSubInterface", ts("#ff0000", [None, None, Some(true)]))], "typescript");
+    assert_token_styles(&theme, &[("myTestSubInterface.static", ts("#ff0000", [Some(true), None, Some(true)]))], "typescript");
+
+    let rules = Value::Object([("interface".to_owned(),Value::String("#ff0000".to_owned())),("myTestInterface".to_owned(),Value::Object([("foreground".to_owned(),Value::String("#ff00ff".to_owned())),("italic".to_owned(),Value::Bool(true))].into_iter().collect()))].into_iter().collect());
+    let theme = custom_theme(registry, rules, Value::Array(vec![]));
+    assert_token_styles(&theme, &[("myTestSubInterface", ts("#ff00ff", [None, None, Some(true)]))], "typescript");
+}
+
+
+fn language() {
+    let rules = Value::Object([("interface".to_owned(),Value::String("#fff000".to_owned())),("interface:java".to_owned(),Value::String("#ff0000".to_owned())),("interface.static".to_owned(),Value::Object([("bold".to_owned(),Value::Bool(true))].into_iter().collect())),("interface.static:typescript".to_owned(),Value::Object([("italic".to_owned(),Value::Bool(true))].into_iter().collect()))].into_iter().collect());
+    let theme = custom_theme(TokenClassificationRegistry::new(), rules, Value::Array(vec![]));
+    assert_token_styles(&theme, &[("interface", ts("#ff0000", UNDEFINED_STYLE))], "java");
+    assert_token_styles(&theme, &[("interface", ts("#fff000", UNDEFINED_STYLE))], "typescript");
+    assert_token_styles(&theme, &[("interface.static", ts("#ff0000", [Some(true), None, None]))], "java");
+    assert_token_styles(&theme, &[("interface.static", ts("#fff000", [Some(true), None, Some(true)]))], "typescript");
+}
+
+
+fn language_scope_resolving() {
+    let mut registry = TokenClassificationRegistry::new();
+    let probe_defaults = |scope: &str| TokenStyleDefaults { scopes_to_probe: Some(vec![vec![scope.to_owned()]]), ..Default::default() };
+    registry.register_token_style_default(parse_classifier_string("type", Some("typescript1")), probe_defaults("entity.name.type.ts1"));
+    registry.register_token_style_default(parse_classifier_string("type:javascript1", None), probe_defaults("entity.name.type.js1"));
+    let textmate_rules = Value::Array(vec![Value::Object([("scope".to_owned(),Value::String("entity.name.type".to_owned())),("settings".to_owned(),Value::Object([("foreground".to_owned(),Value::String("#aa0000".to_owned()))].into_iter().collect()))].into_iter().collect()),Value::Object([("scope".to_owned(),Value::String("entity.name.type.ts1".to_owned())),("settings".to_owned(),Value::Object([("foreground".to_owned(),Value::String("#bb0000".to_owned()))].into_iter().collect()))].into_iter().collect())]);
+    let theme = custom_theme(registry, Value::Object(Map::new()), textmate_rules);
+    assert_token_styles(&theme, &[("type", ts("#aa0000", UNDEFINED_STYLE))], "javascript1");
+    assert_token_styles(&theme, &[("type", ts("#bb0000", UNDEFINED_STYLE))], "typescript1");
+}
+
+
+fn theme_kind_default_resolves_a_classifier() {
+    let mut registry = TokenClassificationRegistry::new();
+    let defaults = TokenStyleDefaults { dark: Some(TokenStyleValue::Classifier("class".into())), light: Some(TokenStyleValue::Style(TokenStyle { bold: Some(true), ..Default::default() })), ..Default::default() };
+    registry.register_token_type("widget", None);
+    registry.register_token_style_default(parse_classifier_string("widget", None), defaults);
+    let mut rules = Vec::new();
+    read_semantic_token_rules(&Value::Object([("class".to_owned(),Value::String("#123".to_owned()))].into_iter().collect()), &mut rules);
+    let dark = SemanticTheme::new(registry.clone(), ThemeKind::Dark, rules.clone(), Vec::new(), &[]);
+    assert_eq!(dark.get_token_style_metadata("widget", &[], "rust").foreground.as_deref(), Some("#112233"));
+    let light = SemanticTheme::new(registry, ThemeKind::Light, rules, Vec::new(), &[]);
+    assert_eq!(summary(&light.get_token_style_metadata("widget", &[], "rust")), (None, [Some(true), None, None]));
+}
+
+
+fn semantic_highlighting_settings() {
+    let mut rules = Vec::new();
+    let enabled = read_semantic_token_customizations(&Value::Object([("enabled".to_owned(),Value::Bool(true)),("rules".to_owned(),Value::Object([("[Dark+]".to_owned(),Value::Object([("x".to_owned(),Value::Number(Number::Unsigned(1)))].into_iter().collect())),("type".to_owned(),Value::String("#fff".to_owned()))].into_iter().collect()))].into_iter().collect()), Some(&Value::Object([("enabled".to_owned(),Value::Bool(false)),("rules".to_owned(),Value::Object([("class".to_owned(),Value::String("#000".to_owned()))].into_iter().collect()))].into_iter().collect())), &mut rules);
+    assert_eq!(enabled, Some(false));
+    assert_eq!(rules.iter().map(|rule| rule.selector.token_type.as_str()).collect::<Vec<_>>(), ["type", "class"]);
+    assert!(semantic_highlighting(None, Some(true), false));
+    assert!(!semantic_highlighting(Some(false), Some(true), true));
+    assert!(semantic_highlighting(None, None, true));
+    assert!(is_semantic_coloring_enabled(&Value::String("configuredByTheme".to_owned()), true));
+    assert!(!is_semantic_coloring_enabled(&Value::Bool(false), true));
+    assert!(is_semantic_coloring_enabled(&Value::Bool(true), false));
+}
+
+
+fn token_style_from_settings() {
+    let style = TokenStyle::from_settings(Some("#abcd"), Some("bolditalic"), None, Some(true), None, None);
+    assert_eq!(style, TokenStyle { foreground: Some("#AABBCCDD".into()), bold: Some(true), underline: Some(false), strikethrough: Some(false), italic: Some(true) });
+    assert_eq!(color_from_hex("#ff00ffFF"), "#FF00FF");
+    assert_eq!(color_from_hex("red"), "#FF0000");
+    assert_eq!(read_semantic_token_rule("x", &Value::Object([("fontStyle".to_owned(),Value::Null),("bold".to_owned(),Value::Bool(true))].into_iter().collect())).unwrap().style.bold, Some(false));
+    assert_eq!(read_semantic_token_rule("x", &Value::Object([("background".to_owned(),Value::String("#fff".to_owned()))].into_iter().collect())), None);
+    let selector = parse_classifier_string("type.a.b:lang", None);
+    assert_eq!((selector.token_type.as_str(), selector.modifiers.clone(), selector.language.as_deref()), ("type", vec!["b".to_owned(), "a".to_owned()], Some("lang")));
+}
+
+
+pub fn run(){
+resolve_scopes();
+resolve_scopes_match_most_specific();
+rule_matching();
+super_type();
+language();
+language_scope_resolving();
+theme_kind_default_resolves_a_classifier();
+semantic_highlighting_settings();
+token_style_from_settings();
+}

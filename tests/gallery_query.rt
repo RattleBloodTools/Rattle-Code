@@ -1,0 +1,195 @@
+use super::*;
+use crate::json_value::{parse_strict, Value};
+
+fn version(number: &str, platform: Option<&str>) -> Value {
+    match platform {
+        Some(platform) => parse_strict(&format!(r#"{{"version":"{number}","targetPlatform":"{platform}"}}"#)).unwrap(),
+        None => parse_strict(&format!(r#"{{"version":"{number}","targetPlatform":null}}"#)).unwrap(),
+    }
+}
+
+fn pre_release(number: &str, platform: Option<&str>) -> Value {
+    let platform = match platform {
+        Some(platform) => format!(r#""{platform}""#),
+        None => "null".to_string(),
+    };
+    parse_strict(&format!(r#"{{"version":"{number}","targetPlatform":{platform},"properties":[{{"key":"Microsoft.VisualStudio.Code.PreRelease","value":"true"}}]}}"#)).unwrap()
+}
+
+fn names(items: &[&str]) -> Vec<String> {
+    items.iter().map(|item| (*item).to_string()).collect()
+}
+
+fn sorting_extension_versions() {
+    let sorted = |mut versions: Vec<Value>, platform: &str| {
+        sort_extension_versions(&mut versions, platform);
+        versions
+    };
+    let single = vec![version("1.1.2", None)];
+    assert_eq!(sorted(single.clone(), "darwin-x64"), single);
+    let preferred = vec![version("1.1.2", Some("darwin-x64"))];
+    assert_eq!(sorted(preferred.clone(), "darwin-x64"), preferred);
+    let other = vec![version("1.1.2", Some("darwin-arm64"))];
+    assert_eq!(sorted(other.clone(), "win32-x64"), other);
+    let plain = vec![version("1.2.4", None), version("1.1.3", None), version("1.1.2", None), version("1.1.1", None)];
+    assert_eq!(sorted(plain.clone(), "win32-arm64"), plain);
+    let versions = vec![version("1.2.4", Some("darwin-arm64")), version("1.2.4", Some("win32-arm64")), version("1.2.4", Some("linux-arm64")), version("1.1.3", None), version("1.1.2", None), version("1.1.1", None)];
+    assert_eq!(sorted(versions.clone(), "win32-arm64"), vec![versions[1].clone(), versions[0].clone(), versions[2].clone(), versions[3].clone(), versions[4].clone(), versions[5].clone()]);
+    let versions = vec![version("1.2.4", None), version("1.2.3", Some("darwin-arm64")), version("1.2.3", Some("win32-arm64")), version("1.2.3", Some("linux-arm64")), version("1.1.2", None), version("1.1.1", None)];
+    assert_eq!(sorted(versions.clone(), "linux-arm64"), vec![versions[0].clone(), versions[3].clone(), versions[1].clone(), versions[2].clone(), versions[4].clone(), versions[5].clone()]);
+    let versions = vec![version("1.2.4", None), version("1.1.2", None), version("1.1.1", None), version("1.0.0", Some("darwin-arm64")), version("1.0.0", Some("win32-arm64"))];
+    assert_eq!(sorted(versions.clone(), "win32-arm64"), vec![versions[0].clone(), versions[1].clone(), versions[2].clone(), versions[4].clone(), versions[3].clone()]);
+}
+
+fn latest(versions: &[Value], all: &[&str]) -> Vec<Value> {
+    filter_latest_extension_versions_for_target_platform(versions, "win32-x64", &names(all))
+}
+
+fn filter_latest_versions_keeps_one_release_and_one_pre_release_per_compatible_platform() {
+    assert_eq!(latest(&[], &["win32-x64"]).len(), 0);
+    let one = [version("1.0.0", Some("win32-x64"))];
+    assert_eq!(latest(&one, &["win32-x64"]), one.to_vec());
+    let both = [version("1.0.0", Some("win32-x64")), pre_release("0.9.0", Some("win32-x64"))];
+    assert_eq!(latest(&both, &["win32-x64"]), both.to_vec());
+    let other_platforms = [version("1.0.0", Some("win32-x64")), version("1.0.0", Some("darwin-x64")), version("1.0.0", Some("linux-x64"))];
+    assert_eq!(latest(&other_platforms, &["win32-x64", "darwin-x64", "linux-x64"]), other_platforms.to_vec());
+    let undefined = [version("1.0.0", None), version("0.9.0", None)];
+    assert_eq!(latest(&undefined, &["win32-x64"]), vec![undefined[0].clone()]);
+    let versions = [
+        version("2.0.0", Some("win32-x64")),
+        version("2.0.0", Some("darwin-x64")),
+        pre_release("2.1.0", Some("win32-x64")),
+        pre_release("2.1.0", Some("linux-x64")),
+        version("2.0.0", None),
+        pre_release("2.1.0", None),
+    ];
+    assert_eq!(latest(&versions, &["win32-x64", "darwin-x64", "linux-x64"]), versions[..4].to_vec());
+    let versions = [version("2.0.0", Some("win32-x64")), version("1.9.0", Some("darwin-x64")), version("1.8.0", None)];
+    assert_eq!(latest(&versions, &["win32-x64", "darwin-x64", "linux-x64"]), versions[..2].to_vec());
+    let versions = [version("2.0.0", None), version("1.0.0", Some("win32-x64"))];
+    assert_eq!(latest(&versions, &["win32-x64", "darwin-x64"]), versions[..1].to_vec());
+}
+
+fn filter_latest_versions_prefers_the_platform_build_of_the_same_version() {
+    let versions = [version("1.0.0", None), version("1.0.0", Some("win32-x64"))];
+    assert_eq!(latest(&versions, &["win32-x64"]), vec![versions[1].clone()]);
+    let versions = [pre_release("1.0.0", None), pre_release("1.0.0", Some("win32-x64"))];
+    assert_eq!(latest(&versions, &["win32-x64"]), vec![versions[1].clone()]);
+    let versions = [version("1.0.0", Some("universal")), version("1.0.0", Some("win32-x64"))];
+    assert_eq!(latest(&versions, &["win32-x64"]), vec![versions[1].clone()]);
+    let versions = [pre_release("1.1.0", None), pre_release("1.1.0", Some("win32-x64")), version("1.0.0", None), version("1.0.0", Some("win32-x64"))];
+    assert_eq!(latest(&versions, &["win32-x64"]), vec![versions[1].clone(), versions[3].clone()]);
+    let versions = [version("1.0.0", None), version("1.0.0", Some("darwin-x64"))];
+    assert_eq!(latest(&versions, &["win32-x64", "darwin-x64"]), versions.to_vec());
+    let versions = [version("1.0.0", None), version("1.0.0", Some("win32-x64")), version("0.9.0", Some("linux-arm64"))];
+    assert_eq!(latest(&versions, &["win32-x64", "darwin-x64"]), vec![versions[1].clone(), versions[2].clone()]);
+    let versions = [pre_release("0.15.0", None), version("0.14.0", None), version("0.6.0", Some("linux-x64")), pre_release("0.5.1", Some("linux-x64"))];
+    assert_eq!(filter_latest_extension_versions_for_target_platform(&versions, "linux-x64", &names(&["linux-x64"])), versions[..2].to_vec());
+}
+
+fn blocked_is_a_whole_flag_token_or_a_blocking_object() {
+    assert_eq!(is_blocked(&parse_strict("{}").unwrap()), false);
+    assert_eq!(is_blocked(&parse_strict(r#"{"flags":"validated, Blocked"}"#).unwrap()), true);
+    assert_eq!(is_blocked(&parse_strict(r#"{"blocking":{"origin":"policy"}}"#).unwrap()), true);
+    assert_eq!(is_blocked(&parse_strict(r#"{"flags":"unblocked"}"#).unwrap()), false);
+}
+
+fn yaml_raw() -> Value {
+    parse_strict(r#"{
+        "extensionId":"2061917f-f76a-458a-8da9-f162de22b97e",
+        "extensionName":"vscode-yaml",
+        "displayName":"YAML",
+        "shortDescription":"YAML Language Support",
+        "releaseDate":"2017-01-01T00:00:00.000Z",
+        "lastUpdated":"2026-11-20T08:11:26.894036Z",
+        "categories":["Programming Languages","Linters","Snippets","Formatters"],
+        "tags":["__web_extension"],
+        "publisher":{"publisherId":"redhat-id","publisherName":"redhat","displayName":"Red Hat"},
+        "statistics":[{"statisticName":"install","value":9442034.0}],
+        "versions":[
+            {"version":"2.1.2026112008","targetPlatform":"universal","assetUri":"https://open-vsx.org/vscode/asset/redhat/vscode-yaml/2.1.2026112008","fallbackAssetUri":"https://open-vsx.org/vscode/asset/redhat/vscode-yaml/2.1.2026112008","properties":[{"key":"Microsoft.VisualStudio.Code.PreRelease","value":"true"},{"key":"Microsoft.VisualStudio.Code.Engine","value":"^1.91.0"},{"key":"Microsoft.VisualStudio.Services.Links.Source","value":"https://github.com/redhat-developer/vscode-yaml.git"}],"files":[{"assetType":"Microsoft.VisualStudio.Services.VsixSignature","source":"https://open-vsx.org/sig"},{"assetType":"Microsoft.VisualStudio.Services.PublicKey","source":"https://open-vsx.org/api/-/public-key/14ccb407-4e79-41ed-be5a-6d608325c45a"}]},
+            {"version":"2.0.0","targetPlatform":"universal","assetUri":"https://open-vsx.org/vscode/asset/redhat/vscode-yaml/2.0.0","fallbackAssetUri":"https://open-vsx.org/vscode/asset/redhat/vscode-yaml/2.0.0","properties":[{"key":"Microsoft.VisualStudio.Code.Engine","value":"^1.91.0"},{"key":"Microsoft.VisualStudio.Services.Links.Source","value":"https://github.com/redhat-developer/vscode-yaml.git"}],"files":[{"assetType":"Microsoft.VisualStudio.Services.VsixSignature","source":"https://open-vsx.org/sig"},{"assetType":"Microsoft.VisualStudio.Services.PublicKey","source":"https://open-vsx.org/api/-/public-key/14ccb407-4e79-41ed-be5a-6d608325c45a"},{"assetType":"Microsoft.VisualStudio.Services.Content.Details","source":"https://open-vsx.org/readme"}]}
+        ]
+    }"#).unwrap()
+}
+
+fn gallery(product_version: &str) -> Gallery {
+    Gallery { url: "https://open-vsx.org/vscode/gallery".into(), store_id: "open-vsx".into(), product_version: product_version.into(), managed: true }
+}
+
+fn open_vsx_release_becomes_a_gallery_extension() {
+    let raw = yaml_raw();
+    let all = all_target_platforms(&raw);
+    assert_eq!(all, names(&["universal", "web"]));
+    let extension = gallery("1.147.0").to_extension(&raw, &raw["versions"][1], &all);
+    assert_eq!(extension.id, "redhat.vscode-yaml");
+    assert_eq!(extension.uuid, "2061917f-f76a-458a-8da9-f162de22b97e");
+    assert_eq!(extension.version, "2.0.0");
+    assert_eq!(extension.display_name, "YAML");
+    assert_eq!(extension.publisher_display_name, "Red Hat");
+    assert_eq!(extension.install_count, 9442034.0);
+    assert_eq!(extension.categories, names(&["Programming Languages", "Linters", "Snippets", "Formatters"]));
+    assert_eq!(extension.target_platform, "universal");
+    assert_eq!(extension.engine, "^1.91.0");
+    assert_eq!(extension.is_pre_release_version, false);
+    assert_eq!(extension.has_pre_release_version, true);
+    assert_eq!(extension.repository.as_deref(), Some("https://github.com/redhat-developer/vscode-yaml.git"));
+    assert_eq!(extension.download.uri, "https://open-vsx.org/vscode/asset/redhat/vscode-yaml/2.0.0/Microsoft.VisualStudio.Services.VSIXPackage?redirect=true&targetPlatform=universal");
+    assert_eq!(extension.readme.unwrap().uri, "https://open-vsx.org/vscode/asset/redhat/vscode-yaml/2.0.0/Microsoft.VisualStudio.Services.Content.Details?targetPlatform=universal");
+    assert_eq!(extension.is_signed, true);
+    assert_eq!(extension.public_key.as_deref(), Some("https://open-vsx.org/api/-/public-key/14ccb407-4e79-41ed-be5a-6d608325c45a"));
+    assert_eq!(extension.detail_link, "https://open-vsx.org/vscode/item?itemName=redhat.vscode-yaml");
+    assert_eq!(extension_key(&gallery("1.147.0").to_extension(&raw, &raw["versions"][0], &all)), "redhat.vscode-yaml-2.1.2026112008-universal");
+}
+
+fn version_choice_follows_the_requested_kind_and_the_engine() {
+    let raw = yaml_raw();
+    let all = all_target_platforms(&raw);
+    let choose = |kind: VersionKind, compatible: bool, product_version: &str| {
+        let mut versions = raw["versions"].as_array().unwrap().clone();
+        let criteria = VersionCriteria { target_platform: "darwin-arm64".into(), compatible, version: kind };
+        gallery(product_version).valid_version(&mut versions, &criteria, &all).map(|index| versions[index]["version"].as_str().unwrap().to_string())
+    };
+    assert_eq!(choose(VersionKind::Release, true, "1.147.0").as_deref(), Some("2.0.0"));
+    assert_eq!(choose(VersionKind::Prerelease, true, "1.147.0").as_deref(), Some("2.1.2026112008"));
+    assert_eq!(choose(VersionKind::Latest, true, "1.147.0").as_deref(), Some("2.1.2026112008"));
+    assert_eq!(choose(VersionKind::Exact("2.0.0".into()), true, "1.147.0").as_deref(), Some("2.0.0"));
+    assert_eq!(choose(VersionKind::Exact("1.0.0".into()), false, "1.147.0"), None);
+    assert_eq!(choose(VersionKind::Release, true, "1.90.0"), None);
+    assert_eq!(choose(VersionKind::Release, false, "1.90.0").as_deref(), Some("2.0.0"));
+}
+
+fn query_text_filters_and_body() {
+    let (rest, filters) = take_query_filters("yaml category:\"Programming Languages\" tag:k8s featured lint");
+    assert_eq!(rest, "yaml lint");
+    assert_eq!(filters.len(), 3);
+    assert_eq!(filters[0].0, CATEGORY);
+    assert_eq!(filters[0].1.as_deref(), Some("Programming Languages"));
+    assert_eq!(filters[1].0, TAG);
+    assert_eq!(filters[1].1.as_deref(), Some("k8s"));
+    assert_eq!(filters[2].0, FEATURED);
+    assert_eq!(filters[2].1.is_none(), true);
+    let query = Query::new(50).with_filter(SEARCH_TEXT, &["yaml".to_string()]);
+    assert_eq!(query.body(), parse_strict(r#"{"filters":[{"criteria":[{"filterType":10,"value":"yaml"},{"filterType":8,"value":"Microsoft.VisualStudio.Code"},{"filterType":12,"value":"4096"}],"pageNumber":1,"pageSize":50,"sortBy":0,"sortOrder":0}],"assetTypes":[],"flags":32}"#).unwrap());
+    let assembled = assemble_query(&QueryOptions { text: String::new(), ..QueryOptions::default() });
+    assert_eq!(assembled.sort_by, SORT_INSTALL_COUNT);
+    assert_eq!(assembled.body()["filters"][0]["sortBy"], 4);
+}
+
+fn extension_identifiers() {
+    assert_eq!(is_extension_identifier("redhat.vscode-yaml"), true);
+    assert_eq!(is_extension_identifier("redhat"), false);
+    assert_eq!(is_extension_identifier("-a.b"), false);
+    assert_eq!(is_extension_identifier("a.b/c"), false);
+}
+
+pub fn run() {
+    sorting_extension_versions();
+    filter_latest_versions_keeps_one_release_and_one_pre_release_per_compatible_platform();
+    filter_latest_versions_prefers_the_platform_build_of_the_same_version();
+    blocked_is_a_whole_flag_token_or_a_blocking_object();
+    open_vsx_release_becomes_a_gallery_extension();
+    version_choice_follows_the_requested_kind_and_the_engine();
+    query_text_filters_and_body();
+    extension_identifiers();
+}

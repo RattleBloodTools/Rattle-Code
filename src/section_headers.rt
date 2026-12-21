@@ -1,0 +1,172 @@
+//! Minimap section headers for the default MARK: pattern and folding-region prefixes. Named-group and multiline banners are rejected.
+use crate::editor_coords::{Position, tracked};
+use crate::folding_engine::FoldingMarkers;
+
+pub const MARK_SECTION_HEADER_REGEX: &str = r"\bMARK:\s*(?<separator>\-?)\s*(?<label>.*)$";
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct SectionHeader {
+    pub start: Position,
+    pub end: Position,
+    pub text: String,
+    pub has_separator_line: bool,
+    pub should_be_in_comments: bool,
+}
+
+pub struct FindOptions<'a> {
+    pub region_start: Option<&'a FoldingMarkers>,
+    pub mark_regex: Option<&'a str>,
+    pub block_comment: Option<(&'a str, &'a str)>,
+}
+
+pub fn find_section_headers(lines: &[String], options: &FindOptions) -> Vec<SectionHeader> {
+    let mut headers = Vec::new();
+    if let Some(start) = options.region_start {
+        headers.extend(region_headers(lines, start));
+    }
+    if let Some(pattern) = options.mark_regex {
+        headers.extend(mark_headers(lines, pattern, options.block_comment));
+    }
+    headers
+}
+
+pub fn region_headers(lines: &[String], markers: &FoldingMarkers) -> Vec<SectionHeader> {
+    let mut headers = Vec::new();
+    for (line, content) in lines.iter().enumerate() {
+        let Ok(Some(found)) = markers.start_with_flags.captures_from(content, 0) else { continue };
+        let Some((from, to)) = found.range(0) else { continue };
+        if from != 0 && !content[..from].chars().all(|c| c.is_whitespace()) {
+            continue;
+        }
+        let (text, has_separator_line) = header_text(&content[to..]);
+        if text.is_empty() && !has_separator_line {
+            continue;
+        }
+        let column = |offset: usize| content[..offset].chars().count();
+        headers.push(SectionHeader {
+            start: Position::new(line, column(to)),
+            end: Position::new(line, column(content.len())),
+            text,
+            has_separator_line,
+            should_be_in_comments: false,
+        });
+    }
+    headers
+}
+
+fn mark_headers(lines: &[String], pattern: &str, block_comment: Option<(&str, &str)>) -> Vec<SectionHeader> {
+    if pattern.trim().is_empty() || pattern != MARK_SECTION_HEADER_REGEX {
+        return Vec::new();
+    }
+    let mut headers = Vec::new();
+    for (line, content) in lines.iter().enumerate() {
+        let Some((column, mut separator, mut label, contiguous)) = scan_mark(content) else { continue };
+        if let Some((comment_start, comment_end)) = block_comment {
+            let prefix = &content[..content.find("MARK:").unwrap_or(content.len())];
+            if is_inside_block_comment(prefix, comment_start, comment_end) {
+                (label, separator) = strip_block_comment_end(&label, &separator, comment_end, contiguous);
+            }
+        }
+        let header = SectionHeader {
+            start: Position::new(line, column),
+            end: Position::new(line, content.chars().count()),
+            has_separator_line: !separator.is_empty(),
+            text: label,
+            should_be_in_comments: true,
+        };
+        if (!header.text.is_empty() || header.has_separator_line) && headers.last().is_none_or(|last: &SectionHeader| last.end.line < header.start.line) {
+            headers.push(header);
+        }
+    }
+    headers
+}
+
+fn scan_mark(line: &str) -> Option<(usize, String, String, bool)> {
+    let chars: Vec<(usize, char)> = line.char_indices().collect();
+    let word = |c: char| c.is_ascii_alphanumeric() || c == '_';
+    for (index, &(byte, _)) in chars.iter().enumerate() {
+        if !line[byte..].starts_with("MARK:") {
+            continue;
+        }
+        if index.checked_sub(1).map(|i| chars[i].1).is_some_and(word) {
+            continue;
+        }
+        let rest = &line[byte + "MARK:".len()..];
+        let body = rest.trim_start();
+        let (separator, gap, label) = if let Some(after) = body.strip_prefix('-') {
+            let gap = after.len() - after.trim_start().len();
+            ("-".to_string(), gap, after.trim_start().to_string())
+        } else {
+            (String::new(), 0, body.to_string())
+        };
+        let contiguous = gap == 0 && !separator.is_empty();
+        return Some((line[..byte].chars().count(), separator, label, contiguous));
+    }
+    None
+}
+
+fn is_inside_block_comment(line_prefix: &str, start_token: &str, end_token: &str) -> bool {
+    let mut open = false;
+    let mut offset = 0;
+    while offset < line_prefix.len() {
+        let token = if open { end_token } else { start_token };
+        let Some(index) = line_prefix[offset..].find(token) else { break };
+        open = !open;
+        offset += index + token.len();
+    }
+    open
+}
+
+fn strip_block_comment_end(label: &str, separator: &str, end_token: &str, contiguous: bool) -> (String, String) {
+    let trimmed = label.trim_end();
+    if let Some(stripped) = trimmed.strip_suffix(end_token) {
+        return (stripped.trim_end().to_string(), separator.to_string());
+    }
+    let combined = format!("{separator}{trimmed}");
+    if contiguous && trimmed.chars().count() < end_token.chars().count() {
+        if let Some(remaining) = combined.strip_suffix(end_token) {
+            let separator = if remaining.trim().is_empty() { "" } else { remaining };
+            return (String::new(), separator.to_string());
+        }
+    }
+    (label.to_string(), separator.to_string())
+}
+
+fn header_text(text: &str) -> (String, bool) {
+    let text = text.trim();
+    (text.trim_matches('-').to_string(), text.starts_with('-'))
+}
+
+pub fn moved_section_headers(headers: &[SectionHeader], edits: &[(Position, Position, Position)]) -> Vec<SectionHeader> {
+    let mut headers = headers.to_vec();
+    for &(start, end, new_end) in edits {
+        for header in &mut headers {
+            (header.start, header.end) = if start <= header.start && header.end <= end {
+                (start, start)
+            } else {
+                (tracked(header.start, start, end, new_end, false), tracked(header.end, start, end, new_end, false))
+            };
+        }
+    }
+    headers
+}
+
+pub fn fit_section_header(text: &str, max_width: f64, measure: impl Fn(&str) -> f64) -> String {
+    let ellipsis = "…";
+    let width = measure(text);
+    let ellipsis_width = measure(ellipsis);
+    if text.is_empty() || width <= max_width || width <= ellipsis_width {
+        return text.to_string();
+    }
+    let chars: Vec<char> = text.chars().collect();
+    let average_char_width = width / chars.len() as f64;
+    let max_char_count = (((max_width - ellipsis_width) / average_char_width).floor() as isize - 1).max(0) as usize;
+    let mut half = max_char_count.div_ceil(2);
+    while half > 0 && chars[half - 1].is_whitespace() {
+        half -= 1;
+    }
+    let tail = max_char_count - half;
+    let start: String = chars[..half].iter().collect();
+    let end: String = chars[chars.len() - tail.min(chars.len())..].iter().collect();
+    format!("{start}{ellipsis}{end}")
+}

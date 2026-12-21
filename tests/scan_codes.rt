@@ -1,0 +1,7 @@
+use super::*;
+pub fn run(){
+    assert_eq!(SCAN_CODE_INFO.len(),193);
+    assert_eq!(SCAN_CODE_INFO[0],("None",0));
+    for (name, index) in SCAN_CODE_INFO { assert!(!name.is_empty()); assert!(index >= -1 && index < 132); }
+    assert!(SCAN_CODE_INFO.iter().any(|(name,_)| *name == "KeyA"));
+}

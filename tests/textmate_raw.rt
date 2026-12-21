@@ -1,0 +1,20 @@
+use super::*;
+pub fn run() {
+    let source=RawGrammarSource::parse(r##"{"scopeName":"source.test","patterns":[{"include":"#word"}],"repository":{"word":{"match":"abc","name":"keyword.test","captures":{"0":{"name":"word"},"1x":{"name":"capture"},"bad":{}},"applyEndPatternLast":1}},"injections":{"L:source.test":{"patterns":[{"match":"def"}]}},"injectionSelector":"L:source.test"}"##, "test.json").unwrap();
+    let a=source.instantiate(None); let b=source.instantiate(None);
+    assert_eq!(a.scope_name,"source.test");
+    assert_eq!(a.as_rule.patterns.as_ref().unwrap()[0].include.as_deref(),Some("#word"));
+    assert_eq!(a.repository["$self"].name.as_deref(),Some("source.test"));
+    assert_eq!(a.repository["$base"].name.as_deref(),Some("source.test"));
+    let word=&a.repository["word"]; assert_eq!(word.match_.as_deref(),Some("abc"));
+    assert!(word.apply_end_pattern_last); assert_eq!(word.captures.as_ref().unwrap().len(),2);
+    assert_eq!(word.captures.as_ref().unwrap()[1].0,1);
+    word.id.set(Some(7)); assert_eq!(b.repository["word"].id.get(),None);
+    assert_eq!(a.injections.len(),1);assert_eq!(a.injection_selector.as_deref(),Some("L:source.test"));
+    let c=source.instantiate(Some(word.clone())); assert_eq!(c.repository["$base"].id.get(),Some(7));
+    assert!(RawGrammarSource::parse("[]","bad.json").is_err());
+    assert!(RawGrammarSource::parse("{","bad.json").is_err());
+    let xml=r#"<?xml version="1.0"?><plist version="1.0"><dict><key>scopeName</key><string>source.xml</string><key>patterns</key><array><dict><key>match</key><string>abc</string></dict></array></dict></plist>"#;
+    let grammar=RawGrammarSource::parse(xml,"example.tmLanguage").unwrap().instantiate(None);
+    assert_eq!(grammar.scope_name,"source.xml");assert_eq!(grammar.as_rule.patterns.as_ref().unwrap()[0].match_.as_deref(),Some("abc"));
+}

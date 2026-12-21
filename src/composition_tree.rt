@@ -1,0 +1,297 @@
+use std::{collections::HashMap,ops::Range};
+type Result<T> = std::result::Result<T,String>;
+pub type CompositionSurfaceId = u64;
+/// The renderer or platform facility responsible for a composition surface.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CompositionSurfaceKind {
+    /// A surface rendered from a range of GPUI scene operations.
+    Gpui,
+    /// A surface whose content is supplied by a platform-native view or visual.
+    Native,
+    /// A surface whose content is supplied by an external GPU producer.
+    ExternalGpu,
+}
+
+#[derive(Clone)]
+struct CompositionSurfaceNode {
+    kind: CompositionSurfaceKind,
+    parent: Option<CompositionSurfaceId>,
+    children: Vec<CompositionSurfaceId>,
+}
+
+/// The surfaces of a window, as a forest ordered bottom to top.
+#[derive(Clone)]
+pub struct CompositionTree {
+    surfaces: HashMap<CompositionSurfaceId, CompositionSurfaceNode>,
+    roots: Vec<CompositionSurfaceId>,
+    next_id: u64,
+}
+
+impl CompositionTree {
+    pub fn new() -> Self {
+        Self {
+            surfaces: HashMap::new(),
+            next_id: 0,
+            roots: Vec::new(),
+        }
+    }
+
+    /// Adds a surface above its future siblings.
+    pub fn insert(
+        &mut self,
+        kind: CompositionSurfaceKind,
+        parent: Option<CompositionSurfaceId>,
+    ) -> Result<CompositionSurfaceId> {
+        if let Some(parent) = parent {
+            self.surface(parent)?;
+        }
+
+        let surface = self.next_id;
+        self.next_id = self.next_id.checked_add(1).ok_or("surface identity exhausted")?;
+        self.surfaces.insert(surface, CompositionSurfaceNode {
+            kind,
+            parent,
+            children: Vec::new(),
+        });
+        self.siblings_mut(parent)?.push(surface);
+        Ok(surface)
+    }
+
+    /// Removes a surface, putting its children where it was.
+    pub fn remove(&mut self, surface: CompositionSurfaceId) -> Result<()> {
+        let parent = self.surface(surface)?.parent;
+        let children = self.surface(surface)?.children.clone();
+        let siblings = self.siblings_mut(parent)?;
+        let index = siblings
+            .iter()
+            .position(|candidate| *candidate == surface)
+            .ok_or_else(|| "composition surface is missing from its parent".to_string())?;
+        siblings.remove(index);
+        for (offset,child) in children.iter().enumerate(){siblings.insert(index+offset,*child);}
+        for child in children {
+            self.surface_mut(child)?.parent = parent;
+        }
+        self.surfaces.remove(&surface);
+        Ok(())
+    }
+
+    pub fn place_above(
+        &mut self,
+        surface: CompositionSurfaceId,
+        sibling: CompositionSurfaceId,
+    ) -> Result<()> {
+        self.place_relative(surface, sibling, true)
+    }
+
+    pub fn place_below(
+        &mut self,
+        surface: CompositionSurfaceId,
+        sibling: CompositionSurfaceId,
+    ) -> Result<()> {
+        self.place_relative(surface, sibling, false)
+    }
+
+    /// Moves a surface under `parent`, above the children it has.
+    pub fn reparent(
+        &mut self,
+        surface: CompositionSurfaceId,
+        parent: Option<CompositionSurfaceId>,
+    ) -> Result<()> {
+        self.surface(surface)?;
+        if let Some(parent) = parent {
+            self.surface(parent)?;
+            if parent == surface || self.is_descendant(parent, surface)? {
+                return Err("composition surfaces cannot contain themselves".to_string());
+            }
+        }
+
+        let previous_parent = self.surface(surface)?.parent;
+        self.siblings_mut(previous_parent)?
+            .retain(|candidate| *candidate != surface);
+        self.surface_mut(surface)?.parent = parent;
+        self.siblings_mut(parent)?.push(surface);
+        Ok(())
+    }
+
+    pub fn kind(&self, surface: CompositionSurfaceId) -> Result<CompositionSurfaceKind> {
+        Ok(self.surface(surface)?.kind)
+    }
+
+    pub fn parent(
+        &self,
+        surface: CompositionSurfaceId,
+    ) -> Result<Option<CompositionSurfaceId>> {
+        Ok(self.surface(surface)?.parent)
+    }
+
+    /// The children of `parent`, or the roots when it is `None`, bottom to top.
+    pub fn children(
+        &self,
+        parent: Option<CompositionSurfaceId>,
+    ) -> Result<&[CompositionSurfaceId]> {
+        match parent {
+            Some(parent) => Ok(&self.surface(parent)?.children),
+            None => Ok(&self.roots),
+        }
+    }
+
+    /// How many surfaces the tree holds.
+    pub fn len(&self) -> usize {
+        self.surfaces.len()
+    }
+
+    /// Every surface, parents before their children, bottom to top.
+    pub fn flattened(&self) -> Vec<CompositionSurfaceId> {
+        let mut surfaces = Vec::with_capacity(self.surfaces.len());
+        for root in &self.roots {
+            self.flatten_into(*root, &mut surfaces);
+        }
+        surfaces
+    }
+
+    fn place_relative(
+        &mut self,
+        surface: CompositionSurfaceId,
+        sibling: CompositionSurfaceId,
+        above: bool,
+    ) -> Result<()> {
+        if surface == sibling {
+            return Err("a composition surface cannot be ordered relative to itself".to_string());
+        }
+        let parent = self.surface(surface)?.parent;
+        if self.surface(sibling)?.parent != parent {
+            return Err("composition surfaces must share a parent to be reordered".to_string());
+        }
+
+        let siblings = self.siblings_mut(parent)?;
+        siblings.retain(|candidate| *candidate != surface);
+        let sibling_index = siblings
+            .iter()
+            .position(|candidate| *candidate == sibling)
+            .ok_or_else(|| "composition sibling is missing from its parent".to_string())?;
+        let index = sibling_index + usize::from(above);
+        siblings.insert(index, surface);
+        Ok(())
+    }
+
+    fn is_descendant(
+        &self,
+        candidate: CompositionSurfaceId,
+        ancestor: CompositionSurfaceId,
+    ) -> Result<bool> {
+        let mut parent = Some(candidate);
+        while let Some(surface) = parent {
+            if surface == ancestor {
+                return Ok(true);
+            }
+            parent = self.surface(surface)?.parent;
+        }
+        Ok(false)
+    }
+
+    fn surface(&self, surface: CompositionSurfaceId) -> Result<&CompositionSurfaceNode> {
+        self.surfaces
+            .get(&surface)
+            .ok_or_else(|| "composition surface does not exist".to_string())
+    }
+
+    fn surface_mut(
+        &mut self,
+        surface: CompositionSurfaceId,
+    ) -> Result<&mut CompositionSurfaceNode> {
+        self.surfaces
+            .get_mut(&surface)
+            .ok_or_else(|| "composition surface does not exist".to_string())
+    }
+
+    fn siblings_mut(
+        &mut self,
+        parent: Option<CompositionSurfaceId>,
+    ) -> Result<&mut Vec<CompositionSurfaceId>> {
+        match parent {
+            Some(parent) => Ok(&mut self.surface_mut(parent)?.children),
+            None => Ok(&mut self.roots),
+        }
+    }
+
+    fn flatten_into(
+        &self,
+        surface: CompositionSurfaceId,
+        flattened: &mut Vec<CompositionSurfaceId>,
+    ) {
+        flattened.push(surface);
+        if let Some(surface) = self.surfaces.get(&surface) {
+            for child in &surface.children {
+                self.flatten_into(*child, flattened);
+            }
+        }
+    }
+}
+
+/// Splits a scene of `scene_len` operations along `starts`, the points where
+/// painting switched GPUI surface, into one layer per GPUI surface of `tree`,
+/// in composition order.
+pub fn composed_scene_layers(
+    tree: &CompositionTree,
+    starts: &[(CompositionSurfaceId, usize)],
+    scene_len: usize,
+) -> Result<Vec<ComposedSceneLayer>> {
+    let mut ranges_by_surface = HashMap::<_, Vec<Range<usize>>>::default();
+    for (index, (surface, start)) in starts.iter().enumerate() {
+        if tree.kind(*surface)? != CompositionSurfaceKind::Gpui {
+            return Err("scene operations target a non-GPUI composition surface".to_string());
+        }
+        let end = starts
+            .get(index + 1)
+            .map_or(scene_len, |(_, next_start)| *next_start);
+        if *start > end || end > scene_len {
+            return Err("composition scene ranges are not monotonic".to_string());
+        }
+        if *start < end {
+            ranges_by_surface
+                .entry(*surface)
+                .or_default()
+                .push(*start..end);
+        }
+    }
+
+    let mut layers = Vec::new();
+    for surface in tree.flattened() {
+        if tree.kind(surface)? == CompositionSurfaceKind::Gpui {
+            layers.push(ComposedSceneLayer {
+                surface,
+                ranges: ranges_by_surface.remove(&surface).unwrap_or_default(),
+            });
+        }
+    }
+    Ok(layers)
+}
+
+/// The ranges of a GPUI scene rendered onto one composition surface.
+#[derive(Clone, Debug)]
+pub struct ComposedSceneLayer {
+    /// The GPUI composition surface receiving these scene ranges.
+    pub surface: CompositionSurfaceId,
+    /// Paint-operation ranges belonging to the surface.
+    pub ranges: Vec<Range<usize>>,
+}
+
+#[derive(Default)]
+pub struct SurfaceStarts(Vec<(CompositionSurfaceId, usize)>);
+
+impl SurfaceStarts {
+    pub fn clear(&mut self) {
+        self.0.clear();
+    }
+
+    fn current(&self) -> Option<CompositionSurfaceId> {
+        self.0.last().map(|(surface, _)| *surface)
+    }
+
+    fn switch_to(&mut self, surface: CompositionSurfaceId, scene_len: usize) {
+        if self.current() == Some(surface) {
+            return;
+        }
+        self.0.push((surface, scene_len));
+    }
+}

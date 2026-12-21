@@ -1,0 +1,47 @@
+use super::*;
+
+    fn ms(value: u64) -> Duration {
+        Duration::from_millis(value)
+    }
+
+    pub fn the_delay_starts_at_one_and_a_half_min_then_follows_the_last_six_answers() {
+        let mut debounce = FeatureDebounce::<50, 200>::default();
+        assert_eq!(debounce.get("a"), ms(75));
+        debounce.update("a", ms(120));
+        assert_eq!(debounce.get("a"), ms(120));
+        for _ in 0..6 {
+            debounce.update("a", ms(90));
+        }
+        assert_eq!(debounce.get("a"), ms(90));
+        debounce.update("a", ms(10));
+        assert_eq!(debounce.get("a"), ms(76));
+        for _ in 0..6 {
+            debounce.update("a", ms(10));
+        }
+        assert_eq!(debounce.get("a"), ms(50));
+        debounce.update("a", ms(10_000));
+        assert_eq!(debounce.get("a"), ms(200));
+    }
+
+    pub fn a_new_key_starts_from_the_average_of_the_others() {
+        let mut debounce = FeatureDebounce::<25, 625>::default();
+        debounce.update("a", ms(100));
+        debounce.update("b", ms(301));
+        assert_eq!(debounce.get("c"), ms(200));
+        assert_eq!(debounce.get("d"), ms(200));
+    }
+
+    pub fn past_fifty_keys_the_oldest_go() {
+        let mut debounce = FeatureDebounce::<50, 2500>::default();
+        for key in 0..51 {
+            debounce.update(&key.to_string(), ms(100));
+        }
+        assert_eq!(debounce.cache.len(), 35);
+        assert_eq!(debounce.cache[0].0, "16");
+    }
+
+pub fn run() {
+    the_delay_starts_at_one_and_a_half_min_then_follows_the_last_six_answers();
+    a_new_key_starts_from_the_average_of_the_others();
+    past_fifty_keys_the_oldest_go();
+}

@@ -1,0 +1,41 @@
+
+    use super::*;
+
+    fn key(text: &str) -> KeyResult {
+        let mut keystroke = Keystroke::parse(text).unwrap();
+        if keystroke.key_char.is_none() && keystroke.key.chars().count() == 1 && !keystroke.modifiers.control && !keystroke.modifiers.platform {
+            let character = if keystroke.modifiers.shift { keystroke.key.to_uppercase() } else { keystroke.key.clone() };
+            keystroke.key_char = Some(character);
+        }
+        evaluate(&keystroke, false, false)
+    }
+
+    fn send(text: &str) -> KeyResult {
+        KeyResult::Send(text.into())
+    }
+
+    pub fn run() {
+        assert_eq!(key("a"), send("a"));
+        assert_eq!(key("shift-a"), send("A"));
+        assert_eq!(key("ctrl-c"), send("\x03"));
+        assert_eq!(key("ctrl-space"), send("\0"));
+        assert_eq!(key("ctrl-["), send("\x1b"));
+        assert_eq!(key("enter"), send("\r"));
+        assert_eq!(key("backspace"), send("\x7f"));
+        assert_eq!(key("ctrl-backspace"), send("\x08"));
+        assert_eq!(key("alt-backspace"), send("\x1b\x7f"));
+        assert_eq!(key("shift-tab"), send("\x1b[Z"));
+        assert_eq!(key("up"), send("\x1b[A"));
+        assert_eq!(key("shift-up"), send("\x1b[1;2A"));
+        assert_eq!(key("cmd-up"), KeyResult::None);
+        assert_eq!(evaluate(&Keystroke::parse("up").unwrap(), true, false), send("\x1bOA"));
+        assert_eq!(key("delete"), send("\x1b[3~"));
+        assert_eq!(key("f1"), send("\x1bOP"));
+        assert_eq!(key("shift-f5"), send("\x1b[15;2~"));
+        assert_eq!(key("shift-pageup"), KeyResult::PageUp);
+        assert_eq!(key("cmd-a"), KeyResult::SelectAll);
+        assert_eq!(key("cmd-x"), KeyResult::None);
+        assert_eq!(key("alt-f2"), KeyResult::None);
+        assert_eq!(key("alt-up"), send("\x1b[1;3A"));
+        assert_eq!(evaluate(&Keystroke::parse("alt-f2").unwrap(), false, true), send("\x1b[1;3Q"));
+    }

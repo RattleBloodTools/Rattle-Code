@@ -1,0 +1,7 @@
+use super::*;
+pub fn run(){
+    assert!(DEFAULT_COMMANDS_TO_SKIP_SHELL.contains(&"workbench.action.terminal.clear"));
+    assert!(DEFAULT_COMMANDS_TO_SKIP_SHELL.contains(&"workbench.action.terminal.paste"));
+    assert!(!DEFAULT_COMMANDS_TO_SKIP_SHELL.contains(&"not.a.command"));
+    for id in DEFAULT_COMMANDS_TO_SKIP_SHELL { assert!(!id.is_empty()); }
+}

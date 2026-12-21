@@ -1,0 +1,45 @@
+use super::*;
+use crate::document_editor::Editor;
+
+fn at(line: usize, column: usize) -> Position {
+    Position::new(line, column)
+}
+
+fn candidate(id: &str, title: &str, kind: Option<&str>, text: &str) -> PasteCandidate {
+    PasteCandidate { id: id.to_owned(), title: title.to_owned(), kind: kind.map(str::to_owned), yield_to: Vec::new(), insert_text: text.to_owned(), snippet: false, additional: Vec::new(), handled_mime: None }
+}
+
+pub fn run() {
+    assert!(kind_contains("markdown", "markdown.link"));
+    assert!(!kind_contains("markdown.link", "markdown"));
+    assert!(matches_mime("text/*", "text/plain"));
+    assert!(matches_mime("*/*", "image/png"));
+    assert!(!matches_mime("text/*", "image/png"));
+    let mut editor = Editor::new("hi", "\n", 1 << 20).unwrap();
+    let mut session = PasteSession::begin(vec![candidate("text", "Insert Plain Text", Some("text.plain"), " there")], vec![(at(0, 2), at(0, 2))], &[]).unwrap();
+    assert!(session.apply_active(&mut editor));
+    assert_eq!(editor.document().text(), "hi there");
+    let mut editor = Editor::new("", "\n", 1 << 20).unwrap();
+    let first = candidate("a", "Alpha", Some("text.plain"), "A");
+    let second = candidate("b", "Beta", Some("text.html"), "B");
+    let mut session = PasteSession::begin(vec![first, second], vec![(at(0, 0), at(0, 0))], &[]).unwrap();
+    assert!(session.apply_active(&mut editor));
+    assert_eq!(editor.document().text(), "A");
+    assert!(session.cycle(&mut editor, 1));
+    assert_eq!(editor.document().text(), "B");
+    assert!(session.cycle(&mut editor, 1));
+    assert_eq!(editor.document().text(), "A");
+    let plain = default_text_edit("x");
+    let mut link = candidate("a", "a", Some("markdown.link"), "link");
+    link.yield_to.push(YieldTo { mime_type: None, kind: Some("text".into()) });
+    let image = candidate("b", "b", Some("image"), "img");
+    let titles: Vec<String> = sort_by_yield_to(vec![link, image, plain]).into_iter().map(|edit| edit.title).collect();
+    assert_eq!(titles, ["Insert Plain Text", "a", "b"]);
+    let dropped = default_drop_edits(&["/w/inner/a.md".into()], &["/w".into(), "/w/inner".into()]);
+    assert_eq!(dropped.len(), 2);
+    assert_eq!(dropped[0].insert_text, "a.md");
+    assert_eq!(dropped[1].insert_text, "/w/inner/a.md");
+    let mixed = default_drop_edits(&["/w/a.md".into(), "/elsewhere/b.md".into()], &["/w".into()]);
+    assert_eq!(mixed.len(), 1);
+    assert_eq!(mixed[0].insert_text, "/w/a.md /elsewhere/b.md");
+}

@@ -1,0 +1,46 @@
+use super::*;
+use crate::json_value::parse_strict;
+
+fn replaces_string_and_object_messages() {
+    let messages = parse_strict(r#"{"a":"Alpha","b":{"message":"Beta","comment":["x"]}}"#).unwrap();
+    let mut manifest = parse_strict(r#"{"displayName":"%a%","contributes":{"commands":[{"title":"%b%"},{"title":"%missing%"}]}}"#).unwrap();
+    replace_nls_placeholders(&mut manifest, messages.as_object().unwrap());
+    assert_eq!(manifest, parse_strict(r#"{"displayName":"Alpha","contributes":{"commands":[{"title":"Beta"},{"title":"%missing%"}]}}"#).unwrap());
+}
+
+fn skips_removed_builtins() {
+    let mut ids = Vec::new();
+    for name in ["copilot", "git", "vscode-api-tests"] {
+        if is_scanned_builtin_folder(name) {
+            let manifest = parse_strict(&format!(r#"{{"name":"{name}","publisher":"vscode"}}"#)).unwrap();
+            ids.push(scan_package(name, &manifest, None, true).unwrap().id);
+        }
+    }
+    assert_eq!(ids, vec!["vscode.git".to_string()]);
+}
+
+fn keeps_the_name_of_a_versioned_proposal() {
+    let manifest = parse_strict(r#"{"name":"a","publisher":"p","version":"1.2.3","engines":{"vscode":"^1.80.0"},"main":"./out/main","activationEvents":["onLanguage:git",1],"contributes":{"commands":[],"languages":[]},"enabledApiProposals":["chatProvider@4","activeComment"]}"#).unwrap();
+    let scanned = scan_package("/ext/a", &manifest, None, false).unwrap();
+    assert_eq!(scanned.id, "p.a");
+    assert_eq!(scanned.version, "1.2.3");
+    assert_eq!(scanned.engines_vscode, "^1.80.0");
+    assert_eq!(scanned.main.as_deref(), Some("./out/main"));
+    assert_eq!(scanned.activation_events, vec!["onLanguage:git".to_string()]);
+    assert_eq!(scanned.contributes_keys, vec!["commands".to_string(), "languages".to_string()]);
+    assert_eq!(scanned.has_code(), true);
+    assert_eq!(scanned.description["enabledApiProposals"], parse_strict(r#"["chatProvider","activeComment"]"#).unwrap());
+    assert_eq!(scanned.description["originalEnabledApiProposals"], parse_strict(r#"["chatProvider@4","activeComment"]"#).unwrap());
+    assert_eq!(scanned.description["identifier"]["value"], "p.a");
+    assert_eq!(scanned.description["identifier"]["_lower"], "p.a");
+    assert_eq!(scanned.description["isBuiltin"], false);
+    assert_eq!(file_uri("/ext/a")["path"], "/ext/a");
+    assert_eq!(file_uri("/ext/a")["scheme"], "file");
+    assert_eq!(extension_identifier("Vscode.Git")["_lower"], "vscode.git");
+}
+
+pub fn run() {
+    replaces_string_and_object_messages();
+    skips_removed_builtins();
+    keeps_the_name_of_a_versioned_proposal();
+}

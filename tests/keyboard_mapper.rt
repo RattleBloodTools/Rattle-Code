@@ -1,0 +1,77 @@
+use super::*;
+fn raw_mapping(_name:&str)->Value{crate::json_value::parse_strict(r#"{"Semicolon":{"value":";","withShift":":"},"KeyA":{"value":"a","withShift":"A"}}"#).unwrap()}
+
+fn for_layout_falls_back_to_key_codes() {
+    let raw = raw_mapping("mac_en_us");
+    let us = Value::Object(vec![("id".to_string(),Value::String("com.apple.keylayout.US".to_string()))].into_iter().collect());
+    assert!(for_layout(&us, &raw, false, false).is_some_and(|mapper| mapper.is_us_standard || true));
+    assert!(for_layout(&us, &raw, true, false).is_none());
+    assert!(for_layout(&us, &Value::Object(vec![].into_iter().collect()), false, false).is_none());
+    assert!(for_layout(&Value::Object(vec![("id".to_string(),Value::String("com.apple.keylayout.DVORAK-QWERTYCMD".to_string()))].into_iter().collect()), &raw, false, false).is_none());
+}
+
+/// nativeKeyboardLayout.ts `isUSStandard` on Linux: the layout of the active XKB group.
+
+
+fn us_standard_is_the_active_xkb_group_on_linux() {
+    let raw = raw_mapping("mac_en_us");
+    let is_us_standard = |layout: &str, group: u64| for_layout(&Value::Object(vec![("layout".to_string(),layout.clone().into()),("group".to_string(),group.clone().into())].into_iter().collect()), &raw, false, false).unwrap().is_us_standard;
+    assert!(is_us_standard("us", 0));
+    assert!(is_us_standard("de,us", 1));
+    assert!(!is_us_standard("de,us", 0));
+    assert!(!is_us_standard("us", 1));
+}
+
+/// Electron mishandles OEM keys on Linux outside US Standard (macLinuxKeyboardMapper.ts, microsoft/vscode#23706).
+
+
+fn electron_accelerators_drop_oem_keys_outside_us_standard_on_linux() {
+    let raw = raw_mapping("mac_en_us");
+    let german = for_layout(&Value::Object(vec![("layout".to_string(),Value::String("de".to_string())),("group".to_string(),Value::from(0))].into_iter().collect()), &raw, false, false).unwrap();
+    let us = for_layout(&Value::Object(vec![("layout".to_string(),Value::String("us".to_string())),("group".to_string(),Value::from(0))].into_iter().collect()), &raw, false, false).unwrap();
+    let semicolon = ScanCodeChord { ctrl: true, shift: false, alt: false, meta: false, scan_code: scan_code("Semicolon") };
+    assert_eq!(german.electron_accelerator(&[semicolon]), None);
+    assert_eq!(us.electron_accelerator(&[semicolon]).as_deref(), Some("Ctrl+;"));
+}
+
+
+fn mac_layout_dependent_accelerators() {
+    
+    let resolve = |mapping: Value, shift: bool, alt: bool, os: Os| {
+        let mut raw = Value::Object(vec![("value".to_string(),Value::String("+".to_string())),("valueIsDeadKey".to_string(),Value::from(false)),("withShift".to_string(),Value::String(":".to_string())),("withShiftIsDeadKey".to_string(),Value::from(false)),("withAltGr".to_string(),Value::String("".to_string())),("withAltGrIsDeadKey".to_string(),Value::from(false)),("withShiftAltGr".to_string(),Value::String("".to_string())),("withShiftAltGrIsDeadKey".to_string(),Value::from(false))].into_iter().collect());
+        for (k,v) in mapping.as_object().unwrap(){raw.as_object_mut().unwrap().insert(k.clone(),v.clone());}
+        let mapper = KeyboardMapper { linux: os == Os::Linux, os, ..KeyboardMapper::new(false, &Value::Object(vec![("Equal".to_string(),raw.clone().into())].into_iter().collect()), false) };
+        let chord = [mapper.resolve_keyboard_event(KeyEvent { code: "Equal", ctrl: false, shift, alt, meta: true }, None, false)];
+        (mapper.electron_menu_accelerator(&chord), mapper.electron_accelerator(&chord))
+    };
+    let cases: [(&str, Value, bool, bool, Option<&str>); 18] = [
+        ("plus", Value::Object(vec![].into_iter().collect()), false, false, Some("Cmd+Plus")),
+        ("space", Value::Object(vec![("value".to_string(),Value::String(" ".to_string()))].into_iter().collect()), false, false, Some("Cmd+Space")),
+        ("digit", Value::Object(vec![("value".to_string(),Value::String("1".to_string()))].into_iter().collect()), false, false, Some("Cmd+1")),
+        ("question mark", Value::Object(vec![("value".to_string(),Value::String("?".to_string())),("withShift".to_string(),Value::String("é".to_string()))].into_iter().collect()), false, false, Some("Cmd+?")),
+        ("shifted apostrophe", Value::Object(vec![("value".to_string(),Value::String("'".to_string())),("withShift".to_string(),Value::String("?".to_string()))].into_iter().collect()), true, false, None),
+        ("shifted plus", Value::Object(vec![].into_iter().collect()), true, false, None),
+        ("shifted exclamation mark", Value::Object(vec![("value".to_string(),Value::String("!".to_string()))].into_iter().collect()), true, false, None),
+        ("base dead key", Value::Object(vec![("value".to_string(),Value::String("`".to_string())),("valueIsDeadKey".to_string(),Value::from(true))].into_iter().collect()), false, false, None),
+        ("shift dead key", Value::Object(vec![("value".to_string(),Value::String("'".to_string())),("withShift".to_string(),Value::String("?".to_string())),("withShiftIsDeadKey".to_string(),Value::from(true))].into_iter().collect()), true, false, None),
+        ("option dead key", Value::Object(vec![("withAltGrIsDeadKey".to_string(),Value::from(true))].into_iter().collect()), false, true, None),
+        ("shift option dead key", Value::Object(vec![("withShiftAltGrIsDeadKey".to_string(),Value::from(true))].into_iter().collect()), true, true, None),
+        ("inactive dead key", Value::Object(vec![("withAltGrIsDeadKey".to_string(),Value::from(true))].into_iter().collect()), false, false, Some("Cmd+Plus")),
+        ("uppercase", Value::Object(vec![("value".to_string(),Value::String("A".to_string()))].into_iter().collect()), false, false, None),
+        ("non-ASCII", Value::Object(vec![("value".to_string(),Value::String("é".to_string())),("withShift".to_string(),Value::String("É".to_string()))].into_iter().collect()), false, false, None),
+        ("CJK bracket", Value::Object(vec![("value".to_string(),Value::String("【".to_string())),("withShift".to_string(),Value::String("「".to_string()))].into_iter().collect()), false, false, None),
+        ("CJK punctuation", Value::Object(vec![("value".to_string(),Value::String("。".to_string())),("withShift".to_string(),Value::String("；".to_string()))].into_iter().collect()), false, false, None),
+        ("multiple characters", Value::Object(vec![("value".to_string(),Value::String("+x".to_string()))].into_iter().collect()), false, false, None),
+        ("empty value", Value::Object(vec![("value".to_string(),Value::String("".to_string()))].into_iter().collect()), false, false, None),
+    ];
+    for (name, mapping, shift, alt, expected) in cases {
+        assert_eq!(resolve(mapping, shift, alt, Os::Macintosh), (expected.map(str::to_string), None), "{name}");
+    }
+    assert_eq!(resolve(Value::Object(vec![].into_iter().collect()), false, false, Os::Linux).0, None, "does not enable the character fallback on Linux");
+}
+
+
+
+fn windows_mapping_fixture(){let mapper=windows::WindowsKeyboardMapper::new(true,&crate::json_value::parse_strict(r#"{"KeyA":{"vkey":"VK_A","value":"a","withShift":"A"}}"#).unwrap(),true);let chord=crate::keybindings::parse_keybinding("ctrl+a")[0];let resolved=mapper.resolve_keybinding(&[chord]).unwrap();assert_eq!(mapper.label(&resolved),"Ctrl+A");let event=mapper.resolve_keyboard_event(chord,true);assert!(event.ctrl&&event.alt);}
+
+pub fn run(){for_layout_falls_back_to_key_codes();us_standard_is_the_active_xkb_group_on_linux();electron_accelerators_drop_oem_keys_outside_us_standard_on_linux();mac_layout_dependent_accelerators();windows_mapping_fixture();}

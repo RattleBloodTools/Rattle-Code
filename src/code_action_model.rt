@@ -1,0 +1,416 @@
+//! codeAction.ts filter, sort, groups and the apply plan, without the light bulb widget or the extension host.
+use crate::editor_coords::{Position, char_column};
+use crate::json_value::{Map, Value};
+
+pub const INVOKE: u64 = 1;
+pub const AUTO: u64 = 2;
+pub const QUICK_FIX: &str = "quickfix";
+pub const SOURCE: &str = "source";
+pub const NONE_KIND: &str = "@@none@@";
+pub const APPLY_FIX_ALL_COMMAND_ID: &str = "_typescript.applyFixAllCodeAction";
+pub const AUTO_TRIGGER_DELAY_MS: u64 = 250;
+pub const MANUAL_TO_AUTO_DELAY_MS: u64 = 500;
+const SOURCE_FIX_ALL: &str = "source.fixAll";
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Source {
+    Default,
+    QuickFix,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AutoApply {
+    IfSingle,
+    First,
+    Never,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SaveReason {
+    Auto,
+    Explicit,
+    FocusChange,
+    WindowChange,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Filter {
+    pub include: Option<String>,
+    pub excludes: Vec<String>,
+    pub include_source_actions: bool,
+    pub only_preferred: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CodeAction {
+    pub title: String,
+    pub kind: Option<String>,
+    pub is_preferred: bool,
+    pub is_ai: bool,
+    pub disabled: Option<String>,
+    pub diagnostics: usize,
+    pub edits: Vec<(Position, Position, String)>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ActionSet {
+    pub all: Vec<CodeAction>,
+    pub valid: Vec<CodeAction>,
+    pub documentation: Vec<String>,
+    pub has_auto_fix: bool,
+    pub has_ai_fix: bool,
+    pub all_ai_fixes: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ActionGroup {
+    pub kind: &'static str,
+    pub title: &'static str,
+    pub icon: Option<&'static str>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MenuEntry {
+    pub header: bool,
+    pub title: String,
+    pub action: Option<usize>,
+    pub disabled: bool,
+    pub icon: Option<&'static str>,
+}
+
+pub fn groups() -> [ActionGroup; 8] {
+    [
+        ActionGroup { kind: QUICK_FIX, title: "Quick Fix", icon: None },
+        ActionGroup { kind: "refactor.extract", title: "Extract", icon: Some("wrench") },
+        ActionGroup { kind: "refactor.inline", title: "Inline", icon: Some("wrench") },
+        ActionGroup { kind: "refactor.rewrite", title: "Rewrite", icon: Some("wrench") },
+        ActionGroup { kind: "refactor.move", title: "Move", icon: Some("wrench") },
+        ActionGroup { kind: "refactor.surround", title: "Surround With", icon: Some("surround-with") },
+        ActionGroup { kind: SOURCE, title: "Source Action", icon: Some("symbol-file") },
+        ActionGroup { kind: "", title: "More Actions...", icon: None },
+    ]
+}
+
+pub fn contains(kind: &str, other: &str) -> bool {
+    kind == other || kind.is_empty() || other.strip_prefix(kind).is_some_and(|rest| rest.starts_with('.'))
+}
+
+pub fn intersects(a: &str, b: &str) -> bool {
+    contains(a, b) || contains(b, a)
+}
+
+pub fn provided_kinds(metadata: &Value) -> Vec<String> {
+    metadata["providedKinds"].as_array().into_iter().flatten().filter_map(Value::as_str).map(str::to_owned).collect()
+}
+
+pub fn excludes_action(kind: &str, exclude: &str, include: Option<&str>) -> bool {
+    contains(exclude, kind) && !include.is_some_and(|include| contains(exclude, include))
+}
+
+pub fn may_include_kind(filter: &Filter, kind: &str) -> bool {
+    if filter.include.as_deref().is_some_and(|include| !intersects(include, kind)) {
+        return false;
+    }
+    if filter.excludes.iter().any(|exclude| excludes_action(kind, exclude, filter.include.as_deref())) {
+        return false;
+    }
+    filter.include_source_actions || !contains(SOURCE, kind)
+}
+
+pub fn filters_action(filter: &Filter, action: &CodeAction) -> bool {
+    let kind = action.kind.as_deref();
+    if let Some(include) = &filter.include
+        && !kind.is_some_and(|kind| contains(include, kind))
+    {
+        return false;
+    }
+    if let Some(kind) = kind {
+        if filter.excludes.iter().any(|exclude| excludes_action(kind, exclude, filter.include.as_deref())) {
+            return false;
+        }
+        if !filter.include_source_actions && contains(SOURCE, kind) {
+            return false;
+        }
+    }
+    !filter.only_preferred || action.is_preferred
+}
+
+pub fn sort_actions(mut all: Vec<CodeAction>) -> Vec<CodeAction> {
+    all.sort_by(|a, b| {
+        a.is_ai.cmp(&b.is_ai).then_with(|| match (a.diagnostics > 0, b.diagnostics > 0) {
+            (true, false) => std::cmp::Ordering::Less,
+            (false, true) => std::cmp::Ordering::Greater,
+            _ => b.is_preferred.cmp(&a.is_preferred),
+        })
+    });
+    all
+}
+
+impl ActionSet {
+    pub fn new(all: Vec<CodeAction>, documentation: Vec<String>) -> Self {
+        let all = sort_actions(all);
+        let valid: Vec<CodeAction> = all.iter().filter(|action| action.disabled.is_none()).cloned().collect();
+        let has_auto_fix = valid.iter().any(|action| action.kind.as_deref().is_some_and(|kind| contains(QUICK_FIX, kind)) && action.is_preferred);
+        let has_ai_fix = valid.iter().any(|action| action.is_ai);
+        let all_ai_fixes = valid.iter().all(|action| action.is_ai);
+        ActionSet { all, valid, documentation, has_auto_fix, has_ai_fix, all_ai_fixes }
+    }
+}
+
+pub fn command_args(arg: Option<&Value>, default_kind: &str, default_apply: AutoApply) -> (String, AutoApply, bool) {
+    let Some(arg) = arg.filter(|arg| arg.is_object()) else { return (default_kind.to_owned(), default_apply, false) };
+    let kind = arg["kind"].as_str().unwrap_or(default_kind).to_owned();
+    let apply = match arg["apply"].as_str().map(|text| text.to_lowercase()).as_deref() {
+        Some("first") => AutoApply::First,
+        Some("never") => AutoApply::Never,
+        Some("ifsingle") => AutoApply::IfSingle,
+        _ => default_apply,
+    };
+    (kind, apply, arg["preferred"].as_bool().unwrap_or(false))
+}
+
+pub fn none_message(kind: Option<&str>, preferred: bool, what: &str) -> String {
+    match (what, preferred, kind) {
+        ("code actions", true, Some(kind)) => format!("No preferred code actions for '{kind}' available"),
+        ("code actions", true, None) => "No preferred code actions available".to_owned(),
+        ("code actions", false, Some(kind)) => format!("No code actions for '{kind}' available"),
+        ("code actions", false, None) => "No code actions available".to_owned(),
+        ("refactorings", true, Some(kind)) => format!("No preferred refactorings for '{kind}' available"),
+        ("refactorings", true, None) => "No preferred refactorings available".to_owned(),
+        ("refactorings", false, Some(kind)) => format!("No refactorings for '{kind}' available"),
+        ("refactorings", false, None) => "No refactorings available".to_owned(),
+        ("source actions", true, Some(kind)) => format!("No preferred source actions for '{kind}' available"),
+        ("source actions", true, None) => "No preferred source actions available".to_owned(),
+        ("source actions", false, Some(kind)) => format!("No source actions for '{kind}' available"),
+        ("source actions", false, None) => "No source actions available".to_owned(),
+        (what, preferred, kind) => format!("{what} preferred={preferred} kind={}", kind.unwrap_or("")),
+    }
+}
+
+pub fn compute_indent_level(text: &str, tab_size: usize) -> isize {
+    let mut indent = 0usize;
+    for character in text.chars() {
+        match character {
+            ' ' => indent += 1,
+            '\t' => indent = indent - indent % tab_size.max(1) + tab_size.max(1),
+            _ => return indent as isize,
+        }
+    }
+    -1
+}
+
+pub fn keybinding_for_action(bindings: &[(String, bool, String)], kind: Option<&str>, is_preferred: bool) -> Option<String> {
+    let kind = kind?;
+    let mut best: Option<&(String, bool, String)> = None;
+    for binding in bindings.iter().rev() {
+        if !contains(&binding.0, kind) || binding.1 && !is_preferred {
+            continue;
+        }
+        best = match best {
+            None => Some(binding),
+            Some(current) if contains(&current.0, &binding.0) => Some(binding),
+            Some(current) => Some(current),
+        };
+    }
+    best.map(|binding| binding.2.clone())
+}
+
+pub fn valid_action_to_apply(auto_apply: Option<AutoApply>, set: &ActionSet) -> Option<CodeAction> {
+    match auto_apply {
+        Some(AutoApply::First) => set.valid.first().cloned(),
+        Some(AutoApply::IfSingle) if set.valid.len() == 1 => Some(set.valid[0].clone()),
+        _ => None,
+    }
+}
+
+pub fn invalid_action_that_would_have_been_applied(auto_apply: Option<AutoApply>, set: &ActionSet) -> Option<String> {
+    let would_apply = match auto_apply {
+        Some(AutoApply::First) => set.valid.is_empty(),
+        Some(AutoApply::IfSingle) => set.all.len() == 1,
+        _ => false,
+    };
+    if set.all.is_empty() || !would_apply {
+        return None;
+    }
+    set.all.iter().find_map(|action| action.disabled.clone())
+}
+
+pub fn selection_kept(trigger_kind: u64, lightbulb: &str, empty: bool, line: &str, column: usize) -> bool {
+    if trigger_kind == INVOKE {
+        return true;
+    }
+    if lightbulb == "off" {
+        return false;
+    }
+    if lightbulb != "onCode" || !empty {
+        return true;
+    }
+    let chars: Vec<char> = line.chars().collect();
+    let enclosed = match chars.len() {
+        0 => true,
+        _ if column == 0 => chars[0].is_whitespace(),
+        length if column == length => chars[length - 1].is_whitespace(),
+        _ => chars[column - 1].is_whitespace() && chars[column].is_whitespace(),
+    };
+    !enclosed
+}
+
+pub fn documentation_from_provider(entries: &[(&str, &str)], action_kinds: &[Option<&str>], only: Option<&str>) -> Option<String> {
+    if let Some(only) = only {
+        let mut best: Option<(&str, &str)> = None;
+        for &(kind, command) in entries {
+            if contains(kind, only) && best.is_none_or(|best: (&str, &str)| contains(best.0, kind)) {
+                best = Some((kind, command));
+            }
+        }
+        if let Some((_, command)) = best {
+            return Some(command.to_owned());
+        }
+    }
+    for kind in action_kinds {
+        let Some(action_kind) = kind else { continue };
+        if let Some((_, command)) = entries.iter().find(|(entry_kind, _)| contains(entry_kind, action_kind)) {
+            return Some((*command).to_owned());
+        }
+    }
+    None
+}
+
+pub fn menu_items(actions: &[CodeAction], show_headers: bool) -> Vec<MenuEntry> {
+    if !show_headers {
+        return actions.iter().enumerate().map(|(index, action)| MenuEntry {
+            header: false,
+            title: action.disabled.clone().unwrap_or_else(|| action.title.clone()),
+            action: Some(index),
+            disabled: action.disabled.is_some(),
+            icon: if action.is_ai { Some("sparkle") } else { None },
+        }).collect();
+    }
+    let known = groups();
+    let mut buckets: Vec<Vec<usize>> = vec![Vec::new(); known.len()];
+    for (index, action) in actions.iter().enumerate() {
+        let kind = action.kind.as_deref().unwrap_or(NONE_KIND);
+        if let Some(group) = known.iter().position(|group| contains(group.kind, kind)) {
+            buckets[group].push(index);
+        }
+    }
+    let mut items = Vec::new();
+    for (group, entries) in known.iter().zip(buckets) {
+        if entries.is_empty() {
+            continue;
+        }
+        items.push(MenuEntry { header: true, title: group.title.to_owned(), action: None, disabled: false, icon: None });
+        for index in entries {
+            let action = &actions[index];
+            items.push(MenuEntry {
+                header: false,
+                title: action.title.clone(),
+                action: Some(index),
+                disabled: action.disabled.is_some(),
+                icon: if action.is_ai { Some("sparkle") } else { group.icon },
+            });
+        }
+    }
+    items
+}
+
+pub fn already_have_quickfix(valid: &[CodeAction]) -> bool {
+    valid.iter().any(|action| action.kind.as_deref().is_some_and(|kind| contains(QUICK_FIX, kind)) && !action.is_ai)
+}
+
+pub fn sort_nearby(mut current: Vec<CodeAction>) -> Vec<CodeAction> {
+    let mut seen = Vec::new();
+    current.retain(|action| {
+        if seen.iter().any(|title: &String| title == &action.title) {
+            return false;
+        }
+        seen.push(action.title.clone());
+        true
+    });
+    current.sort_by(|a, b| b.is_preferred.cmp(&a.is_preferred).then(a.is_ai.cmp(&b.is_ai)));
+    current
+}
+
+pub fn mark_fix_all(action: &mut CodeAction, command_arguments: &[String], related: usize) {
+    if command_arguments.iter().any(|argument| argument.contains(APPLY_FIX_ALL_COMMAND_ID)) {
+        action.diagnostics = related;
+    }
+}
+
+pub fn apply_plan(actions: &[CodeAction]) -> Vec<(Position, Position, String)> {
+    actions.iter().filter(|action| action.disabled.is_none()).flat_map(|action| action.edits.clone()).collect()
+}
+
+pub fn lightbulb_icon(set: &ActionSet) -> (&'static str, &'static str, bool) {
+    let auto_run = set.all_ai_fixes && set.valid.len() == 1;
+    let (icon, color) = if set.all_ai_fixes {
+        ("sparkle-filled", "editorLightBulbAi.foreground")
+    } else if set.has_auto_fix {
+        ("lightbulb-autofix", "editorLightBulbAutoFix.foreground")
+    } else if set.has_ai_fix {
+        ("lightbulb-sparkle", "editorLightBulb.foreground")
+    } else {
+        ("lightbulb", "editorLightBulb.foreground")
+    };
+    (icon, color, auto_run)
+}
+
+pub fn highlight_columns(line_index: usize, line: &str, ranges: &[(usize, usize, usize, usize)], diagnostics: &[(usize, usize, usize, usize)]) -> Vec<(usize, usize)> {
+    let chosen = match (!ranges.is_empty(), !diagnostics.is_empty()) {
+        (true, true) if diagnostics.len() > 1 => diagnostics,
+        (true, _) => ranges,
+        (false, true) => diagnostics,
+        (false, false) => return Vec::new(),
+    };
+    let mut columns = Vec::new();
+    for (start_line, start_column, end_line, end_column) in chosen {
+        let start_line = start_line.saturating_sub(1);
+        let end_line = end_line.saturating_sub(1);
+        if line_index < start_line || line_index > end_line {
+            continue;
+        }
+        let from = if line_index == start_line { char_column(line, start_column.saturating_sub(1)) } else { 0 };
+        let to = if line_index == end_line { char_column(line, end_column.saturating_sub(1)) } else { line.chars().count() };
+        columns.push((from, to));
+    }
+    columns
+}
+
+pub fn manual_replaces_auto_after(manual_at_ms: u64, now_ms: u64) -> bool {
+    now_ms.saturating_sub(manual_at_ms) >= MANUAL_TO_AUTO_DELAY_MS
+}
+
+pub fn auto_trigger_ready(changed_at_ms: u64, now_ms: u64) -> bool {
+    now_ms.saturating_sub(changed_at_ms) >= AUTO_TRIGGER_DELAY_MS
+}
+
+fn setting_on(value: &Value) -> bool {
+    value.as_bool() != Some(false) && !value.is_null() && value.as_str() != Some("") && value.as_str() != Some("never")
+}
+
+fn excluded_actions(setting: &Map) -> Vec<String> {
+    setting.iter().filter(|(_, value)| value.as_str() == Some("never") || value.as_bool() == Some(false)).map(|(kind, _)| kind.clone()).collect()
+}
+
+pub fn on_save_kinds(setting: &Value, reason: SaveReason) -> (Vec<String>, Vec<String>) {
+    if reason == SaveReason::Auto {
+        return (Vec::new(), Vec::new());
+    }
+    let explicit = reason == SaveReason::Explicit;
+    let (items, excludes): (Vec<String>, Vec<String>) = match setting {
+        Value::Array(items) if explicit => (items.iter().filter_map(Value::as_str).map(str::to_owned).collect(), Vec::new()),
+        Value::Object(map) => (map.iter().filter(|(_, value)| setting_on(value)).map(|(kind, _)| kind.clone()).collect(), excluded_actions(map)),
+        _ => return (Vec::new(), Vec::new()),
+    };
+    let mut kinds: Vec<String> = items.iter().filter(|kind| items.iter().all(|other| other == *kind || !contains(other, kind))).cloned().collect();
+    if let Value::Object(map) = setting {
+        kinds.sort_by_key(|kind| !contains(SOURCE_FIX_ALL, kind));
+        kinds.retain(|kind| map.get(kind).and_then(Value::as_str) == Some("always") || (explicit && (map.get(kind).and_then(Value::as_str) == Some("explicit") || map.get(kind).and_then(Value::as_bool) == Some(true))));
+    }
+    (kinds, excludes)
+}
+
+pub fn focus_change_source_kinds(setting: &Value) -> Vec<String> {
+    let Value::Object(map) = setting else { return Vec::new() };
+    map.iter().filter(|(kind, value)| value.as_str() == Some("always") && contains(SOURCE, kind)).map(|(kind, _)| kind.clone()).collect()
+}

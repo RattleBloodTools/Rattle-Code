@@ -1,0 +1,134 @@
+use super::*;
+
+fn the_unc_settings_are_registered_only_on_windows_and_restrict_by_default() {
+    let registry = Registry::with_extensions(&[]);
+    assert_eq!(registry.properties.contains_key("security.allowedUNCHosts"), false);
+    assert_eq!(windows_settings()["security.restrictUNCAccess"]["default"], crate::json_value::Value::from((true).clone()));
+    assert_eq!(windows_settings()["security.allowedUNCHosts"]["default"], crate::json_value::Value::Array(vec![]));
+}
+
+fn the_folding_range_provider_setting_lists_the_extensions_with_code() {
+    let css = crate::json_value::Value::Object(vec![("name".to_owned(), crate::json_value::Value::from(("css-language-features").clone())), ("displayName".to_owned(), crate::json_value::Value::from(("CSS").clone())), ("description".to_owned(), crate::json_value::Value::from(("css").clone())), ("main".to_owned(), crate::json_value::Value::from(("a").clone())), ("categories".to_owned(), crate::json_value::Value::Array(vec![crate::json_value::Value::from(("Programming Languages").clone())]))].into_iter().collect());
+    let git = crate::json_value::Value::Object(vec![("name".to_owned(), crate::json_value::Value::from(("git").clone())), ("displayName".to_owned(), crate::json_value::Value::from(("Git").clone())), ("description".to_owned(), crate::json_value::Value::from(("git").clone())), ("main".to_owned(), crate::json_value::Value::from(("b").clone()))].into_iter().collect());
+    let theme = crate::json_value::Value::Object(vec![("name".to_owned(), crate::json_value::Value::from(("theme-abyss").clone())), ("displayName".to_owned(), crate::json_value::Value::from(("Abyss").clone()))].into_iter().collect());
+    let html = crate::json_value::Value::Object(vec![("name".to_owned(), crate::json_value::Value::from(("html-language-features").clone())), ("displayName".to_owned(), crate::json_value::Value::from(("HTML").clone())), ("browser".to_owned(), crate::json_value::Value::from(("c").clone())), ("categories".to_owned(), crate::json_value::Value::Array(vec![crate::json_value::Value::from(("Programming Languages").clone())]))].into_iter().collect());
+    let registry = Registry::with_extensions(&[("vscode.git", &git), ("vscode.theme-abyss", &theme), ("vscode.html-language-features", &html), ("vscode.css-language-features", &css)]);
+    let schema = &registry.properties["editor.defaultFoldingRangeProvider"].schema;
+    assert_eq!(schema["enum"], crate::json_value::Value::Array(vec![crate::json_value::Value::Null, crate::json_value::Value::from(("vscode.css-language-features").clone()), crate::json_value::Value::from(("vscode.html-language-features").clone()), crate::json_value::Value::from(("vscode.git").clone())]));
+    assert_eq!(schema["enumItemLabels"], crate::json_value::Value::Array(vec![crate::json_value::Value::from(("All").clone()), crate::json_value::Value::from(("CSS").clone()), crate::json_value::Value::from(("HTML").clone()), crate::json_value::Value::from(("Git").clone())]));
+    assert_eq!(schema["markdownEnumDescriptions"], crate::json_value::Value::Array(vec![crate::json_value::Value::from(("All active folding range providers").clone()), crate::json_value::Value::from(("css").clone()), crate::json_value::Value::from(("").clone()), crate::json_value::Value::from(("git").clone())]));
+}
+
+fn the_default_formatter_setting_lists_registered_formatters_first() {
+    let css = crate::json_value::Value::Object(vec![("name".to_owned(), crate::json_value::Value::from(("css-language-features").clone())), ("displayName".to_owned(), crate::json_value::Value::from(("CSS").clone())), ("description".to_owned(), crate::json_value::Value::from(("css").clone())), ("main".to_owned(), crate::json_value::Value::from(("a").clone())), ("categories".to_owned(), crate::json_value::Value::Array(vec![crate::json_value::Value::from(("Programming Languages").clone())]))].into_iter().collect());
+    let git = crate::json_value::Value::Object(vec![("name".to_owned(), crate::json_value::Value::from(("git").clone())), ("displayName".to_owned(), crate::json_value::Value::from(("Git").clone())), ("description".to_owned(), crate::json_value::Value::from(("git").clone())), ("main".to_owned(), crate::json_value::Value::from(("b").clone()))].into_iter().collect());
+    let prettier = crate::json_value::Value::Object(vec![("name".to_owned(), crate::json_value::Value::from(("prettier").clone())), ("displayName".to_owned(), crate::json_value::Value::from(("Prettier").clone())), ("main".to_owned(), crate::json_value::Value::from(("c").clone())), ("categories".to_owned(), crate::json_value::Value::Array(vec![crate::json_value::Value::from(("Formatters").clone())]))].into_iter().collect());
+    let ts = crate::json_value::Value::Object(vec![("name".to_owned(), crate::json_value::Value::from(("typescript-language-features").clone())), ("displayName".to_owned(), crate::json_value::Value::from(("TS").clone())), ("main".to_owned(), crate::json_value::Value::from(("d").clone()))].into_iter().collect());
+    let extensions: [(&str, &Value); 4] = [("vscode.git", &git), ("vscode.css-language-features", &css), ("esbenp.prettier", &prettier), ("vscode.typescript-language-features", &ts)];
+    let mut registry = Registry::with_extensions(&extensions);
+    registry.list_default_formatters(&extensions, &["VSCODE.typescript-language-features".into()]);
+    let schema = &registry.properties["editor.defaultFormatter"].schema;
+    assert_eq!(schema["enum"], crate::json_value::Value::Array(vec![crate::json_value::Value::Null, crate::json_value::Value::from(("vscode.typescript-language-features").clone()), crate::json_value::Value::from(("vscode.css-language-features").clone()), crate::json_value::Value::from(("esbenp.prettier").clone()), crate::json_value::Value::from(("vscode.git").clone())]));
+    assert_eq!(schema["enumItemLabels"], crate::json_value::Value::Array(vec![crate::json_value::Value::from(("None").clone()), crate::json_value::Value::from(("TS").clone()), crate::json_value::Value::from(("CSS").clone()), crate::json_value::Value::from(("Prettier").clone()), crate::json_value::Value::from(("Git").clone())]));
+}
+
+fn code_actions_on_save_gets_a_property_per_provided_source_kind() {
+    let mut registry = Registry::core();
+    registry.list_code_actions_on_save(&["source.organizeImports"]);
+    let editor = &registry.properties["editor.codeActionsOnSave"].schema["properties"]["source.organizeImports"];
+    assert_eq!((editor["default"].as_str(), editor["enum"][0].as_str()), (Some("explicit"), Some("always")));
+    assert_eq!(editor["description"], "Controls whether 'source.organizeImports' actions should be run on file save.");
+    assert_eq!(registry.properties["notebook.codeActionsOnSave"].schema["properties"]["source.organizeImports"]["enum"], crate::json_value::Value::Array(vec![crate::json_value::Value::from(("explicit").clone()), crate::json_value::Value::from(("never").clone()), crate::json_value::Value::from((true).clone()), crate::json_value::Value::from((false).clone())]));
+}
+
+fn registry(properties: Value, defaults: &[Value]) -> Registry {
+    let mut registry = Registry::default();
+    registry.register_configuration("test", &crate::json_value::Value::Object(vec![("contributes".to_owned(), crate::json_value::Value::Object(vec![("configuration".to_owned(), crate::json_value::Value::Object(vec![("id".to_owned(), crate::json_value::Value::from(("_test_default").clone())), ("type".to_owned(), crate::json_value::Value::from(("object").clone())), ("properties".to_owned(), crate::json_value::Value::from((properties).clone()))].into_iter().collect()))].into_iter().collect()))].into_iter().collect()));
+    for (index, overrides) in defaults.iter().enumerate() {
+        registry.register_configuration_defaults(&format!("defaults{index}"), &crate::json_value::Value::Object(vec![("contributes".to_owned(), crate::json_value::Value::Object(vec![("configurationDefaults".to_owned(), crate::json_value::Value::from((overrides).clone()))].into_iter().collect()))].into_iter().collect()));
+    }
+    registry.finish();
+    registry
+}
+
+fn configuration_override() {
+    let registry = registry(crate::json_value::Value::Object(vec![("config".to_owned(), crate::json_value::Value::Object(vec![("type".to_owned(), crate::json_value::Value::from(("object").clone()))].into_iter().collect()))].into_iter().collect()), &[crate::json_value::Value::Object(vec![("config".to_owned(), crate::json_value::Value::Object(vec![("a".to_owned(), crate::json_value::Value::from((1).clone())), ("b".to_owned(), crate::json_value::Value::from((2).clone()))].into_iter().collect()))].into_iter().collect()), crate::json_value::Value::Object(vec![("[lang]".to_owned(), crate::json_value::Value::Object(vec![("a".to_owned(), crate::json_value::Value::from((2).clone())), ("c".to_owned(), crate::json_value::Value::from((3).clone()))].into_iter().collect()))].into_iter().collect())]);
+    assert_eq!(registry.property("config").unwrap().default, crate::json_value::Value::Object(vec![("a".to_owned(), crate::json_value::Value::from((1).clone())), ("b".to_owned(), crate::json_value::Value::from((2).clone()))].into_iter().collect()));
+    assert_eq!(registry.property("[lang]").unwrap().default, crate::json_value::Value::Object(vec![("a".to_owned(), crate::json_value::Value::from((2).clone())), ("c".to_owned(), crate::json_value::Value::from((3).clone()))].into_iter().collect()));
+}
+
+fn override_defaults_cannot_override_a_disallowed_default() {
+    let properties = crate::json_value::Value::Object(vec![("config.preventDefaultValueOverride".to_owned(), crate::json_value::Value::Object(vec![("type".to_owned(), crate::json_value::Value::from(("object").clone())), ("default".to_owned(), crate::json_value::Value::Object(vec![("a".to_owned(), crate::json_value::Value::from((0).clone()))].into_iter().collect())), ("disallowConfigurationDefault".to_owned(), crate::json_value::Value::from((true).clone()))].into_iter().collect()))].into_iter().collect());
+    let registry = registry(properties, &[crate::json_value::Value::Object(vec![("config.preventDefaultValueOverride".to_owned(), crate::json_value::Value::Object(vec![("a".to_owned(), crate::json_value::Value::from((1).clone())), ("b".to_owned(), crate::json_value::Value::from((2).clone()))].into_iter().collect()))].into_iter().collect())]);
+    assert_eq!(registry.property("config.preventDefaultValueOverride").unwrap().default, crate::json_value::Value::Object(vec![("a".to_owned(), crate::json_value::Value::from((0).clone()))].into_iter().collect()));
+}
+
+fn override_defaults_merge() {
+    let languages = registry(crate::json_value::Value::Object(crate::json_value::Map::new()), &[crate::json_value::Value::Object(vec![("[lang]".to_owned(), crate::json_value::Value::Object(vec![("a".to_owned(), crate::json_value::Value::from((1).clone())), ("b".to_owned(), crate::json_value::Value::from((2).clone()))].into_iter().collect()))].into_iter().collect()), crate::json_value::Value::Object(vec![("[lang]".to_owned(), crate::json_value::Value::Object(vec![("a".to_owned(), crate::json_value::Value::from((2).clone())), ("c".to_owned(), crate::json_value::Value::from((3).clone()))].into_iter().collect()))].into_iter().collect())]);
+    assert_eq!(languages.property("[lang]").unwrap().default, crate::json_value::Value::Object(vec![("a".to_owned(), crate::json_value::Value::from((2).clone())), ("b".to_owned(), crate::json_value::Value::from((2).clone())), ("c".to_owned(), crate::json_value::Value::from((3).clone()))].into_iter().collect()));
+    let registry = registry(crate::json_value::Value::Object(vec![("config".to_owned(), crate::json_value::Value::Object(vec![("type".to_owned(), crate::json_value::Value::from(("object").clone()))].into_iter().collect()))].into_iter().collect()), &[crate::json_value::Value::Object(vec![("config".to_owned(), crate::json_value::Value::Object(vec![("a".to_owned(), crate::json_value::Value::from((1).clone())), ("b".to_owned(), crate::json_value::Value::from((2).clone()))].into_iter().collect()))].into_iter().collect()), crate::json_value::Value::Object(vec![("config".to_owned(), crate::json_value::Value::Object(vec![("a".to_owned(), crate::json_value::Value::from((2).clone())), ("c".to_owned(), crate::json_value::Value::from((3).clone()))].into_iter().collect()))].into_iter().collect())]);
+    assert_eq!(registry.property("config").unwrap().default, crate::json_value::Value::Object(vec![("a".to_owned(), crate::json_value::Value::from((2).clone())), ("b".to_owned(), crate::json_value::Value::from((2).clone())), ("c".to_owned(), crate::json_value::Value::from((3).clone()))].into_iter().collect()));
+}
+
+fn contributed_defaults_respect_scope() {
+    let properties = crate::json_value::Value::Object(vec![("app".to_owned(), crate::json_value::Value::Object(vec![("type".to_owned(), crate::json_value::Value::from(("string").clone())), ("default".to_owned(), crate::json_value::Value::from(("a").clone())), ("scope".to_owned(), crate::json_value::Value::from(("application").clone()))].into_iter().collect())), ("win".to_owned(), crate::json_value::Value::Object(vec![("type".to_owned(), crate::json_value::Value::from(("string").clone())), ("default".to_owned(), crate::json_value::Value::from(("a").clone()))].into_iter().collect()))].into_iter().collect());
+    let registry = registry(properties, &[crate::json_value::Value::Object(vec![("app".to_owned(), crate::json_value::Value::from(("b").clone())), ("win".to_owned(), crate::json_value::Value::from(("b").clone()))].into_iter().collect())]);
+    assert_eq!((&registry.property("app").unwrap().default, &registry.property("win").unwrap().default), (&crate::json_value::Value::from(("a").clone()), &crate::json_value::Value::from(("b").clone())));
+}
+
+fn default_model_matches_set_value_in_registration_order() {
+    let mut registry = Registry::default();
+    registry.register_core_properties(&crate::json_value::Value::Object(vec![("z".to_owned(), crate::json_value::Value::Object(vec![("default".to_owned(), crate::json_value::Value::from((1).clone()))].into_iter().collect())), ("z.child".to_owned(), crate::json_value::Value::Object(vec![("default".to_owned(), crate::json_value::Value::from((2).clone()))].into_iter().collect())), ("editor.tabSize".to_owned(), crate::json_value::Value::Object(vec![("default".to_owned(), crate::json_value::Value::from((4).clone()))].into_iter().collect())), ("[rust][js]".to_owned(), crate::json_value::Value::Object(vec![("default".to_owned(), crate::json_value::Value::Object(vec![("editor.tabSize".to_owned(), crate::json_value::Value::from((2).clone()))].into_iter().collect()))].into_iter().collect())), ("[rust]".to_owned(), crate::json_value::Value::Object(vec![("default".to_owned(), crate::json_value::Value::Object(vec![("editor.tabSize".to_owned(), crate::json_value::Value::from((3).clone()))].into_iter().collect()))].into_iter().collect()))].into_iter().collect()));
+    registry.register_core_properties(&crate::json_value::Value::Object(vec![("z".to_owned(), crate::json_value::Value::Object(vec![("default".to_owned(), crate::json_value::Value::from((5).clone()))].into_iter().collect()))].into_iter().collect()));
+    registry.finish();
+    let mut reference = ConfigurationModel::default();
+    for key in registry.keys() {
+        reference.set_value(key, registry.properties[key].default.clone());
+    }
+    let model = registry.default_model();
+    assert_eq!(model.to_json().to_string(), reference.to_json().to_string());
+    assert_eq!(model.get_value(Some("z")), Some(crate::json_value::Value::from((5).clone())));
+    assert_eq!(model.get_value(Some("z.child")), None);
+    assert_eq!(model.get_override_value(Some("editor.tabSize"), "rust"), Some(crate::json_value::Value::from((3).clone())));
+}
+
+/// configurations.test.ts `DefaultConfiguration` cases without events: the port builds the registry once per
+/// extension set (`with_extensions`), so the initialize, update and deregister cases have no counterpart.
+fn default_configuration_cases() {
+    let model = registry(crate::json_value::Value::Object(vec![("a".to_owned(), crate::json_value::Value::Object(vec![("type".to_owned(), crate::json_value::Value::from(("boolean").clone())), ("default".to_owned(), crate::json_value::Value::from((false).clone()))].into_iter().collect()))].into_iter().collect()), &[]).default_model();
+    assert_eq!(model.get_value(Some("a")), Some(crate::json_value::Value::from((false).clone())), "registering a property");
+
+    let model = registry(crate::json_value::Value::Object(vec![("a.b".to_owned(), crate::json_value::Value::Object(vec![("type".to_owned(), crate::json_value::Value::from(("object").clone())), ("default".to_owned(), crate::json_value::Value::Object(crate::json_value::Map::new()))].into_iter().collect())), ("a.b.c".to_owned(), crate::json_value::Value::Object(vec![("type".to_owned(), crate::json_value::Value::from(("object").clone())), ("default".to_owned(), crate::json_value::Value::from(("2").clone()))].into_iter().collect()))].into_iter().collect()), &[]).default_model();
+    assert_eq!(model.get_value(Some("a")), Some(crate::json_value::Value::Object(vec![("b".to_owned(), crate::json_value::Value::Object(vec![("c".to_owned(), crate::json_value::Value::from(("2").clone()))].into_iter().collect()))].into_iter().collect())), "nested properties");
+    assert_eq!(model.keys, ["a.b", "a.b.c"]);
+
+    let mut same = Registry::default();
+    for (id, default) in [("first", true), ("second", false)] {
+        same.register_configuration(id, &crate::json_value::Value::Object(vec![("contributes".to_owned(), crate::json_value::Value::Object(vec![("configuration".to_owned(), crate::json_value::Value::Object(vec![("id".to_owned(), crate::json_value::Value::from(("a").clone())), ("properties".to_owned(), crate::json_value::Value::Object(vec![("a".to_owned(), crate::json_value::Value::Object(vec![("type".to_owned(), crate::json_value::Value::from(("boolean").clone())), ("default".to_owned(), crate::json_value::Value::from((default).clone()))].into_iter().collect()))].into_iter().collect()))].into_iter().collect()))].into_iter().collect()))].into_iter().collect()));
+    }
+    same.finish();
+    assert_eq!(same.default_model().get_value(Some("a")), Some(crate::json_value::Value::from((true).clone())), "the first registration wins");
+
+    let model = registry(crate::json_value::Value::Object(crate::json_value::Map::new()), &[crate::json_value::Value::Object(vec![("[a]".to_owned(), crate::json_value::Value::Object(vec![("b".to_owned(), crate::json_value::Value::from((true).clone()))].into_iter().collect()))].into_iter().collect())]).default_model();
+    assert_eq!(model.get_value(Some("[a]")), Some(crate::json_value::Value::Object(vec![("b".to_owned(), crate::json_value::Value::from((true).clone()))].into_iter().collect())), "an override identifier");
+    assert_eq!(model.keys, ["[a]"]);
+    assert_eq!(model.get_override_value(Some("b"), "a"), Some(crate::json_value::Value::from((true).clone())));
+
+    let model = registry(crate::json_value::Value::Object(vec![("b".to_owned(), crate::json_value::Value::Object(vec![("type".to_owned(), crate::json_value::Value::from(("boolean").clone())), ("default".to_owned(), crate::json_value::Value::from((false).clone()))].into_iter().collect()))].into_iter().collect()), &[crate::json_value::Value::Object(vec![("[a]".to_owned(), crate::json_value::Value::Object(vec![("b".to_owned(), crate::json_value::Value::from((true).clone()))].into_iter().collect()))].into_iter().collect())]).default_model();
+    assert_eq!((model.get_value(Some("b")), model.get_value(Some("[a]"))), (Some(crate::json_value::Value::from((false).clone())), Some(crate::json_value::Value::Object(vec![("b".to_owned(), crate::json_value::Value::from((true).clone()))].into_iter().collect()))), "a property and an override identifier");
+    assert_eq!(model.keys, ["b", "[a]"]);
+    assert_eq!(model.get_override_value(Some("b"), "a"), Some(crate::json_value::Value::from((true).clone())));
+}
+
+pub fn run() {
+    the_unc_settings_are_registered_only_on_windows_and_restrict_by_default();
+    the_folding_range_provider_setting_lists_the_extensions_with_code();
+    the_default_formatter_setting_lists_registered_formatters_first();
+    code_actions_on_save_gets_a_property_per_provided_source_kind();
+    configuration_override();
+    override_defaults_cannot_override_a_disallowed_default();
+    override_defaults_merge();
+    contributed_defaults_respect_scope();
+    default_model_matches_set_value_in_registration_order();
+    default_configuration_cases();
+}

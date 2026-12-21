@@ -1,0 +1,17 @@
+
+
+use super::debuggers;
+
+/// debugAdapterManager.ts: a `*` contribution is no debug type; it merges into every debugger, also later ones.
+fn a_wildcard_contribution_merges_into_every_debugger() {
+    let wildcard = crate::json_value::Value::Object(vec![("contributes".to_owned(), crate::json_value::Value::Object(vec![("debuggers".to_owned(), crate::json_value::Value::Array(vec![crate::json_value::Value::Object(vec![("type".to_owned(), crate::json_value::Value::from(("*").clone())), ("configurationAttributes".to_owned(), crate::json_value::Value::Object(vec![("launch".to_owned(), crate::json_value::Value::Object(vec![("properties".to_owned(), crate::json_value::Value::Object(vec![("serverReadyAction".to_owned(), crate::json_value::Value::Object(crate::json_value::Map::new()))].into_iter().collect()))].into_iter().collect()))].into_iter().collect()))].into_iter().collect())]))].into_iter().collect()))].into_iter().collect());
+    let node = crate::json_value::Value::Object(vec![("contributes".to_owned(), crate::json_value::Value::Object(vec![("debuggers".to_owned(), crate::json_value::Value::Array(vec![crate::json_value::Value::Object(vec![("type".to_owned(), crate::json_value::Value::from(("node").clone())), ("label".to_owned(), crate::json_value::Value::from(("Node").clone())), ("configurationAttributes".to_owned(), crate::json_value::Value::Object(vec![("launch".to_owned(), crate::json_value::Value::Object(vec![("properties".to_owned(), crate::json_value::Value::Object(vec![("program".to_owned(), crate::json_value::Value::Object(crate::json_value::Map::new()))].into_iter().collect()))].into_iter().collect()))].into_iter().collect()))].into_iter().collect())]))].into_iter().collect()))].into_iter().collect());
+    let debuggers = debuggers(&[("server-ready", &wildcard), ("js-debug", &node)]);
+    assert_eq!(debuggers.len(), 1);
+    assert_eq!(debuggers[0].debug_type, "node");
+    assert_eq!(debuggers[0].contribution["configurationAttributes"]["launch"]["properties"], crate::json_value::Value::Object(vec![("program".to_owned(), crate::json_value::Value::Object(crate::json_value::Map::new())), ("serverReadyAction".to_owned(), crate::json_value::Value::Object(crate::json_value::Map::new()))].into_iter().collect()));
+}
+
+pub fn run() {
+    a_wildcard_contribution_merges_into_every_debugger();
+}

@@ -1,0 +1,21 @@
+//! Deletes LINE SEPARATOR and PARAGRAPH SEPARATOR, one edit per character.
+use crate::document_editor::{ContentChanged, EditReason, Editor};
+use crate::editor_coords::Position;
+
+fn is_unusual_line_terminator(c: char) -> bool {
+    matches!(c, '\u{2028}' | '\u{2029}')
+}
+
+pub fn has_unusual_line_terminators(lines: &[String]) -> bool {
+    lines.iter().any(|line| line.contains(is_unusual_line_terminator))
+}
+
+pub fn remove_unusual_line_terminators(editor: &mut Editor) -> Option<ContentChanged> {
+    let mut edits = Vec::new();
+    for (line, text) in editor.document().lines().iter().enumerate() {
+        for (column, _) in text.chars().enumerate().filter(|(_, c)| is_unusual_line_terminator(*c)) {
+            edits.push((Position::new(line, column), Position::new(line, column + 1), String::new(), false));
+        }
+    }
+    editor.execute_edits(edits, None, EditReason::Unknown("removeUnusualLineTerminators"))
+}

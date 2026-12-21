@@ -1,0 +1,43 @@
+//! Selection anchor: a collapsed marker that does not grow when text is typed at its edges.
+use crate::document_editor::Editor;
+use crate::editor_coords::{Position, Selection, end_of, text_between, tracked};
+
+#[derive(Clone, Debug, Default)]
+pub struct SelectionAnchor {
+    pub position: Option<Position>,
+}
+
+impl SelectionAnchor {
+    pub fn set(&mut self, editor: &Editor) {
+        self.position = Some(editor.selection().head);
+    }
+
+    pub fn go_to(&self, editor: &mut Editor) {
+        if let Some(anchor) = self.position {
+            editor.set_selections(vec![Selection::caret(anchor)]);
+        }
+    }
+
+    pub fn select_to_cursor(&mut self, editor: &mut Editor) {
+        if let Some(anchor) = self.position.take() {
+            let head = editor.selection().head;
+            editor.set_selections(vec![Selection { anchor, head }]);
+        }
+    }
+
+    pub fn accept_edit(&mut self, lines: &[String], start: Position, end: Position, text: &str) {
+        if let Some(anchor) = self.position {
+            self.position = Some(anchor_after_edit(anchor, lines, start, end, text));
+        }
+    }
+}
+
+pub fn anchor_after_edit(anchor: Position, lines: &[String], start: Position, end: Position, text: &str) -> Position {
+    if start < anchor && anchor < end {
+        let offset = text_between(lines, start, anchor).chars().count();
+        if offset < text.chars().count() {
+            return end_of(start, &text.chars().take(offset).collect::<String>());
+        }
+    }
+    tracked(anchor, start, end, end_of(start, text), false)
+}

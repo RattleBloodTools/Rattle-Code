@@ -1,0 +1,6 @@
+use super::*;
+pub fn run() {
+    assert_eq!(uri_string("file",Path::new("/a b#?.txt")),"file:///a%20b%23%3F.txt");
+    assert_eq!(uri_string("vscode-notebook-cell",Path::new("/a?b#c")),"vscode-notebook-cell:/a?b#c");
+    assert_eq!(uri_string("test",Path::new("/a?x=y")),"test:/a?x%3Dy");
+}

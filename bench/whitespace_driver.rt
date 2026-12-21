@@ -1,0 +1,10 @@
+// Same input for both strategies: a 32 MiB single line and one trailing space.
+fn main() {
+    let n: usize = 32 * 1024 * 1024;
+    let mut line = "a".repeat(n);
+    line.push(' ');
+    let marks = whitespace_marks(&line, "boundary", &[], n+1);
+    assert_eq!(marks.len(), 1);
+    assert_eq!(marks[0], n);
+    println!("{} {}", marks.len(), marks[0]);
+}

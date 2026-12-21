@@ -1,0 +1,341 @@
+use super::*;
+use crate::editor_coords::Position;
+use crate::injected_text::InjectionOwner;
+struct Case {
+    before: &'static str,
+    after: &'static str,
+    tab_size: usize,
+    columns_for_full_width_char: f64,
+    two_cells: bool,
+    indent: WrappingIndent,
+    keep_all: bool,
+    escaped: bool,
+}
+
+impl Case {
+    fn new(before: &'static str, after: &'static str) -> Self {
+        Case { before, after, tab_size: 4, columns_for_full_width_char: 2., two_cells: false, indent: WrappingIndent::None, keep_all: false, escaped: false }
+    }
+
+    fn defaults() -> Self {
+        Case::new(BREAK_BEFORE, BREAK_AFTER)
+    }
+
+    fn indent(mut self, indent: WrappingIndent) -> Self {
+        self.indent = indent;
+        self
+    }
+
+    fn full_width(mut self, columns: f64, two_cells: bool) -> Self {
+        (self.columns_for_full_width_char, self.two_cells) = (columns, two_cells);
+        self
+    }
+
+    fn breaks(&self, column: isize, text: &str) -> Option<LineBreaks> {
+        if column == -1 {
+            return None;
+        }
+        let options = WrapOptions {
+            column: column as usize,
+            viewport_wrapping: false,
+            tab_size: self.tab_size,
+            indent: self.indent,
+            keep_all: self.keep_all,
+            wrap_on_escaped_line_feeds: self.escaped,
+            columns_for_full_width_char: self.columns_for_full_width_char,
+            two_cell_full_width: self.two_cells,
+            break_before: self.before.into(),
+            break_after: self.after.into(),
+        };
+        line_breaks(&Classifier::new(self.before, self.after), text, &options, &[])
+    }
+
+    fn annotated(&self, column: isize, text: &str) -> String {
+        to_annotated(text, self.breaks(column, text).as_ref())
+    }
+
+    /// `assertLineBreaks`.
+    fn check(&self, column: isize, annotated: &str) -> Option<LineBreaks> {
+        let text = annotated.replace('|', "");
+        assert_eq!(self.annotated(column, &text), annotated);
+        self.breaks(column, &text)
+    }
+
+    /// `assertIncrementalLineBreaks`: both widths computed fresh.
+    fn check_both(&self, text: &str, first: (isize, &str), second: (isize, &str)) {
+        assert_eq!(first.1.replace('|', ""), text);
+        assert_eq!(second.1.replace('|', ""), text);
+        assert_eq!(self.annotated(first.0, text), first.1);
+        assert_eq!(self.annotated(second.0, text), second.1);
+    }
+}
+
+fn to_annotated(text: &str, breaks: Option<&LineBreaks>) -> String {
+    let Some(breaks) = breaks else { return text.to_string() };
+    let mut out = String::new();
+    let mut previous = 0;
+    for (i, c) in text.chars().enumerate() {
+        let segment = breaks.segment_of(i);
+        if segment != previous {
+            previous = segment;
+            out.push('|');
+        }
+        out.push(c);
+    }
+    out
+}
+
+fn monospace_line_breaks_computer() {
+    let case = Case::new("(", "\t).");
+    case.check(5, "");
+    case.check(5, "aaa");
+    case.check(5, "aaaaa");
+    case.check(-1, "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa");
+    case.check(5, "aaaaa|a");
+    case.check(5, "aaaaa|.");
+    case.check(5, "aaaaa|a.|aaa.|aa");
+    case.check(5, "aaaaa|a..|aaa.|aa");
+    case.check(5, "aaaaa|a...|aaa.|aa");
+    case.check(5, "aaaaa|a....|aaa.|aa");
+    case.check(5, "\t");
+    case.check(5, "\t|aaa");
+    case.check(5, "\t|a\t|aa");
+    case.check(5, "aa\ta");
+    case.check(5, "aa\t|aa");
+    case.check(5, "aaa.|aa");
+    case.check(5, "aaa(.|aa");
+    case.check(5, "aaa))|).aaa");
+    case.check(5, "aaa))|).|aaaa");
+    case.check(5, "aaa)|().|aaa");
+    case.check(5, "aaa|(().|aaa");
+    case.check(5, "aa.|(().|aaa");
+    case.check(5, "aa.|(.).|aaa");
+}
+
+fn incremental_1() {
+    let case = Case::defaults();
+    case.check_both("just some text and more", (10, "just some |text and |more"), (15, "just some text |and more"));
+    case.check_both(
+        "Cu scripserit suscipiantur eos, in affert pericula contentiones sed, cetero sanctus et pro. Ius vidit magna regione te, sit ei elaboraret liberavisse. Mundi verear eu mea, eam vero scriptorem in, vix in menandri assueverit. Natum definiebas cu vim. Vim doming vocibus efficiantur id. In indoctum deseruisse voluptatum vim, ad debitis verterem sed.",
+        (47, "Cu scripserit suscipiantur eos, in affert |pericula contentiones sed, cetero sanctus et |pro. Ius vidit magna regione te, sit ei |elaboraret liberavisse. Mundi verear eu mea, |eam vero scriptorem in, vix in menandri |assueverit. Natum definiebas cu vim. Vim |doming vocibus efficiantur id. In indoctum |deseruisse voluptatum vim, ad debitis verterem |sed."),
+        (142, "Cu scripserit suscipiantur eos, in affert pericula contentiones sed, cetero sanctus et pro. Ius vidit magna regione te, sit ei elaboraret |liberavisse. Mundi verear eu mea, eam vero scriptorem in, vix in menandri assueverit. Natum definiebas cu vim. Vim doming vocibus efficiantur |id. In indoctum deseruisse voluptatum vim, ad debitis verterem sed."),
+    );
+    case.check_both(
+        "An his legere persecuti, oblique delicata efficiantur ex vix, vel at graecis officiis maluisset. Et per impedit voluptua, usu discere maiorum at. Ut assum ornatus temporibus vis, an sea melius pericula. Ea dicunt oblique phaedrum nam, eu duo movet nobis. His melius facilis eu, vim malorum temporibus ne. Nec no sale regione, meliore civibus placerat id eam. Mea alii fabulas definitionem te, agam volutpat ad vis, et per bonorum nonumes repudiandae.",
+        (57, "An his legere persecuti, oblique delicata efficiantur ex |vix, vel at graecis officiis maluisset. Et per impedit |voluptua, usu discere maiorum at. Ut assum ornatus |temporibus vis, an sea melius pericula. Ea dicunt |oblique phaedrum nam, eu duo movet nobis. His melius |facilis eu, vim malorum temporibus ne. Nec no sale |regione, meliore civibus placerat id eam. Mea alii |fabulas definitionem te, agam volutpat ad vis, et per |bonorum nonumes repudiandae."),
+        (58, "An his legere persecuti, oblique delicata efficiantur ex |vix, vel at graecis officiis maluisset. Et per impedit |voluptua, usu discere maiorum at. Ut assum ornatus |temporibus vis, an sea melius pericula. Ea dicunt oblique |phaedrum nam, eu duo movet nobis. His melius facilis eu, |vim malorum temporibus ne. Nec no sale regione, meliore |civibus placerat id eam. Mea alii fabulas definitionem |te, agam volutpat ad vis, et per bonorum nonumes |repudiandae."),
+    );
+    let same = Case::defaults().indent(WrappingIndent::Same);
+    same.check_both("\t\t\"owner\": \"vscode\",", (14, "\t\t\"owner|\": |\"vscod|e\","), (16, "\t\t\"owner\":| |\"vscode\"|,"));
+    same.check_both(
+        "🐇👬🌖🌞🏇🍼🐇👬🌖🌞🏇🍼🐇👬🌖🌞🏇🍼🐇👬🌖🌞🏇🍼🐇&👬🌖🌞🏇🍼🐇👬🌖🌞🏇🍼🐇👬🌖🌞🏇🍼🐇👬🌖🌞🏇🍼🐇👬",
+        (51, "🐇👬🌖🌞🏇🍼🐇👬🌖🌞🏇🍼🐇👬🌖🌞🏇🍼🐇👬🌖🌞🏇🍼🐇&|👬🌖🌞🏇🍼🐇👬🌖🌞🏇🍼🐇👬🌖🌞🏇🍼🐇👬🌖🌞🏇🍼🐇👬"),
+        (50, "🐇👬🌖🌞🏇🍼🐇👬🌖🌞🏇🍼🐇👬🌖🌞🏇🍼🐇👬🌖🌞🏇🍼🐇|&|👬🌖🌞🏇🍼🐇👬🌖🌞🏇🍼🐇👬🌖🌞🏇🍼🐇👬🌖🌞🏇🍼🐇👬"),
+    );
+    same.check_both("🐇👬&🌞🌖", (5, "🐇👬&|🌞🌖"), (4, "🐇👬|&|🌞🌖"));
+    same.check_both(
+        "\t\tfunc('🌞🏇🍼🌞🏇🍼🐇&👬🌖🌞👬🌖🌞🏇🍼🐇👬', WrappingIndent.Same);",
+        (26, "\t\tfunc|('🌞🏇🍼🌞🏇🍼🐇&|👬🌖🌞👬🌖🌞🏇🍼🐇|👬', |WrappingIndent.|Same);"),
+        (27, "\t\tfunc|('🌞🏇🍼🌞🏇🍼🐇&|👬🌖🌞👬🌖🌞🏇🍼🐇|👬', |WrappingIndent.|Same);"),
+    );
+    same.check_both(
+        "factory, \"xtxtfunc(x\"🌞🏇🍼🌞🏇🍼🐇&👬🌖🌞👬🌖🌞🏇🍼🐇👬x\"",
+        (16, "factory, |\"xtxtfunc|(x\"🌞🏇🍼🌞🏇🍼|🐇&|👬🌖🌞👬🌖🌞🏇🍼|🐇👬x\""),
+        (17, "factory, |\"xtxtfunc|(x\"🌞🏇🍼🌞🏇🍼🐇|&👬🌖🌞👬🌖🌞🏇🍼|🐇👬x\""),
+    );
+}
+
+fn issue_95686_loop_forever() {
+    let text = "\t\t\t\t\t\t<tr dmx-class:table-danger=\"(alt <= 50)\" dmx-class:table-warning=\"(alt <= 200)\" dmx-class:table-primary=\"(alt <= 400)\" dmx-class:table-info=\"(alt <= 800)\" dmx-class:table-success=\"(alt >= 400)\">";
+    let one_per_char: String = text.chars().map(String::from).collect::<Vec<_>>().join("|");
+    Case::defaults().indent(WrappingIndent::Same).check_both(
+        text,
+        (179, "\t\t\t\t\t\t<tr dmx-class:table-danger=\"(alt <= 50)\" dmx-class:table-warning=\"(alt <= 200)\" dmx-class:table-primary=\"(alt <= 400)\" dmx-class:table-info=\"(alt <= 800)\" |dmx-class:table-success=\"(alt >= 400)\">"),
+        (1, &one_per_char),
+    );
+}
+
+fn issue_110392_resize_with_panel_on_the_right() {
+    let text = "你好 **hello** **hello** **hello-world** hey there!";
+    let one_per_char: String = text.chars().map(String::from).collect::<Vec<_>>().join("|");
+    for two_cells in [false, true] {
+        Case::defaults()
+            .indent(WrappingIndent::Same)
+            .full_width(1.6605405405405405, two_cells)
+            .check_both(text, (15, "你好 **hello** |**hello** |**hello-world**| hey there!"), (1, &one_per_char));
+    }
+}
+
+fn cjk_and_kinsoku_shori() {
+    let case = Case::new("(", "\t)");
+    case.check(5, "aa \u{5b89}|\u{5b89}");
+    case.check(5, "\u{3042} \u{5b89}|\u{5b89}");
+    case.check(5, "\u{3042}\u{3042}|\u{5b89}\u{5b89}");
+    case.check(5, "aa |\u{5b89})\u{5b89}|\u{5b89}");
+    case.check(5, "aa \u{3042}|\u{5b89}\u{3042})|\u{5b89}");
+    case.check(5, "aa |(\u{5b89}aa|\u{5b89}");
+}
+
+fn two_cell_full_width_character_width() {
+    let text = "\u{3042}".repeat(4);
+    let wrap = |columns: f64, two_cells: bool| Case::new("(", "\t)").full_width(columns, two_cells).annotated(5, &text);
+    assert_eq!(wrap(3., false), "\u{3042}|\u{3042}|\u{3042}|\u{3042}");
+    assert_eq!(wrap(3., true), "\u{3042}\u{3042}|\u{3042}\u{3042}");
+    assert_eq!(wrap(2., false), "\u{3042}\u{3042}|\u{3042}\u{3042}");
+}
+
+fn two_cell_width_determines_whether_continuation_indentation_fits() {
+    let text = "    \u{3042}\u{3042}\u{3042}";
+    let indent = |column: isize, columns: f64, two_cells: bool| Case::new("(", "\t)").indent(WrappingIndent::Same).full_width(columns, two_cells).breaks(column, text).map(|breaks| breaks.wrapped_indent);
+    assert_eq!(indent(6, 3., false), Some(0));
+    assert_eq!(indent(6, 3., true), Some(4));
+    assert_eq!(indent(5, 1., false), Some(4));
+    assert_eq!(indent(5, 1., true), Some(0));
+}
+
+fn two_cell_width_uses_shared_full_width_classification() {
+    let wrap = |text: &str, two_cells: bool| Case::new("(", "\t)").full_width(3., two_cells).annotated(5, text);
+    assert_eq!(wrap(&"\u{FF21}".repeat(4), false), "\u{FF21}|\u{FF21}|\u{FF21}|\u{FF21}");
+    assert_eq!(wrap(&"\u{FF21}".repeat(4), true), "\u{FF21}\u{FF21}|\u{FF21}\u{FF21}");
+    assert_eq!(wrap(&"\u{A500}".repeat(4), false), "\u{A500}|\u{A500}|\u{A500}|\u{A500}");
+    assert_eq!(wrap(&"\u{A500}".repeat(4), true), "\u{A500}\u{A500}|\u{A500}\u{A500}");
+}
+
+fn two_cell_width_preserves_natural_control_character_metrics() {
+    for two_cells in [false, true] {
+        let case = Case::new("(", "\t)").full_width(3., two_cells);
+        assert_eq!(case.annotated(4, "\u{1}\u{1}"), "\u{1}|\u{1}");
+        assert_eq!(case.breaks(3, "\u{1}\t").map(|breaks| breaks.visible_columns), Some(vec![3., 4.]));
+    }
+}
+
+fn two_cell_width_treats_combining_marks_independently() {
+    for two_cells in [false, true] {
+        assert_eq!(Case::new("(", "\t)").full_width(3., two_cells).annotated(4, "\u{3042}\u{301}aa"), "\u{3042}|\u{301}aa");
+    }
+}
+
+fn two_cell_width_supports_incremental_line_breaks() {
+    let case = Case::defaults().full_width(3., true);
+    case.check_both("ああああああ", (5, "ああ|ああ|ああ"), (7, "あああ|あああ"));
+    case.indent(WrappingIndent::Same).check_both("    ああああ", (8, "    ああ|ああ"), (10, "    あああ|あ"));
+}
+
+fn issue_16332_scroll_bar_overlaying_on_top_of_text() {
+    Case::new("", "\t ").indent(WrappingIndent::Indent).check(24, "a/ very/long/line/of/tex|t/that/expands/beyon|d/your/typical/line/|of/code/");
+}
+
+fn issue_35162_wrapping_indent_not_consistently_working() {
+    let breaks = Case::new("", "\t ").indent(WrappingIndent::Indent).check(24, "                t h i s |i s |a l |o n |g l |i n |e").unwrap();
+    assert_eq!(breaks.wrapped_indent, 20);
+}
+
+fn issue_75494_surrogate_pairs() {
+    Case::new("\t", " ").indent(WrappingIndent::Same).check(49, "🐇👬🌖🌞🏇🍼🐇👬🌖🌞🏇🍼🐇👬🌖🌞🏇🍼🐇👬🌖🌞🏇🍼|🐇👬🌖🌞🏇🍼🐇👬🌖🌞🏇🍼🐇👬🌖🌞🏇🍼🐇👬🌖🌞🏇🍼|🐇👬");
+    Case::defaults().indent(WrappingIndent::Same).check(4, "🐇👬|&|🌞🌖");
+    Case::defaults().indent(WrappingIndent::Same).check(17, "factory, |\"xtxtfunc|(x\"🌞🏇🍼🌞🏇🍼🐇|&👬🌖🌞👬🌖🌞🏇🍼|🐇👬x\"");
+}
+
+fn wrapping_indent_deep_indent() {
+    let breaks = Case::new("", "\t ").indent(WrappingIndent::DeepIndent).check(26, "        W e A r e T e s t |i n g D e |e p I n d |e n t a t |i o n").unwrap();
+    assert_eq!(breaks.wrapped_indent, 16);
+}
+
+fn issues_33366_152773_112382_punctuation_and_control_characters() {
+    let same = Case::defaults().indent(WrappingIndent::Same);
+    same.check(23, "this is a line of |text, text that sits |on a line");
+    same.check(24, "this is a line of |(text), text that sits |on a line");
+    same.check(6, "\u{6}\u{6}\u{6}|\u{6}\u{6}\u{6}");
+}
+
+fn word_break_with_cjk_text() {
+    Case::defaults().indent(WrappingIndent::Same).check(5, "你好|1111");
+    let mut keep_all = Case::defaults().indent(WrappingIndent::Same);
+    keep_all.keep_all = true;
+    keep_all.check(8, "你好1111");
+}
+
+fn issue_258022_wrap_on_escaped_line_feeds() {
+    let mut case = Case::defaults();
+    case.escaped = true;
+    let text = "\"Short text with\\nescaped newline and an escaped\\\\nbackslash\"";
+    assert!(case.annotated(30, text).contains("with\\n|"));
+    assert!(case.annotated(35, text).contains("with\\n|"));
+    assert!(!case.annotated(35, text).contains("\\\\n|"));
+}
+
+
+fn wrap_options() -> WrapOptions {
+    WrapOptions {
+        column: 10,
+        viewport_wrapping: false,
+        tab_size: 4,
+        indent: WrappingIndent::None,
+        keep_all: false,
+        wrap_on_escaped_line_feeds: false,
+        columns_for_full_width_char: 2.,
+        two_cell_full_width: false,
+        break_before: BREAK_BEFORE.into(),
+        break_after: BREAK_AFTER.into(),
+    }
+}
+
+fn injection(column: usize, columns: f32, content: &str, wrap: WrapWidth) -> InjectedText {
+    InjectedText { position: Position::new(0, column), columns, content: content.into(), wrap, owner: InjectionOwner::InlayHint, id: 0, at_range_start: true }
+}
+
+fn wrapping_counts_the_injected_width_and_breaks_before_it() {
+    let options = wrap_options();
+    let classifier = Classifier::new(BREAK_BEFORE, BREAK_AFTER);
+    assert_eq!(line_breaks(&classifier, "aaaa bbbb", &options, &[]), None);
+    // A 4 column hint before `bbbb` makes the line 13 columns: the hint goes to the second view line with it.
+    let breaks = line_breaks(&classifier, "aaaa bbbb", &options, &[injection(5, 4., "", WrapWidth::Fixed)]).unwrap();
+    assert_eq!(breaks.offsets, [5, 9]);
+    // The tab after "a" + "xy" takes one column, so "a\tbbbbb" stays 9 columns wide.
+    assert_eq!(line_breaks(&classifier, "a\tbbbbb", &options, &[injection(1, 2., "xy", WrapWidth::Chars)]), None);
+}
+
+/// monospaceLineBreaksComputer.ts measures a hint's label chars and its `paddingLeft` whitespace, not its padding
+/// box: "ab |_[cccc |dddd]_|xy" breaks inside the hint before `dddd`, past the whitespace, the box's left side and 5
+/// label chars. Each view line's span of the label draws its own box (inlayHintsController.ts `cssProperties.padding`
+/// on the label's class), so the first ends past its right side too.
+fn wrapping_a_padded_inlay_hint_skips_its_padding_box() {
+    let classifier = Classifier::new(BREAK_BEFORE, BREAK_AFTER);
+    let hint = |first_part_end, last_part_start| injection(3, 13., "cccc dddd", WrapWidth::Hint { left: 1., right: 1., padding: 1., first_part_end, last_part_start });
+    let breaks = line_breaks(&classifier, "ab xy", &wrap_options(), &[hint(9, 0)]).unwrap();
+    assert_eq!(breaks.offsets, [3, 5]);
+    assert!((breaks.injected[0] - 8.).abs() < 1e-4, "{:?}", breaks.injected);
+    assert_eq!(breaks.hint_splits, [(0, 5)]);
+    // Label parts "cccc " and "dddd": the wrap between them cuts no span.
+    let breaks = line_breaks(&classifier, "ab xy", &wrap_options(), &[hint(5, 5)]).unwrap();
+    assert!((breaks.injected[0] - 7.).abs() < 1e-4, "{:?}", breaks.injected);
+    assert_eq!(breaks.hint_splits, []);
+}
+
+fn fast_path_equivalence() {
+    let classifier = Classifier::new(BREAK_BEFORE, BREAK_AFTER);
+    let mut options = wrap_options();
+    let mut count = 0;
+    for width in 1..=128 {
+        options.column = width;
+        for length in 0..=128 {
+            let text: String = (0..length).map(|i| char::from(32 + ((i * 31 + length * 7) % 95) as u8)).collect();
+            assert_eq!(line_breaks(&classifier, &text, &options, &[]), line_breaks_reference(&classifier, &text, &options, &[]));
+            count += 1;
+        }
+    }
+    for text in ["abc\tdef", "日本語", "a\\nb", "😀", "\u{1}"] {
+        options.wrap_on_escaped_line_feeds = true;
+        assert_eq!(line_breaks(&classifier, text, &options, &[]), line_breaks_reference(&classifier, text, &options, &[]));
+    }
+    assert_eq!(count, 16512);
+}
+
+pub fn run(){fast_path_equivalence();monospace_line_breaks_computer();incremental_1();issue_95686_loop_forever();issue_110392_resize_with_panel_on_the_right();cjk_and_kinsoku_shori();two_cell_full_width_character_width();two_cell_width_determines_whether_continuation_indentation_fits();two_cell_width_uses_shared_full_width_classification();two_cell_width_preserves_natural_control_character_metrics();two_cell_width_treats_combining_marks_independently();two_cell_width_supports_incremental_line_breaks();issue_16332_scroll_bar_overlaying_on_top_of_text();issue_35162_wrapping_indent_not_consistently_working();issue_75494_surrogate_pairs();wrapping_indent_deep_indent();issues_33366_152773_112382_punctuation_and_control_characters();word_break_with_cjk_text();issue_258022_wrap_on_escaped_line_feeds();wrapping_counts_the_injected_width_and_breaks_before_it();wrapping_a_padded_inlay_hint_skips_its_padding_box();
+let mut wrap=WordWrap::new(&["aaa".into(),"ab xy".into()],false); let options=wrap_options(); let mut lines=vec!["aaa".into(),"ab xy".into()];
+assert!(wrap.configure(Some(options.clone()),&lines,&[])); assert_eq!(wrap.view_line_count_of(1),1);
+let hint=injection(3,9.,"cccc dddd",WrapWidth::Chars);let mut hint=hint;hint.position.line=1;
+wrap.line_injections_changed(&lines,1,&[hint]);assert_eq!(wrap.view_line_count_of(1),2);assert_eq!(wrap.breaks_of(1).unwrap().offsets,[3,5]);
+lines[0]="aaa bbbb cccc".into();wrap.lines_replaced(&lines,0,0,1,&[]);assert!(wrap.view_line_count_of(0)>1);
+wrap.lines_changed_elsewhere(&lines,&[]);assert_eq!(wrap.view_line_count_of(1),1);
+}

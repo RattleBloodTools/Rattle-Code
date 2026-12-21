@@ -1,0 +1,294 @@
+//! Native Linux watcher adapted from RSCode files/watcher.rs and notify's
+//! inotify backend. The event loop calls poll() rather than a background Rust
+//! channel. Directory topology changes and kernel overflow explicitly request
+//! a rescan: no claim that inotify can provide a lossless recursive snapshot.
+//! Every watch owns one nonblocking close-on-exec descriptor. No descendant
+//! symbolic link traversal. The requested path is preserved for delivered events.
+use std::collections::{HashMap,HashSet};
+use std::os::fd::{OwnedFd,FromRawFd,AsRawFd};
+use std::os::linux;
+use std::path::{Path,PathBuf};
+use std::time::{Duration,Instant};
+use crate::file_glob::{self,Glob,Options};
+
+#[derive(Clone,Copy,Debug,PartialEq,Eq)]
+pub enum ChangeType { Updated=0,Added=1,Deleted=2 }
+#[derive(Clone,Debug,PartialEq,Eq)]
+pub struct Change {pub path:PathBuf,pub kind:ChangeType}
+/// Same event reduction as RSCode's EventCoalescer, with Linux case sensitivity.
+/// The optional insensitive mode preserves the original macOS case-rename rule.
+pub fn coalesce(events:impl IntoIterator<Item=Change>,ignore_case:bool)->Vec<Change>{
+    let mut slots:Vec<Option<Change>>=Vec::new();
+    let mut by_key:HashMap<String,usize>=HashMap::new();
+    for event in events{
+        let key=if ignore_case{event.path.to_string_lossy().to_lowercase()}else{event.path.to_string_lossy().into_owned()};
+        let Some(&index)=by_key.get(&key)else{by_key.insert(key,slots.len());slots.push(Some(event));continue;};
+        let existing=slots[index].as_mut().expect("mapped event");
+        let renamed_case=existing.path!=event.path&&event.kind!=ChangeType::Updated;
+        match (existing.kind,event.kind){
+            _ if renamed_case=>{by_key.insert(key,slots.len());slots.push(Some(event));}
+            (ChangeType::Added,ChangeType::Deleted)=>{slots[index]=None;by_key.remove(&key);}
+            (ChangeType::Deleted,ChangeType::Added)=>existing.kind=ChangeType::Updated,
+            (ChangeType::Added,ChangeType::Updated)=>{},
+            (_,kind)=>existing.kind=kind,
+        }
+    }
+    let events:Vec<Change>=slots.into_iter().flatten().collect();
+    let mut deleted:Vec<&Change>=events.iter().filter(|event|event.kind==ChangeType::Deleted).collect();
+    deleted.sort_by_key(|event|event.path.as_os_str().as_encoded_bytes().len());
+    let mut roots:Vec<PathBuf>=Vec::new();
+    for event in deleted{if !roots.iter().any(|root|event.path.starts_with(root)){roots.push(event.path.clone());}}
+    let retained:HashSet<PathBuf>=roots.into_iter().collect();
+    let mut out:Vec<Change>=events.iter().filter(|e|e.kind==ChangeType::Deleted&&retained.contains(&e.path)).cloned().collect();
+    out.extend(events.into_iter().filter(|e|e.kind!=ChangeType::Deleted));out
+}
+
+const IN_MODIFY:u32=0x2;
+const IN_ATTRIB:u32=0x4;
+const IN_CLOSE_WRITE:u32=0x8;
+const IN_MOVED_FROM:u32=0x40;
+const IN_MOVED_TO:u32=0x80;
+const IN_CREATE:u32=0x100;
+const IN_DELETE:u32=0x200;
+const IN_DELETE_SELF:u32=0x400;
+const IN_MOVE_SELF:u32=0x800;
+const IN_UNMOUNT:u32=0x2000;
+const IN_Q_OVERFLOW:u32=0x4000;
+const IN_IGNORED:u32=0x8000;
+const IN_ONLYDIR:u32=0x01000000;
+const IN_DONT_FOLLOW:u32=0x02000000;
+const IN_ISDIR:u32=0x40000000;
+const MASK:u32=IN_MODIFY|IN_ATTRIB|IN_CLOSE_WRITE|IN_MOVED_FROM|IN_MOVED_TO|IN_CREATE|IN_DELETE|IN_DELETE_SELF|IN_MOVE_SELF|IN_UNMOUNT|IN_ONLYDIR|IN_DONT_FOLLOW;
+const IN_NONBLOCK:u32=0o4000;
+const IN_CLOEXEC:u32=0o2000000;
+const MAX_ROOTS:usize=1024;
+const MAX_DIRECTORIES:usize=65_536;
+const MAX_CHANGES:usize=65_536;
+const READ_BYTES:usize=16*1024;
+const EVENT_HEADER:usize=16;
+const BATCH_DELAY:Duration=Duration::from_millis(75);
+const SUSPENDED_POLL:Duration=Duration::from_millis(5007);
+
+#[derive(Clone,Debug,PartialEq,Eq)]
+pub enum WatchError {
+    Os{errno:i32,path:PathBuf},
+    InvalidPath,
+    InvalidRecord,
+    InvalidName,
+    TooManyRoots,
+    TooManyDirectories,
+    QueueOverflow,
+    DescriptorAlias,
+    UnknownId,
+}
+fn os_error(answer:isize,path:&Path)->WatchError{WatchError::Os{errno:(-answer) as i32,path:path.to_path_buf()}}
+fn io_error(error:std::io::Error,path:&Path)->WatchError{WatchError::Os{errno:error.raw_os_error().unwrap_or(5),path:path.to_path_buf()}}
+pub fn is_watch_limit(error:&WatchError)->bool{matches!(error,WatchError::TooManyRoots|WatchError::TooManyDirectories|WatchError::Os{errno:23|24|28,..})}
+fn is_missing(error:&WatchError)->bool{matches!(error,WatchError::Os{errno:2|20,..})}
+#[derive(Debug,PartialEq,Eq)]
+struct Event<'a>{wd:i32,mask:u32,cookie:u32,name:&'a [u8]}
+/// Decoding stays inside the actual bytes returned by the kernel. No aligned
+/// struct casts, pointer arithmetic, or trusting the length in a truncated header.
+fn events(mut bytes:&[u8])->Result<Vec<Event<'_>>,WatchError>{
+    let mut result=Vec::new();
+    while !bytes.is_empty(){
+        if bytes.len()<EVENT_HEADER{return Err(WatchError::InvalidRecord);}
+        let read=|i:usize|u32::from_le_bytes([bytes[i],bytes[i+1],bytes[i+2],bytes[i+3]]);
+        let wd=read(0) as i32;let mask=read(4);let cookie=read(8);let len=read(12) as usize;
+        if len>bytes.len()-EVENT_HEADER{return Err(WatchError::InvalidRecord);}
+        let raw=&bytes[EVENT_HEADER..EVENT_HEADER+len];
+        let name=if len==0{raw}else{let Some(end)=raw.iter().position(|b|*b==0)else{return Err(WatchError::InvalidRecord);};if raw[end..].iter().any(|b|*b!=0){return Err(WatchError::InvalidRecord);} &raw[..end]};
+        result.push(Event{wd,mask,cookie,name});bytes=&bytes[EVENT_HEADER+len..];
+    }Ok(result)
+}
+
+struct Backend {
+    fd:OwnedFd,
+    /// wd -> canonical directory, and a second index for avoiding repeated registration.
+    directories:HashMap<i32,PathBuf>,
+    known:HashSet<PathBuf>,
+}
+impl Backend {
+    fn new(path:&Path)->Result<Self,WatchError>{
+        let fd=linux::inotify_init1(IN_NONBLOCK|IN_CLOEXEC);
+        if fd<0{return Err(os_error(fd,path));}
+        // The successful kernel result is a fresh descriptor owned by this backend.
+        let fd=unsafe{OwnedFd::from_raw_fd(fd as i32)};
+        Ok(Self{fd,directories:HashMap::new(),known:HashSet::new()})
+    }
+    fn raw(&self)->u32{self.fd.as_raw_fd() as u32}
+    fn add(&mut self,path:&Path)->Result<(),WatchError>{
+        if self.known.contains(path){return Ok(());}
+        if self.directories.len()>=MAX_DIRECTORIES{return Err(WatchError::TooManyDirectories);}
+        let mut name=path.as_os_str().as_encoded_bytes().to_vec();
+        if name.contains(&0){return Err(WatchError::InvalidPath);}name.push(0);
+        let wd=linux::inotify_add_watch(self.raw(),&name,MASK);
+        if wd<0{return Err(os_error(wd,path));}
+        // A second name for the same watched inode (for example a bind mount)
+        // cannot be represented by this wd -> path mapping. Reject that topology.
+        if self.directories.contains_key(&(wd as i32)){return Err(WatchError::DescriptorAlias);}
+        self.directories.insert(wd as i32,path.to_path_buf());self.known.insert(path.to_path_buf());Ok(())
+    }
+}
+
+#[derive(Clone,Copy,Debug,PartialEq,Eq)]
+pub enum WatchState{Registered,Suspended,Failed}
+#[derive(Clone,Debug)]
+pub struct WatchInfo {
+    pub id:u64,pub root:PathBuf,pub recursive:bool,pub state:WatchState,pub watched_directories:usize,
+}
+struct Watch {
+    root:PathBuf,
+    real_root:Option<PathBuf>,
+    recursive:bool,
+    /// Root files are observed through their parent (atomic replacement included).
+    is_file:bool,
+    excludes:Vec<Glob>,
+    backend:Option<Backend>,
+    state:WatchState,
+    retry_after:Instant,
+    pending_rescan:bool,
+}
+impl Watch {
+    fn covers(&self,path:&Path)->Option<PathBuf>{
+        let root=self.real_root.as_ref()?;
+        let relative=path.strip_prefix(root).ok()?;
+        if self.is_file&&!relative.as_os_str().as_encoded_bytes().is_empty(){return None;}
+        if !self.recursive&&relative.components().count()>1{return None;}
+        let name=relative.to_string_lossy();
+        if !name.is_empty()&&self.excludes.iter().any(|glob|glob.is_match(&name)){return None;}
+        Some(if name.is_empty(){self.root.clone()}else{self.root.join(relative)})
+    }
+    fn excluded(&self,path:&Path)->bool{
+        let Some(root)=&self.real_root else{return false;};
+        let Ok(relative)=path.strip_prefix(root)else{return false;};
+        let relative=relative.to_string_lossy();
+        !relative.is_empty()&&self.excludes.iter().any(|glob|glob.is_match(&relative))
+    }
+    fn start(&mut self)->Result<(),WatchError>{
+        // Drop the old descriptor first, so no registrations survive a failed rebuild.
+        self.backend=None;
+        let real=std::fs::canonicalize(&self.root).map_err(|e|io_error(e,&self.root))?;
+        let metadata=std::fs::metadata(&real).map_err(|e|io_error(e,&real))?;
+        self.is_file=!metadata.is_dir();self.real_root=Some(real.clone());
+        let directory=if self.is_file{real.parent().ok_or(WatchError::InvalidPath)?.to_path_buf()}else{real};
+        let mut backend=Backend::new(&directory)?;
+        let mut stack=vec![directory];
+        while let Some(path)=stack.pop(){
+            if self.excluded(&path){continue;}
+            backend.add(&path)?;
+            if !self.recursive||self.is_file{continue;}
+            let children=std::fs::read_dir(&path).map_err(|e|io_error(e,&path))?;
+            for child in children{
+                let child=child.map_err(|e|io_error(e,&path))?;
+                let kind=child.file_type().map_err(|e|io_error(e,&child.path()))?;
+                if kind.is_dir()&&!kind.is_symlink(){
+                    if stack.len()+backend.directories.len()>=MAX_DIRECTORIES{return Err(WatchError::TooManyDirectories);}
+                    stack.push(child.path());
+                }
+            }
+        }
+        self.backend=Some(backend);self.state=WatchState::Registered;Ok(())
+    }
+    fn fail(&mut self,error:&WatchError,now:Instant){
+        self.backend=None;self.state=if is_missing(error){WatchState::Suspended}else{WatchState::Failed};
+        self.retry_after=now+SUSPENDED_POLL;self.pending_rescan=true;
+    }
+}
+/// Delivery is explicitly per registration, to preserve aliases and independent
+/// excludes. Unlike the original shared notify stream, registrations do not
+/// share a kernel descriptor. The workbench can de-duplicate identical paths.
+#[derive(Clone,Debug)]
+pub struct WatchBatch {pub id:u64,pub changes:Vec<Change>,pub rescan_required:bool,pub error:Option<WatchError>}
+#[derive(Default)]
+struct Pending {changes:Vec<Change>,deadline:Option<Instant>,rescan:bool,error:Option<WatchError>}
+impl Pending {
+    fn push(&mut self,change:Change,now:Instant){
+        if self.changes.len()>=MAX_CHANGES{self.rescan=true;self.error=Some(WatchError::QueueOverflow);return;}
+        if self.deadline.is_none(){self.deadline=Some(now+BATCH_DELAY);}self.changes.push(change);
+    }
+    fn ready(&self,now:Instant,force:bool)->bool{self.rescan||self.error.is_some()||self.deadline.is_some_and(|d|force||now>=d)}
+}
+#[derive(Default)]
+pub struct Watcher {watches:HashMap<u64,Watch>,pending:HashMap<u64,Pending>}
+impl Watcher {
+    pub fn new()->Self{Self::default()}
+    pub fn watch(&mut self,id:u64,path:&Path,recursive:bool,excludes:&[String])->Result<WatchState,WatchError>{
+        if !self.watches.contains_key(&id)&&self.watches.len()>=MAX_ROOTS{return Err(WatchError::TooManyRoots);}
+        if !path.is_absolute()||path.as_os_str().as_encoded_bytes().contains(&0){return Err(WatchError::InvalidPath);}
+        // The rest of the editor currently exposes UTF-8 paths. Explicitly reject
+        // a request outside that contract rather than alias two lossy names.
+        if path.to_str().is_none(){return Err(WatchError::InvalidName);}
+        self.unwatch(id);
+        let now=Instant::now();let mut watch=Watch{root:path.to_path_buf(),real_root:None,recursive,is_file:false,
+            excludes:excludes.iter().map(|p|file_glob::parse(p,Options::default())).collect(),backend:None,state:WatchState::Suspended,retry_after:now,pending_rescan:false};
+        match watch.start(){
+            Ok(())=>{},
+            Err(error)=>{watch.fail(&error,now);if !is_missing(&error){self.pending.entry(id).or_default().error=Some(error.clone());self.watches.insert(id,watch);return Err(error);}}
+        }
+        let state=watch.state;self.watches.insert(id,watch);Ok(state)
+    }
+    pub fn unwatch(&mut self,id:u64)->bool{self.pending.remove(&id);self.watches.remove(&id).is_some()}
+    pub fn info(&self,id:u64)->Option<WatchInfo>{let w=self.watches.get(&id)?;Some(WatchInfo{id,root:w.root.clone(),recursive:w.recursive,state:w.state,watched_directories:w.backend.as_ref().map_or(0,|b|b.directories.len())})}
+    pub fn roots(&self)->Vec<PathBuf>{let mut paths:Vec<_>=self.watches.values().map(|w|w.root.clone()).collect();paths.sort();paths}
+    pub fn covers_file(&self,path:&Path)->bool{self.watches.values().any(|w|w.state==WatchState::Registered&&w.covers(path).is_some())}
+    /// Trigger re-registration on request (for example after reconciling the
+    /// explorer's directory snapshot). Returns an explicit rescan notification.
+    pub fn restart(&mut self,id:u64)->Result<(),WatchError>{
+        let w=self.watches.get_mut(&id).ok_or(WatchError::UnknownId)?;
+        let result=w.start();if let Err(error)=&result{w.fail(error,Instant::now());}
+        w.pending_rescan=true;result
+    }
+    /// Bounded nonblocking poll. Each active registration reads at most
+    /// `read_budget` kernel buffers per call, preserving responsiveness.
+    /// `force` flushes the current 75 ms coalescing window, useful for shutdown.
+    pub fn poll(&mut self,read_budget:usize,force:bool)->Vec<WatchBatch>{
+        let now=Instant::now();let mut ids:Vec<_>=self.watches.keys().copied().collect();ids.sort();
+        let mut bytes=vec![0u8;READ_BYTES];let mut result=Vec::new();
+        for id in ids{
+            let w=self.watches.get_mut(&id).expect("known watch");let pending=self.pending.entry(id).or_default();
+            if w.state==WatchState::Suspended&&now>=w.retry_after{
+                match w.start(){Ok(())=>{w.pending_rescan=true;pending.push(Change{path:w.root.clone(),kind:ChangeType::Added},now);},Err(e)=>{w.fail(&e,now);if !is_missing(&e){pending.error=Some(e);}}}
+            }
+            if w.state==WatchState::Registered {
+                let mut topology=false;let mut failure=None;
+                for _ in 0..read_budget.min(64){
+                    let Some(backend)=w.backend.as_ref()else{break;};
+                    let answer=linux::read(backend.raw(),&mut bytes);
+                    if answer==-11||answer==0{break;}if answer==-4{continue;}
+                    if answer<0{failure=Some(os_error(answer,&w.root));break;}
+                    let decoded=match events(&bytes[..answer as usize]){Ok(e)=>e,Err(e)=>{failure=Some(e);break;}};
+                    for e in decoded {
+                        if e.mask&IN_Q_OVERFLOW!=0{pending.error=Some(WatchError::QueueOverflow);topology=true;continue;}
+                        let Some(dir)=backend.directories.get(&e.wd)else{topology=true;continue;};
+                        if e.mask&(IN_IGNORED|IN_UNMOUNT|IN_MOVE_SELF|IN_DELETE_SELF)!=0{topology=true;}
+                        let path=if e.name.is_empty(){dir.clone()}else{
+                            let Ok(name)=std::str::from_utf8(e.name)else{pending.error=Some(WatchError::InvalidName);topology=true;continue;};
+                            if name.contains('/')||name=="."||name==".."{pending.error=Some(WatchError::InvalidName);topology=true;continue;}dir.join(name)
+                        };
+                        let directory=e.mask&IN_ISDIR!=0;
+                        if w.recursive&&directory&&e.mask&(IN_CREATE|IN_DELETE|IN_MOVED_FROM|IN_MOVED_TO)!=0{topology=true;}
+                        let Some(path)=w.covers(&path)else{continue;};
+                        let kind=if e.mask&(IN_DELETE|IN_MOVED_FROM|IN_DELETE_SELF|IN_MOVE_SELF)!=0{ChangeType::Deleted}
+                            else if e.mask&(IN_CREATE|IN_MOVED_TO)!=0{ChangeType::Added}
+                            else if e.mask&(IN_MODIFY|IN_ATTRIB|IN_CLOSE_WRITE)!=0{ChangeType::Updated}else{continue;};
+                        pending.push(Change{path,kind},now);
+                    }
+                }
+                if let Some(error)=failure{pending.error=Some(error.clone());w.fail(&error,now);}
+                else if topology {
+                    // Rebuild canonical directory registrations, dropping any
+                    // queued old-descriptor paths. A rescan is mandatory to
+                    // reconcile moves or events during the rebuild window.
+                    w.pending_rescan=true;
+                    if let Err(error)=w.start(){w.fail(&error,now);if !is_missing(&error){pending.error=Some(error);}}
+                }
+            }
+            pending.rescan|=w.pending_rescan;w.pending_rescan=false;
+            if pending.ready(now,force){
+                let mut p=std::mem::take(pending);
+                result.push(WatchBatch{id,changes:coalesce(std::mem::take(&mut p.changes),false),rescan_required:p.rescan,error:p.error});
+            }
+        }result
+    }
+}

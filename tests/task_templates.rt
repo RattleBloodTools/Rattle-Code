@@ -1,0 +1,27 @@
+
+    use super::*;
+
+    
+    fn others_template_parses_after_stripping_comments() {
+        let all = templates();
+        assert_eq!(all.len(), 4);
+        let others = all.iter().find(|t| t.label == "Others").unwrap();
+        let json: String = others
+            .content
+            .lines()
+            .filter(|line| !line.trim_start().starts_with("//"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let mut errors = Vec::new();
+        let value = crate::json::parse(&json, &mut errors, crate::json::ParseOptions::default()).unwrap();
+        assert!(errors.is_empty());
+        assert_eq!(value.get("tasks").unwrap().at(0).unwrap().get("label").unwrap(), &crate::json_value::Value::String("echo".to_owned()));
+    }
+
+
+fn every_template_parses(){ for template in templates(){ let mut errors=Vec::new(); let value=crate::json::parse(template.content, &mut errors, crate::json::ParseOptions::default()); assert!(errors.is_empty()); assert!(value.unwrap().get("tasks").is_some()); }}
+
+pub fn run(){
+others_template_parses_after_stripping_comments();
+every_template_parses();
+}

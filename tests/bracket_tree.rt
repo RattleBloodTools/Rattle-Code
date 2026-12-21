@@ -1,0 +1,210 @@
+
+    
+
+    use super::*;
+
+    /// One `Other` token per line that may hold brackets, as `TokenizedDocument` in the upstream tests.
+    fn brackets_of(text: &str, config: Value) -> Vec<(isize, Range<usize>, bool)> {
+        let languages = HashMap::from([("test".to_string(), LanguageBrackets::new("test", &config))]);
+        let style = Style { font_style: 0, foreground: 1, background: 2 };
+        let span = Span { end: text.len(), language: "test", token_type: StandardTokenType::Other, balanced_brackets: true, style };
+        DocumentBrackets::new(&[(text, vec![span])], &languages).line(0).into_iter().map(|b| (b.level, b.range, b.invalid)).collect()
+    }
+
+    fn colorized_config() -> Value {
+        Value::Object(vec![("brackets".to_string(),Value::Array(vec![Value::Array(vec![Value::String("<".to_string()),Value::String(">".to_string())])])),("colorizedBracketPairs".to_string(),Value::Array(vec![Value::Array(vec![Value::String("{".to_string()),Value::String("}".to_string())]),Value::Array(vec![Value::String("[".to_string()),Value::String("]".to_string())]),Value::Array(vec![Value::String("(".to_string()),Value::String(")".to_string())])]))].into_iter().collect())
+    }
+
+    /// brackets.test.ts "Basic".
+    
+    fn closing_brackets_close_every_opening_they_pair_with() {
+        let config = Value::Object(vec![("brackets".to_string(),Value::Array(vec![Value::Array(vec![Value::String("{".to_string()),Value::String("}".to_string())]),Value::Array(vec![Value::String("[".to_string()),Value::String("]".to_string())]),Value::Array(vec![Value::String("(".to_string()),Value::String(")".to_string())]),Value::Array(vec![Value::String("begin".to_string()),Value::String("end".to_string())]),Value::Array(vec![Value::String("case".to_string()),Value::String("endcase".to_string())]),Value::Array(vec![Value::String("casez".to_string()),Value::String("endcase".to_string())]),Value::Array(vec![Value::String("\\left(".to_string()),Value::String("\\right)".to_string())]),Value::Array(vec![Value::String("\\left(".to_string()),Value::String("\\right.".to_string())]),Value::Array(vec![Value::String("\\left.".to_string()),Value::String("\\right)".to_string())]),Value::Array(vec![Value::String("\\left[".to_string()),Value::String("\\right]".to_string())]),Value::Array(vec![Value::String("\\left[".to_string()),Value::String("\\right.".to_string())]),Value::Array(vec![Value::String("\\left.".to_string()),Value::String("\\right]".to_string())])]))].into_iter().collect());
+        let brackets = LanguageBrackets::new("testMode1", &config);
+        let token = |text: &str| {
+            let token = brackets.token(text).unwrap();
+            let strip = |id: &str| id.trim_start_matches("testMode1:::").to_string();
+            (token.opening, strip(&token.id), token.ids.clone())
+        };
+        let ids = |texts: &[&str]| BracketIds::of(&texts.iter().map(|text| format!("testMode1:::{text}")).collect::<Vec<_>>());
+        assert_eq!(token("begin"), (true, "begin".into(), ids(&["begin"])));
+        assert_eq!(token("\\left."), (true, "\\left.".into(), ids(&["\\left."])));
+        assert_eq!(token("end"), (false, "begin".into(), ids(&["begin"])));
+        assert_eq!(token("endcase"), (false, "case".into(), ids(&["case", "casez"])));
+        assert_eq!(token("\\right)"), (false, "\\left(".into(), ids(&["\\left(", "\\left."])));
+        assert_eq!(token("\\right."), (false, "\\left(".into(), ids(&["\\left(", "\\left["])));
+        assert_eq!(token("\\right]"), (false, "\\left[".into(), ids(&["\\left[", "\\left."])));
+    }
+
+    /// getBracketPairsInRange.test.ts "getBracketsInRange"; ranges are 0-based byte offsets.
+    
+    fn levels_follow_the_nesting() {
+        let levels: Vec<isize> = brackets_of(" { [ ( [ [ (  ) ] ] ) ] } { } ", colorized_config()).into_iter().map(|(level, ..)| level).collect();
+        assert_eq!(levels, [0, 1, 2, 3, 4, 5, 5, 4, 3, 2, 1, 0, 0, 0]);
+    }
+
+    /// "Test Error Brackets".
+    
+    fn unclosed_and_unexpected_brackets_are_invalid() {
+        assert_eq!(brackets_of(" { () ] ", colorized_config()), [(0, 1..2, true), (1, 3..4, false), (1, 4..5, false), (0, 6..7, true)]);
+    }
+
+    /// "colorizedBracketsVSBrackets" with only the colorized brackets.
+    
+    fn pairs_that_are_not_colorized_add_no_level() {
+        assert_eq!(
+            brackets_of(" {} [<()>] <{>} ", colorized_config()),
+            [(0, 1..2, false), (0, 2..3, false), (0, 4..5, false), (1, 6..7, false), (1, 7..8, false), (0, 9..10, false), (0, 12..13, true), (-1, 14..15, true)]
+        );
+    }
+
+    
+    fn matches_the_touched_bracket_else_the_enclosing_pair() {
+        let text = "{ (abc), [def] }";
+        let languages = HashMap::from([("test".to_string(), LanguageBrackets::new("test", &Value::Object(vec![("brackets".to_string(),Value::Array(vec![Value::Array(vec![Value::String("{".to_string()),Value::String("}".to_string())]),Value::Array(vec![Value::String("[".to_string()),Value::String("]".to_string())]),Value::Array(vec![Value::String("(".to_string()),Value::String(")".to_string())])]))].into_iter().collect())))]);
+        let style = Style { font_style: 0, foreground: 1, background: 2 };
+        let span = Span { end: text.len(), language: "test", token_type: StandardTokenType::Other, balanced_brackets: true, style };
+        let brackets = DocumentBrackets::new(&[(text, vec![span])], &languages);
+        let ranges = |pair: Option<[BracketRange; 2]>| pair.map(|[open, close]| (open.1.clone(), close.1.clone()));
+        assert_eq!(ranges(brackets.match_bracket(0, 2)), Some((2..3, 6..7)));
+        // Right after ")": a bracket touches the position from either side.
+        assert_eq!(ranges(brackets.match_bracket(0, 7)), Some((2..3, 6..7)));
+        assert_eq!(ranges(brackets.match_bracket(0, 1)), Some((0..1, 15..16)));
+        assert_eq!(ranges(brackets.match_bracket(0, 4)), None);
+        assert_eq!(ranges(brackets.enclosing_brackets(0, 4)), Some((2..3, 6..7)));
+        assert_eq!(ranges(brackets.enclosing_brackets(0, 8)), Some((0..1, 15..16)));
+        assert_eq!(ranges(brackets.enclosing_brackets(0, 0)), None);
+        // Between ")(" both brackets touch; the one starting later wins.
+        let text = "()()";
+        let span = Span { end: text.len(), ..span };
+        let brackets = DocumentBrackets::new(&[(text, vec![span])], &languages);
+        assert_eq!(ranges(brackets.match_bracket(0, 2)), Some((2..3, 3..4)));
+    }
+
+    
+    fn a_bracket_pair_guide_runs_at_the_least_indent_of_its_lines() {
+        let text = ["function f() {", "    if (a) {", "        b();", "    }", "}"].map(String::from);
+        let languages = HashMap::from([("test".to_string(), LanguageBrackets::new("test", &Value::Object(vec![("brackets".to_string(),Value::Array(vec![Value::Array(vec![Value::String("{".to_string()),Value::String("}".to_string())]),Value::Array(vec![Value::String("(".to_string()),Value::String(")".to_string())])]))].into_iter().collect())))]);
+        let style = Style { font_style: 0, foreground: 1, background: 2 };
+        let spans: Vec<_> = text.iter().map(|line| (line.as_str(), vec![Span { end: line.len(), language: "test", token_type: StandardTokenType::Other, balanced_brackets: true, style }])).collect();
+        let pairs = DocumentBrackets::new(&spans, &languages).pairs_in_lines(0..5);
+        let columns = |guides: Vec<Vec<BracketGuide>>| guides.into_iter().map(|line| line.into_iter().map(|guide| (guide.visible_column, guide.level, guide.active, guide.horizontal)).collect::<Vec<_>>()).collect::<Vec<_>>();
+        let all = BracketGuideOptions { include_inactive: true, highlight_active: true, horizontal: HorizontalGuides::Disabled };
+        let guides = columns(bracket_guides(&pairs, &text, 4, 0..5, None, &all));
+        let vertical = |column, level| (Some(column), level, false, None);
+        assert_eq!(guides, [vec![vertical(1, 0)], vec![vertical(1, 0), vertical(5, 1)], vec![vertical(1, 0), vertical(5, 1)], vec![vertical(1, 0)], vec![]]);
+        // "active": only the innermost pair around the cursor, with its top line out to the opening bracket.
+        let active = BracketGuideOptions { include_inactive: false, highlight_active: true, horizontal: HorizontalGuides::EnabledForActive };
+        let guides = columns(bracket_guides(&pairs, &text, 4, 1..4, Some((2, 8)), &active));
+        assert_eq!(guides, [vec![(Some(5), 1, true, None), (Some(5), 1, true, Some((false, 11)))], vec![(Some(5), 1, true, None)], vec![]]);
+    }
+
+    
+    fn an_unclosed_pair_ends_where_its_parse_ended() {
+        let text = ["{", "    (", "    x", "}"].map(String::from);
+        let languages = HashMap::from([("test".to_string(), LanguageBrackets::new("test", &Value::Object(vec![("brackets".to_string(),Value::Array(vec![Value::Array(vec![Value::String("{".to_string()),Value::String("}".to_string())]),Value::Array(vec![Value::String("(".to_string()),Value::String(")".to_string())])]))].into_iter().collect())))]);
+        let style = Style { font_style: 0, foreground: 1, background: 2 };
+        let spans: Vec<_> = text.iter().map(|line| (line.as_str(), vec![Span { end: line.len(), language: "test", token_type: StandardTokenType::Other, balanced_brackets: true, style }])).collect();
+        let pairs = DocumentBrackets::new(&spans, &languages).pairs_in_lines(0..4);
+        assert_eq!(pairs.iter().map(|pair| pair.end).collect::<Vec<_>>(), [(3, 1), (3, 0)]);
+        // The `}` closes `{` and ends the unclosed `(` before it, so the cursor there is in `{` only.
+        let active = BracketGuideOptions { include_inactive: false, highlight_active: true, horizontal: HorizontalGuides::Disabled };
+        let guides = bracket_guides(&pairs, &text, 4, 0..4, Some((3, 0)), &active);
+        assert!(guides.iter().flatten().all(|guide| guide.active && guide.level == 0) && guides.iter().flatten().count() > 0, "{guides:?}");
+    }
+
+    
+    fn word_brackets_need_word_boundaries() {
+        let config = Value::Object(vec![("brackets".to_string(),Value::Array(vec![Value::Array(vec![Value::String("begin".to_string()),Value::String("end".to_string())])]))].into_iter().collect());
+        assert_eq!(brackets_of("begin x beginning end", config), [(0, 0..5, false), (0, 18..21, false)]);
+    }
+
+    /// `createTextModelWithColorizedBracketPairs` of getBracketPairsInRange.test.ts over one line.
+    fn colorized_document(text: &str) -> DocumentBrackets {
+        let languages = HashMap::from([("test".to_string(), LanguageBrackets::new("test", &colorized_config()))]);
+        let style = Style { font_style: 0, foreground: 1, background: 2 };
+        let span = Span { end: text.len(), language: "test", token_type: StandardTokenType::Other, balanced_brackets: true, style };
+        DocumentBrackets::new(&[(text, vec![span])], &languages)
+    }
+
+    /// Each pair as (level, open, close) byte ranges on line 0.
+    fn pairs_between(text: &str, from: usize, to: usize) -> Vec<(usize, Range<usize>, Option<Range<usize>>)> {
+        colorized_document(text).pairs_in((0, from), (0, to)).into_iter().map(|pair| (pair.level, pair.open.1, pair.close.map(|close| close.1))).collect()
+    }
+
+    /// getBracketPairsInRange.test.ts "Basic 1", "Basic 2", "Basic Empty" and "Basic All", the markers at byte offsets.
+    
+    fn pairs_in_range_are_the_pairs_that_touch_it() {
+        let text = "{ ( []  ) [  { } ] () } []";
+        assert_eq!(pairs_between(text, 7, 12), [(0, 0..1, Some(22..23)), (1, 2..3, Some(8..9)), (1, 10..11, Some(17..18))]);
+        assert_eq!(pairs_between(text, 7, 8), [(0, 0..1, Some(22..23)), (1, 2..3, Some(8..9))]);
+        assert_eq!(pairs_between("  { ( [] ) [  { } ] () } []", 0, 1), []);
+        let all = pairs_between(" { ( [] ) [  { } ] () } [] ", 0, 27);
+        let expected = [(0, 1..2, 22..23), (1, 3..4, 8..9), (2, 5..6, 6..7), (1, 10..11, 17..18), (2, 13..14, 15..16), (1, 19..20, 20..21), (0, 24..25, 25..26)];
+        assert_eq!(all, expected.map(|(level, open, close)| (level, open, Some(close))));
+    }
+
+    /// A tree of brackets over `lines`, one `Other` token per line, as `TokenStore` keeps it.
+    fn cached_document(cache: &mut BracketCache, lines: &[String], languages: &HashMap<String, LanguageBrackets>) -> DocumentBrackets {
+        let style = Style { font_style: 0, foreground: 1, background: 2 };
+        cache.document(lines, |index| {
+            let span = Span { end: lines[index].len(), language: "test", token_type: StandardTokenType::Other, balanced_brackets: true, style };
+            line_brackets(&lines[index], &[span], languages)
+        })
+    }
+
+    fn first_pair(node: &Arc<Node>) -> Option<&Arc<Node>> {
+        match &**node {
+            Node::Pair { .. } => Some(node),
+            _ => node.children().find_map(first_pair),
+        }
+    }
+
+    /// `parseDocument` with the tree before an edit reuses the pairs the edit left.
+    
+    fn an_edit_reuses_the_pairs_before_it() {
+        let languages = HashMap::from([("test".to_string(), LanguageBrackets::new("test", &colorized_config()))]);
+        let mut lines: Vec<String> = ["{ ( [] ) }", "x", "(y)"].map(String::from).into();
+        let mut cache = BracketCache::new(lines.len());
+        let before = cached_document(&mut cache, &lines, &languages);
+        lines[2] = "(z))".to_string();
+        cache.accept_edit(2, 2, 1);
+        let after = cached_document(&mut cache, &lines, &languages);
+        assert!(Arc::ptr_eq(first_pair(&before.root).unwrap(), first_pair(&after.root).unwrap()));
+        assert_eq!(after.line(2).len(), 3);
+    }
+
+    /// The tree after random line edits holds the brackets and pairs of a tree parsed from scratch.
+    
+    fn edits_leave_the_tree_a_fresh_parse_builds() {
+        let languages = HashMap::from([("test".to_string(), LanguageBrackets::new("test", &colorized_config()))]);
+        let mut seed = 0x2545_f491_4f6c_dd1du64;
+        let mut next = |bound: usize| {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            (seed % bound as u64) as usize
+        };
+        let alphabet = ['{', '}', '(', ')', '[', ']', '<', '>', ' ', 'a'];
+        let random_line = |next: &mut dyn FnMut(usize) -> usize| (0..next(12)).map(|_| alphabet[next(alphabet.len())]).collect::<String>();
+        let mut lines: Vec<String> = (0..40).map(|_| random_line(&mut next)).collect();
+        let mut cache = BracketCache::new(lines.len());
+        for _ in 0..300 {
+            let start = next(lines.len());
+            let end = start + next((lines.len() - start).min(3));
+            let new_lines: Vec<String> = (0..1 + next(3)).map(|_| random_line(&mut next)).collect();
+            cache.accept_edit(start, end, new_lines.len());
+            lines.splice(start..=end, new_lines);
+            let edited = cached_document(&mut cache, &lines, &languages);
+            let style = Style { font_style: 0, foreground: 1, background: 2 };
+            let spans: Vec<_> = lines.iter().map(|text| (text.as_str(), vec![Span { end: text.len(), language: "test", token_type: StandardTokenType::Other, balanced_brackets: true, style }])).collect();
+            let fresh = DocumentBrackets::new(&spans, &languages);
+            let all = 0..lines.len();
+            let pairs = |document: &DocumentBrackets| document.pairs_in_lines(all.clone()).into_iter().map(|pair| (pair.open, pair.close, pair.end, pair.level)).collect::<Vec<_>>();
+            assert_eq!(pairs(&edited), pairs(&fresh), "{lines:?}");
+            for line in all.clone() {
+                assert_eq!(edited.line(line), fresh.line(line), "line {line} of {lines:?}");
+            }
+        }
+    }
+
+pub fn run(){tree::run_checks();closing_brackets_close_every_opening_they_pair_with();levels_follow_the_nesting();unclosed_and_unexpected_brackets_are_invalid();pairs_that_are_not_colorized_add_no_level();matches_the_touched_bracket_else_the_enclosing_pair();a_bracket_pair_guide_runs_at_the_least_indent_of_its_lines();an_unclosed_pair_ends_where_its_parse_ended();word_brackets_need_word_boundaries();pairs_in_range_are_the_pairs_that_touch_it();an_edit_reuses_the_pairs_before_it();edits_leave_the_tree_a_fresh_parse_builds();}

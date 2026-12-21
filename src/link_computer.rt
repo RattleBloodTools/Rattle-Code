@@ -1,0 +1,195 @@
+// Adapted from RSCode: native/crates/app/src/link_computer.rs
+//! URL detection in plain text lines (editor/common/languages/linkComputer.ts), used by the terminal's
+//! URI link detector (terminalUriLinkDetector.ts). Columns count chars, where upstream counts UTF-16
+//! code units: the two differ only for chars outside the BMP.
+
+/// `ILink` on one line: 1-based `line_number`, 1-based `start_column`, exclusive `end_column`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Link {
+    pub line_number: usize,
+    pub start_column: usize,
+    pub end_column: usize,
+    pub url: String,
+}
+
+/// `State` of the `http://`, `https://` and `file://` state machine.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum State {
+    Invalid,
+    Start,
+    H,
+    Ht,
+    Htt,
+    Http,
+    F,
+    Fi,
+    Fil,
+    BeforeColon,
+    AfterColon,
+    AlmostThere,
+    End,
+    Accept,
+}
+
+/// `getStateMachine().nextState`
+fn next_state(state: State, ch: char) -> State {
+    match (state, ch.to_ascii_lowercase()) {
+        (State::Start, 'h') => State::H,
+        (State::Start, 'f') => State::F,
+        (State::H, 't') => State::Ht,
+        (State::Ht, 't') => State::Htt,
+        (State::Htt, 'p') => State::Http,
+        (State::Http, 's') => State::BeforeColon,
+        (State::Http, ':') => State::AfterColon,
+        (State::F, 'i') => State::Fi,
+        (State::Fi, 'l') => State::Fil,
+        (State::Fil, 'e') => State::BeforeColon,
+        (State::BeforeColon, ':') => State::AfterColon,
+        (State::AfterColon, '/') => State::AlmostThere,
+        (State::AlmostThere, '/') => State::End,
+        _ => State::Invalid,
+    }
+}
+
+/// `CharacterClass`
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum CharacterClass {
+    None,
+    ForceTermination,
+    CannotEndIn,
+}
+
+/// `getClassifier().get`
+fn classify(ch: char) -> CharacterClass {
+    const FORCE_TERMINATION_CHARACTERS: &str = " \t<>'\"、。｡､，．：；‘〈「『〔（［｛｢｣｝］）〕』」〉’｀～…|";
+    const CANNOT_END_WITH_CHARACTERS: &str = ".,;:";
+    if FORCE_TERMINATION_CHARACTERS.contains(ch) {
+        CharacterClass::ForceTermination
+    } else if CANNOT_END_WITH_CHARACTERS.contains(ch) {
+        CharacterClass::CannotEndIn
+    } else {
+        CharacterClass::None
+    }
+}
+
+/// `LinkComputer._createLink`
+fn create_link(line: &[char], line_number: usize, link_begin_index: usize, link_end_index: usize) -> Link {
+    let mut last_included_char_index = link_end_index - 1;
+    loop {
+        if classify(line[last_included_char_index]) != CharacterClass::CannotEndIn {
+            break;
+        }
+        last_included_char_index -= 1;
+        if last_included_char_index <= link_begin_index {
+            break;
+        }
+    }
+
+    if link_begin_index > 0 {
+        let before_link = line[link_begin_index - 1];
+        let last_in_link = line[last_included_char_index];
+        if matches!((before_link, last_in_link), ('(', ')') | ('[', ']') | ('{', '}')) {
+            last_included_char_index -= 1;
+        }
+    }
+
+    Link {
+        line_number,
+        start_column: link_begin_index + 1,
+        end_column: last_included_char_index + 2,
+        url: line[link_begin_index..last_included_char_index + 1].iter().collect(),
+    }
+}
+
+/// `LinkComputer.computeLinks`, over the lines of an `ILinkComputerTarget`.
+pub fn compute_links(lines: &[&str]) -> Vec<Link> {
+    let mut result = Vec::new();
+    for (line_index, line) in lines.iter().enumerate() {
+        let line_number = line_index + 1;
+        let line: Vec<char> = line.chars().collect();
+
+        let mut link_begin_index = 0;
+        let mut link_begin_ch = '\0';
+        let mut state = State::Start;
+        let mut has_open_parens = false;
+        let mut has_open_square_bracket = false;
+        let mut in_square_brackets = false;
+        let mut has_open_curly_bracket = false;
+
+        for (j, &ch) in line.iter().enumerate() {
+            let mut reset_state_machine = false;
+
+            if state == State::Accept {
+                let ch_class = match ch {
+                    '(' => {
+                        has_open_parens = true;
+                        CharacterClass::None
+                    }
+                    ')' if has_open_parens => CharacterClass::None,
+                    ')' => CharacterClass::ForceTermination,
+                    '[' => {
+                        in_square_brackets = true;
+                        has_open_square_bracket = true;
+                        CharacterClass::None
+                    }
+                    ']' => {
+                        in_square_brackets = false;
+                        if has_open_square_bracket { CharacterClass::None } else { CharacterClass::ForceTermination }
+                    }
+                    '{' => {
+                        has_open_curly_bracket = true;
+                        CharacterClass::None
+                    }
+                    '}' if has_open_curly_bracket => CharacterClass::None,
+                    '}' => CharacterClass::ForceTermination,
+                    // A quote is part of the link only when another quote opened it.
+                    '\'' | '"' | '`' if link_begin_ch == ch => CharacterClass::ForceTermination,
+                    '\'' | '"' | '`' if matches!(link_begin_ch, '\'' | '"' | '`') => CharacterClass::None,
+                    '\'' | '"' | '`' => CharacterClass::ForceTermination,
+                    '*' if link_begin_ch == '*' => CharacterClass::ForceTermination,
+                    '*' => CharacterClass::None,
+                    ' ' if in_square_brackets => CharacterClass::None,
+                    ' ' => CharacterClass::ForceTermination,
+                    _ => classify(ch),
+                };
+                if ch_class == CharacterClass::ForceTermination {
+                    result.push(create_link(&line, line_number, link_begin_index, j));
+                    reset_state_machine = true;
+                }
+            } else if state == State::End {
+                // The authority may be an IPv6 address in [ and ].
+                let ch_class = if ch == '[' {
+                    has_open_square_bracket = true;
+                    CharacterClass::None
+                } else {
+                    classify(ch)
+                };
+                if ch_class == CharacterClass::ForceTermination {
+                    reset_state_machine = true;
+                } else {
+                    state = State::Accept;
+                }
+            } else {
+                state = next_state(state, ch);
+                if state == State::Invalid {
+                    reset_state_machine = true;
+                }
+            }
+
+            if reset_state_machine {
+                state = State::Start;
+                has_open_parens = false;
+                has_open_square_bracket = false;
+                has_open_curly_bracket = false;
+                link_begin_index = j + 1;
+                link_begin_ch = ch;
+            }
+        }
+
+        if state == State::Accept {
+            result.push(create_link(&line, line_number, link_begin_index, line.len()));
+        }
+    }
+    result
+}
+

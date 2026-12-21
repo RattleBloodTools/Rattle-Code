@@ -1,0 +1,107 @@
+
+    
+
+    use super::*;
+
+    fn extension(id: &str, contributes: Value) -> ScannedExtension {
+        ScannedExtension { id: id.into(), location: "/ext/schemas".into(), description: Value::Object(vec![("contributes".to_owned(),Value::from((contributes).clone()))].into_iter().collect()).into() }
+    }
+
+    
+    fn invalid_json_validation_is_an_extension_message() {
+        use Severity::{Error, Warning};
+        record(&[
+            extension("test.json-validation", Value::Object(vec![("jsonValidation".to_owned(),Value::Array(vec![Value::Object(vec![("fileMatch".to_owned(),Value::String("a.json".to_owned())),("url".to_owned(),Value::String("./a.schema.json".to_owned()))].into_iter().collect()),Value::Object(vec![("fileMatch".to_owned(),Value::Array(vec![Value::String("b.json".to_owned()),Value::from((2).clone())])),("url".to_owned(),Value::String("./b.json".to_owned()))].into_iter().collect()),Value::Object(vec![("fileMatch".to_owned(),Value::String("c.json".to_owned()))].into_iter().collect()),Value::Object(vec![("fileMatch".to_owned(),Value::String("d.json".to_owned())),("url".to_owned(),Value::String("./../d.schema.json".to_owned()))].into_iter().collect()),Value::Object(vec![("fileMatch".to_owned(),Value::String("e.json".to_owned())),("url".to_owned(),Value::String("e.schema.json".to_owned()))].into_iter().collect()),Value::Object(vec![("fileMatch".to_owned(),Value::String("f.json".to_owned())),("url".to_owned(),Value::String("https://example.com/f.json".to_owned()))].into_iter().collect())])),("jsonValidationRegistry".to_owned(),Value::Array(vec![Value::Object(vec![("url".to_owned(),Value::String("catalog.json".to_owned()))].into_iter().collect()),Value::Null,Value::Object(vec![("url".to_owned(),Value::String("./../c d.json".to_owned()))].into_iter().collect())]))].into_iter().collect())),
+            extension("test.json-validation-2", Value::Object(vec![("jsonValidation".to_owned(),Value::Object(crate::json_value::Map::new()))].into_iter().collect())),
+            extension("test.json-validation-3", Value::Object(vec![("jsonValidation".to_owned(),Value::String("x".to_owned())),("jsonValidationRegistry".to_owned(),Value::Object(crate::json_value::Map::new()))].into_iter().collect())),
+        ]);
+        let expected = |messages: &[(Severity, &str)]| messages.iter().map(|(severity, message)| (*severity, message.to_string())).collect::<Vec<_>>();
+        assert_eq!(messages("test.json-validation"), expected(&[
+            (Error, "'configuration.jsonValidation.fileMatch' must be defined as a string or an array of strings."),
+            (Error, "'configuration.jsonValidation.url' must be a URL or relative path"),
+            (Warning, "Expected `contributes.jsonValidation.url` (file:///ext/d.schema.json) to be included inside extension's folder (/ext/schemas). This might make the extension non-portable."),
+            (Error, "'configuration.jsonValidation.url' must be an absolute URL or start with './'  to reference schemas located in the extension."),
+            (Error, "'configuration.jsonValidationRegistry.url' must be an absolute URI or start with './' to reference a registry located in the extension."),
+            (Error, "'configuration.jsonValidationRegistry.url' must be a URI or relative path"),
+            (Warning, "Expected `contributes.jsonValidationRegistry.url` (file:///ext/c%20d.json) to be included inside extension's folder (/ext/schemas). This might make the extension non-portable."),
+        ]));
+        assert_eq!(messages("test.json-validation-2"), expected(&[(Error, "'configuration.jsonValidation' must be a array")]));
+        assert_eq!(messages("test.json-validation-3"), expected(&[(Error, "'configuration.jsonValidationRegistry' must be an array")]), "the first array error ends the jsonValidation handler");
+    }
+
+    
+    fn invalid_colors_and_icons_are_extension_messages() {
+        let cases = [
+            ("colors", Value::Object(crate::json_value::Map::new()), "'configuration.colors' must be a array"),
+            ("colors", Value::Array(vec![Value::Object(vec![("id".to_owned(),Value::String("".to_owned()))].into_iter().collect())]), "'configuration.colors.id' must be defined and can not be empty"),
+            ("colors", Value::Array(vec![Value::Object(vec![("id".to_owned(),Value::String(".a".to_owned()))].into_iter().collect())]), "'configuration.colors.id' must only contain letters, digits and dots and can not start with a dot"),
+            ("colors", Value::Array(vec![Value::Object(vec![("id".to_owned(),Value::String("a.b".to_owned()))].into_iter().collect())]), "'configuration.colors.description' must be defined and can not be empty"),
+            ("colors", Value::Array(vec![Value::Object(vec![("id".to_owned(),Value::String("a.b".to_owned())),("description".to_owned(),Value::String("d".to_owned())),("defaults".to_owned(),Value::Object(vec![("light".to_owned(),Value::String("#fff".to_owned()))].into_iter().collect()))].into_iter().collect())]), "'configuration.colors.defaults' must be defined and must contain 'light' and 'dark'"),
+            ("colors", Value::Array(vec![Value::Object(vec![("id".to_owned(),Value::String("a.b".to_owned())),("description".to_owned(),Value::String("d".to_owned())),("defaults".to_owned(),Value::Object(vec![("light".to_owned(),Value::String("#fff".to_owned())),("dark".to_owned(),Value::String("#000".to_owned())),("highContrast".to_owned(),Value::from((1).clone()))].into_iter().collect()))].into_iter().collect())]), "If defined, 'configuration.colors.defaults.highContrast' must be a string."),
+            ("colors", Value::Array(vec![Value::Object(vec![("id".to_owned(),Value::String("a.b".to_owned())),("description".to_owned(),Value::String("d".to_owned())),("defaults".to_owned(),Value::Object(vec![("light".to_owned(),Value::String("".to_owned())),("dark".to_owned(),Value::String("#000".to_owned())),("highContrastLight".to_owned(),Value::String("#fff".to_owned()))].into_iter().collect()))].into_iter().collect())]), "configuration.colors.defaults.light must be either a color value in hex (#RRGGBB[AA] or #RGB[A]) or the identifier of a themable color which provides the default."),
+            ("icons", Value::String("x".to_owned()), "'configuration.icons' must be an object with the icon names as properties."),
+            ("icons", Value::Object(vec![("single".to_owned(),Value::Object(crate::json_value::Map::new()))].into_iter().collect()), "'configuration.icons' keys represent the icon id and can only contain letter, digits and minuses. They need to consist of at least two segments in the form `component-iconname`."),
+            ("icons", Value::Object(vec![("my-icon".to_owned(),Value::Object(vec![("description".to_owned(),Value::String("".to_owned()))].into_iter().collect()))].into_iter().collect()), "'configuration.icons.description' must be defined and can not be empty"),
+            ("icons", Value::Object(vec![("my-icon".to_owned(),Value::Object(vec![("description".to_owned(),Value::String("d".to_owned())),("default".to_owned(),Value::Object(vec![("fontPath".to_owned(),Value::String("f.ttf".to_owned()))].into_iter().collect()))].into_iter().collect()))].into_iter().collect()), "'configuration.icons.default' must be either a reference to the id of an other theme icon (string) or a icon definition (object) with properties `fontPath` and `fontCharacter`."),
+            ("icons", Value::Object(vec![("my-icon".to_owned(),Value::Object(vec![("description".to_owned(),Value::String("d".to_owned())),("default".to_owned(),Value::Object(vec![("fontPath".to_owned(),Value::String("f.otf".to_owned())),("fontCharacter".to_owned(),Value::String("\\E001".to_owned()))].into_iter().collect()))].into_iter().collect()))].into_iter().collect()), "Expected `contributes.icons.default.fontPath` to have file extension 'woff', woff2' or 'ttf', is 'otf'."),
+            ("icons", Value::Object(vec![("my-icon".to_owned(),Value::Object(vec![("description".to_owned(),Value::String("d".to_owned())),("default".to_owned(),Value::Object(vec![("fontPath".to_owned(),Value::String("../f.woff".to_owned())),("fontCharacter".to_owned(),Value::String("\\E001".to_owned()))].into_iter().collect()))].into_iter().collect()))].into_iter().collect()), "Expected `contributes.icons.default.fontPath` (/ext/f.woff) to be included inside extension's folder (/ext/f.woff)."),
+        ];
+        for (index, (point, value, message)) in cases.into_iter().enumerate() {
+            let id = format!("test.theme-point-{index}");
+            record(&[extension(&id, Value::Object(vec![(point.to_owned(),Value::from((value).clone()))].into_iter().collect()))]);
+            let messages: Vec<String> = messages(&id).into_iter().map(|(_, message)| message).collect();
+            assert_eq!(messages, [message]);
+        }
+        record(&[extension("test.theme-point-first", Value::Object(vec![("colors".to_owned(),Value::Object(crate::json_value::Map::new())),("icons".to_owned(),Value::from((1).clone()))].into_iter().collect())), extension("test.theme-point-later", Value::Object(vec![("colors".to_owned(),Value::Object(crate::json_value::Map::new())),("icons".to_owned(),Value::from((1).clone()))].into_iter().collect()))]);
+        assert_eq!(messages("test.theme-point-first").len(), 2);
+        assert!(messages("test.theme-point-later").is_empty(), "a message ends the handler before the next extension");
+        record(&[extension("test.theme-point-valid", Value::Object(vec![("colors".to_owned(),Value::Array(vec![Value::Object(vec![("id".to_owned(),Value::String("my.color_1".to_owned())),("description".to_owned(),Value::String("d".to_owned())),("defaults".to_owned(),Value::Object(vec![("light".to_owned(),Value::String("#fff".to_owned())),("dark".to_owned(),Value::String("editor.background".to_owned())),("highContrast".to_owned(),Value::Null)].into_iter().collect()))].into_iter().collect())])),("icons".to_owned(),Value::Object(vec![("my-icon".to_owned(),Value::Object(vec![("description".to_owned(),Value::String("d".to_owned())),("default".to_owned(),Value::String("gear".to_owned()))].into_iter().collect())),("my-font-icon".to_owned(),Value::Object(vec![("description".to_owned(),Value::String("d".to_owned())),("default".to_owned(),Value::Object(vec![("fontPath".to_owned(),Value::String("./f.woff2".to_owned())),("fontCharacter".to_owned(),Value::String("\\E001".to_owned()))].into_iter().collect()))].into_iter().collect()))].into_iter().collect()))].into_iter().collect()))]);
+        assert!(messages("test.theme-point-valid").is_empty());
+    }
+
+    
+    fn invalid_semantic_token_contributions_are_extension_messages() {
+        record(&[extension("test.semantic-tokens", Value::Object(vec![("semanticTokenTypes".to_owned(),Value::Array(vec![Value::Object(vec![("description".to_owned(),Value::String("d".to_owned()))].into_iter().collect()),Value::Object(vec![("id".to_owned(),Value::String("bad.id".to_owned())),("description".to_owned(),Value::String("d".to_owned()))].into_iter().collect()),Value::Object(vec![("id".to_owned(),Value::String("type".to_owned())),("superType".to_owned(),Value::String("bad super".to_owned())),("description".to_owned(),Value::String("d".to_owned()))].into_iter().collect()),Value::Object(vec![("id".to_owned(),Value::String("type".to_owned()))].into_iter().collect()),Value::Object(vec![("id".to_owned(),Value::String("good-type_1".to_owned())),("superType".to_owned(),Value::String("base".to_owned())),("description".to_owned(),Value::String("d".to_owned()))].into_iter().collect())])),("semanticTokenModifiers".to_owned(),Value::Array(vec![Value::Object(vec![("id".to_owned(),Value::String("".to_owned())),("description".to_owned(),Value::String("d".to_owned()))].into_iter().collect())])),("semanticTokenScopes".to_owned(),Value::Array(vec![Value::Object(vec![("language".to_owned(),Value::from((1).clone())),("scopes".to_owned(),Value::Object(crate::json_value::Map::new()))].into_iter().collect()),Value::Object(vec![("scopes".to_owned(),Value::String("x".to_owned()))].into_iter().collect()),Value::Object(vec![("language".to_owned(),Value::String("rust".to_owned())),("scopes".to_owned(),Value::Object(vec![("type".to_owned(),Value::Array(vec![Value::String("a b".to_owned())])),("type.mod".to_owned(),Value::String("c".to_owned())),("other".to_owned(),Value::Array(vec![Value::from((1).clone())]))].into_iter().collect()))].into_iter().collect())]))].into_iter().collect()))]);
+        record(&[extension("test.semantic-tokens-2", Value::Object(vec![("semanticTokenModifiers".to_owned(),Value::Object(crate::json_value::Map::new())),("semanticTokenScopes".to_owned(),Value::Null)].into_iter().collect()))]);
+        let messages = |id| messages(id).into_iter().map(|(_, message)| message).collect::<Vec<_>>();
+        assert_eq!(messages("test.semantic-tokens"), [
+            "'configuration.semanticTokenType.id' must be defined and can not be empty",
+            "'configuration.semanticTokenType.id' must follow the pattern letterOrDigit[-_letterOrDigit]*",
+            "'configuration.semanticTokenType.superType' must follow the pattern letterOrDigit[-_letterOrDigit]*",
+            "'configuration.semanticTokenType.description' must be defined and can not be empty",
+            "'configuration.semanticTokenModifier.id' must be defined and can not be empty",
+            "'configuration.semanticTokenScopes.language' must be a string",
+            "'configuration.semanticTokenScopes.scopes' must be defined as an object",
+            "'configuration.semanticTokenScopes.scopes' values must be an array of strings",
+        ]);
+        assert_eq!(messages("test.semantic-tokens-2"), [
+            "'configuration.semanticTokenModifier' must be an array",
+            "'configuration.semanticTokenScopes' must be an array",
+        ]);
+    }
+
+    
+    fn invalid_notebook_contributions_are_extension_messages() {
+        let mut preloads = extension("test.notebook-preloads", Value::Object(vec![("notebookPreload".to_owned(),Value::Array(vec![Value::Object(vec![("type".to_owned(),Value::String("a".to_owned()))].into_iter().collect()),Value::Object(vec![("entrypoint".to_owned(),Value::String("p.js".to_owned()))].into_iter().collect()),Value::Object(vec![("entrypoint".to_owned(),Value::String("p.js".to_owned())),("type".to_owned(),Value::String("a".to_owned()))].into_iter().collect())]))].into_iter().collect()));
+        preloads.description["enabledApiProposals"] = Value::Array(vec![Value::String("contribNotebookStaticPreloads".to_owned())]);
+        record(&[
+            extension("test.notebooks-first", Value::Object(vec![("notebooks".to_owned(),Value::Array(vec![Value::Object(vec![("type".to_owned(),Value::String("nb".to_owned()))].into_iter().collect())]))].into_iter().collect())),
+            extension("test.notebooks", Value::Object(vec![("notebooks".to_owned(),Value::Array(vec![Value::Object(vec![("displayName".to_owned(),Value::String("x".to_owned()))].into_iter().collect()),Value::Object(vec![("type".to_owned(),Value::String("".to_owned()))].into_iter().collect()),Value::Object(vec![("type".to_owned(),Value::String("nb".to_owned()))].into_iter().collect()),Value::Object(vec![("type".to_owned(),Value::String("other".to_owned()))].into_iter().collect())])),("notebookRenderer".to_owned(),Value::Array(vec![Value::Object(vec![("id".to_owned(),Value::String("r".to_owned()))].into_iter().collect()),Value::Object(vec![("entrypoint".to_owned(),Value::String("r.js".to_owned()))].into_iter().collect()),Value::Object(vec![("entrypoint".to_owned(),Value::Object(vec![("path".to_owned(),Value::String("r.js".to_owned()))].into_iter().collect())),("id".to_owned(),Value::String("r".to_owned()))].into_iter().collect())])),("notebookPreload".to_owned(),Value::Array(vec![Value::Object(vec![("type".to_owned(),Value::String("a".to_owned()))].into_iter().collect())]))].into_iter().collect())),
+            preloads,
+        ]);
+        let messages = |id: &str| messages(id).into_iter().map(|(_, message)| message).collect::<Vec<_>>();
+        assert_eq!(messages("test.notebooks-first"), Vec::<String>::new());
+        assert_eq!(messages("test.notebooks"), [
+            "Notebook does not specify type-property",
+            "Notebook type 'nb' already used",
+            "Notebook renderer does not specify entry point",
+            "Notebook renderer does not specify id-property",
+        ]);
+        assert_eq!(messages("test.notebook-preloads"), ["Notebook preload does not specify entry point", "Notebook preload does not specify type-property"]);
+    }
+
+static DIAGNOSTICS:std::sync::Mutex<Vec<Diagnostic>>=std::sync::Mutex::new(Vec::new());
+fn record(ext:&[ScannedExtension]){DIAGNOSTICS.lock().unwrap().extend(report(ext));}
+fn messages(id:&str)->Vec<(Severity,String)>{DIAGNOSTICS.lock().unwrap().iter().filter(|(key,_,_)|key==id).map(|(_,s,t)|(*s,t.clone())).collect()}
+
+pub fn run(){invalid_json_validation_is_an_extension_message();invalid_colors_and_icons_are_extension_messages();invalid_semantic_token_contributions_are_extension_messages();invalid_notebook_contributions_are_extension_messages();}

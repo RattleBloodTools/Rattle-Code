@@ -1,0 +1,120 @@
+use crate::json_value::Value;
+
+    use super::*;
+
+    /// Cases from src/vs/workbench/contrib/files/test/browser/fileActions.test.ts.
+    
+    fn increments_file_names_simple() {
+        let cases = [
+            ("test.js", false, "test copy.js"),
+            ("test copy.js", false, "test copy 2.js"),
+            ("test copy 005.js", false, "test copy 6.js"),
+            ("test copy 9007199254740992.js", false, "test copy 9007199254740992 copy.js"),
+            ("copy.js", false, "copy copy.js"),
+            ("copy 2.js", false, "copy 2 copy.js"),
+            ("test", false, "test copy"),
+            ("test.", false, "test copy."),
+            (".test", false, ".test copy"),
+            ("..test", false, ". copy.test"),
+            ("test copy 5", false, "test copy 6"),
+            ("test", true, "test copy"),
+            ("test copy", true, "test copy 2"),
+            ("test copy 005", true, "test copy 6"),
+            ("test copy 9007199254740992", true, "test copy 9007199254740992 copy"),
+            ("copy", true, "copy copy"),
+            ("copy 2", true, "copy 2 copy"),
+            ("test.js", true, "test.js copy"),
+            ("test.js copy 5", true, "test.js copy 6"),
+            ("test copy 0", true, "test copy"),
+            ("test copy 1", true, "test copy 2"),
+        ];
+        for (name, is_folder, expected) in cases {
+            assert_eq!(increment_file_name(name, is_folder, IncrementalNaming::Simple), expected, "{name}");
+        }
+    }
+
+    
+    fn increments_file_names_smart() {
+        let cases = [
+            ("test.js", false, "test.1.js"),
+            ("test", true, "test.1"),
+            ("test.1.js", false, "test.2.js"),
+            ("test.001.js", false, "test.002.js"),
+            ("test.009.js", false, "test.010.js"),
+            ("test-1.js", false, "test-2.js"),
+            ("test-001.js", false, "test-002.js"),
+            ("test-099.js", false, "test-100.js"),
+            ("test_1.js", false, "test_2.js"),
+            ("test.1", true, "test.2"),
+            ("test.001", true, "test.002"),
+            ("test-1", true, "test-2"),
+            ("test_1", true, "test_2"),
+            ("test.9007199254740992.js", false, "test.9007199254740992.1.js"),
+            ("test.9007199254740992", true, "test.9007199254740992.1"),
+            ("1.test.js", false, "2.test.js"),
+            ("1.js", false, "2.js"),
+            ("9007199254740992.js", false, "9007199254740992.1.js"),
+            ("001.test.js", false, "002.test.js"),
+            ("1-test.js", false, "2-test.js"),
+            ("1_test.js", false, "2_test.js"),
+            ("9007199254740992.test.js", false, "9007199254740992.test.1.js"),
+            ("001004", false, "001005"),
+            ("9007199254740992", false, "9007199254740992.1"),
+            ("file", false, "file1"),
+            ("file1", false, "file2"),
+            ("file9007199254740992", false, "file9007199254740992.1"),
+            ("1.test", true, "2.test"),
+            ("9007199254740992.test", true, "9007199254740992.test.1"),
+            ("001.test", true, "002.test"),
+            ("1-test", true, "2-test"),
+        ];
+        for (name, is_folder, expected) in cases {
+            assert_eq!(increment_file_name(name, is_folder, IncrementalNaming::Smart), expected, "{name}");
+        }
+    }
+
+    /// `Validate File Name (For Create)`, `(For Rename)` and `Validate Multi-Path File Names` of explorerModel.test.ts.
+    
+    fn localized_rename_conflict_keeps_the_file_name() {
+        let _pack = crate::nls::test_pack::set(Value::Object(vec![("vs/workbench/contrib/files/browser/fileActions".to_owned(),Value::Object(vec![("fileNameExistsError".to_owned(),Value::String("Plik **{0}** już istnieje.".to_owned()))].into_iter().collect()))].into_iter().collect()));
+        let name = "plik {0}.rs";
+        assert_eq!(validate_file_name(&[name.into()], Some("old.rs"), name), Some(("Plik **plik {0}.rs** już istnieje.".into(), Severity::Error)));
+    }
+
+    
+    fn validates_file_names() {
+        let children:Vec<String>=vec!["alles.klar".into(),"path".into()];
+        let error = |name: &str| validate_file_name(&children, None, name).map(|(_, severity)| severity);
+        for name in ["", "  ", "alles.klar", "Alles.klar", "/slashAtBeginning", "/path/to/stat/fileNested/aChild", "/path/to/stat/", ".", "a/../b/.."] {
+            assert_eq!(error(name), Some(Severity::Error), "{name:?}");
+        }
+        for name in ["Read Me", ".foo", "foo.bar", "foo", "foo/bar", "foo\\bar", "all/slashes/are/same", "theres/one/different\\slash", "foo:bar", "foo*bar"] {
+            assert_eq!(error(name), None, "{name:?}");
+        }
+        assert_eq!(error(" foo"), Some(Severity::Warning));
+        assert_eq!(validate_file_name(&children, Some("alles.klar"), "alles.klar"), None, "the item keeps its name");
+        assert_eq!(validate_file_name(&children, Some("alles.klar"), "Alles.Klar"), None, "a rename may change the case");
+        assert_eq!(
+            validate_file_name(&children, None, "alles.klar").unwrap().0,
+            "A file or folder **alles.klar** already exists at this location. Please choose a different name."
+        );
+
+    }
+
+    
+    fn delete_confirmations_name_the_items() {
+        let file = |name: &str| Deleted { name: name.into(), is_dir: false };
+        let folder = |name: &str| Deleted { name: name.into(), is_dir: true };
+        assert_eq!(delete_confirmation(&[file("a.txt")], true), ("Are you sure you want to delete 'a.txt'?".into(), "You can restore this file from the Trash.".into()));
+        assert_eq!(
+            delete_confirmation(&[folder("src")], false),
+            ("Are you sure you want to permanently delete 'src' and its contents?".into(), "This action is irreversible!".into())
+        );
+        assert_eq!(
+            delete_confirmation(&[file("a"), file("b")], false),
+            ("Are you sure you want to permanently delete the following 2 files?".into(), "a\nb\n\nYou can restore these files using the Undo command.".into())
+        );
+        assert_eq!(delete_confirmation(&[folder("a"), file("b")], true).0, "Are you sure you want to delete the following 2 files/directories and their contents?");
+    }
+
+pub fn run(){increments_file_names_simple();increments_file_names_smart();localized_rename_conflict_keeps_the_file_name();validates_file_names();delete_confirmations_name_the_items();}

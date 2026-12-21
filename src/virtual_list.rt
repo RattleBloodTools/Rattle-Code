@@ -1,0 +1,311 @@
+//! Native list state adapted from GPUI elements/list.rs and fast/list_measure.rs.
+//! A packed Fenwick index replaces SumTree for the numeric height model. The
+//! UI backend supplies real measured heights and focus IDs; it is not part of this module.
+//! No element construction or retained draw callbacks occur in the model.
+use std::ops::Range;
+
+#[derive(Clone,Copy,Debug,PartialEq,Eq)]
+pub enum ListAlignment { Top, Bottom }
+#[derive(Clone,Copy,Debug,PartialEq,Eq)]
+pub enum FollowMode { Normal, Tail }
+#[derive(Clone,Copy,Debug,PartialEq,Eq)]
+pub enum MeasuringBehavior { Visible, All }
+#[derive(Clone,Copy,Debug,PartialEq)]
+pub struct ListOffset { pub item_ix:usize,pub offset_in_item:f64 }
+#[derive(Clone,Copy,Debug,PartialEq)]
+pub enum ListError { InvalidHeight, InvalidRange, InvalidViewport, TooManyRows, StaleMeasurement }
+#[derive(Clone,Copy,Debug,PartialEq)]
+pub struct Viewport { pub width:f64,pub height:f64,pub padding_top:f64,pub padding_bottom:f64 }
+impl Viewport {
+    pub fn new(width:f64,height:f64,padding_top:f64,padding_bottom:f64)->Result<Self,ListError>{
+        if [width,height,padding_top,padding_bottom].iter().any(|v|!v.is_finite()||*v<0.||*v>1.0e9){return Err(ListError::InvalidViewport);}
+        Ok(Self{width,height,padding_top,padding_bottom})
+    }
+}
+#[derive(Clone,Copy,Debug,PartialEq)]
+struct Item { height:f32, width:f32, generation:u32, ready:bool }
+impl Item {
+    fn hint(height:f32)->Self{Self{height,width:0.,generation:0,ready:false}}
+}
+/// Zero-based row heights; internal index is one-based. Prefix sums use f64
+/// to avoid drift over long documents with fractional pixels.
+struct HeightIndex { sums:Vec<f64> }
+impl HeightIndex {
+    fn from_items(items:&[Item])->Self {
+        let mut sums=vec![0.;items.len()+1];
+        for (i,item) in items.iter().enumerate(){
+            let k=i+1;sums[k]+=item.height as f64;
+            let parent=k+(k&k.wrapping_neg());
+            if parent<sums.len(){sums[parent]+=sums[k];}
+        }
+        Self{sums}
+    }
+    fn len(&self)->usize{self.sums.len()-1}
+    fn prefix(&self,mut end:usize)->f64{
+        let mut total=0.;end=end.min(self.len());
+        while end>0{total+=self.sums[end];end-=end&end.wrapping_neg();}total
+    }
+    fn add(&mut self,index:usize,delta:f64){
+        let mut k=index+1;while k<self.sums.len(){self.sums[k]+=delta;k+=k&k.wrapping_neg();}
+    }
+    fn total(&self)->f64{self.prefix(self.len())}
+    /// Right bias: first item whose end is strictly greater than y; zero-height rows are skipped.
+    fn locate(&self,y:f64)->usize{
+        let mut pos=0;let mut sum=0.;let n=self.len();let mut bit=1;
+        while bit<=n/2{bit*=2;}
+        while bit>0{let next=pos+bit;if next<=n&&sum+self.sums[next]<=y{sum+=self.sums[next];pos=next;}bit/=2;}
+        pos
+    }
+}
+#[derive(Clone,Copy,Debug,PartialEq)]
+enum PendingOffset { Absolute(f64), Proportional(f64) }
+#[derive(Clone,Copy,Debug,PartialEq)]
+struct Anchor { position:ListOffset, pending:Option<PendingOffset> }
+#[derive(Clone,Copy,Debug,PartialEq)]
+pub struct Measurement { pub index:usize,pub generation:u32,pub width:f32,pub height:f32,pub ready:bool }
+#[derive(Clone,Debug,PartialEq)]
+pub struct VisibleRows { pub visible:Range<usize>,pub overdraw:Range<usize>,pub focused_outside:Option<usize> }
+#[derive(Clone,Copy,Debug,PartialEq)]
+pub struct RowBounds { pub top:f64,pub bottom:f64,pub width:f64,pub measured:bool }
+#[derive(Clone,Debug,PartialEq)]
+pub struct ListScrollEvent { pub visible_range:Range<usize>,pub count:usize,pub is_scrolled:bool,pub is_following_tail:bool }
+
+/// The backend owns the elements, while this state owns only height estimates
+/// and the one focused row. A viewport can contain zero-height rows; arithmetic
+/// remains finite, and generation checks reject callbacks from before a reset.
+pub struct ListState {
+    items:Vec<Item>,
+    index:HeightIndex,
+    alignment:ListAlignment,
+    overdraw:f64,
+    default_height:f32,
+    viewport:Option<Viewport>,
+    anchor:Option<Anchor>,
+    follow_mode:FollowMode,
+    following:bool,
+    pinned_end:bool,
+    generation:u32,
+    measured_count:usize,
+    measuring:MeasuringBehavior,
+    next_measure:Option<usize>,
+    pending_reveal:Option<usize>,
+    scrollbar_drag_height:Option<f64>,
+    whole_pixel_heights:bool,
+    focused:Option<usize>,
+    reset_pending:bool,
+}
+const MAX_ROWS:usize=10_000_000;
+fn height_ok(height:f32)->bool{height.is_finite()&&height>=0.&&height<=1.0e8}
+impl ListState {
+    pub fn new(count:usize,alignment:ListAlignment,overdraw:f64,height_hint:f32)->Result<Self,ListError>{
+        if count>MAX_ROWS{return Err(ListError::TooManyRows);}
+        if !height_ok(height_hint)||!overdraw.is_finite()||overdraw<0.||overdraw>1.0e9{return Err(ListError::InvalidHeight);}
+        let items=vec![Item::hint(height_hint);count];let index=HeightIndex::from_items(&items);
+        Ok(Self{items,index,alignment,overdraw,default_height:height_hint,viewport:None,anchor:None,
+            follow_mode:FollowMode::Normal,following:false,pinned_end:alignment==ListAlignment::Bottom,generation:1,
+            measured_count:0,measuring:MeasuringBehavior::Visible,next_measure:None,pending_reveal:None,
+            scrollbar_drag_height:None,whole_pixel_heights:false,focused:None,reset_pending:true})
+    }
+    pub fn item_count(&self)->usize{self.items.len()}
+    pub fn total_height(&self)->f64{self.index.total()}
+    pub fn generation(&self)->u32{self.generation}
+    pub fn measured_count(&self)->usize{self.measured_count}
+    pub fn item_height(&self,index:usize)->Option<f32>{self.items.get(index).map(|i|i.height)}
+    pub fn item_measured(&self,index:usize)->bool{self.items.get(index).is_some_and(|i|i.ready&&i.generation==self.generation)}
+    pub fn set_whole_pixel_heights(&mut self,on:bool){self.whole_pixel_heights=on;}
+    pub fn set_measuring_behavior(&mut self,behavior:MeasuringBehavior){
+        self.measuring=behavior;
+        self.next_measure=if behavior==MeasuringBehavior::All&&self.measured_count<self.item_count(){Some(0)}else{None};
+    }
+    pub fn viewport(&self)->Option<Viewport>{self.viewport}
+    pub fn max_scroll_offset(&self)->f64{
+        let Some(v)=self.viewport else{return 0.};(self.total_height()+v.padding_top+v.padding_bottom-v.height).max(0.)
+    }
+    pub fn max_offset_for_scrollbar(&self)->f64{
+        let Some(v)=self.viewport else{return 0.};(self.scrollbar_drag_height.unwrap_or(self.total_height())+v.padding_top+v.padding_bottom-v.height).max(0.)
+    }
+    fn padding_top(&self)->f64{self.viewport.map_or(0.,|v|v.padding_top)}
+    fn bump_generation(&mut self){
+        if self.generation==u32::MAX{for i in &mut self.items{i.generation=0;}self.generation=1;}else{self.generation+=1;}
+    }
+    fn offset_at(&self,y:f64)->ListOffset{
+        let y=y-self.padding_top();if y<0.{return ListOffset{item_ix:0,offset_in_item:y};}let i=self.index.locate(y);
+        ListOffset{item_ix:i,offset_in_item:(y-self.index.prefix(i)).max(0.)}
+    }
+    fn position_for(&self,offset:ListOffset)->f64{
+        self.index.prefix(offset.item_ix)+offset.offset_in_item+self.padding_top()
+    }
+    pub fn scroll_top(&self)->f64{
+        if self.pinned_end||self.following{return self.max_scroll_offset();}
+        let value=self.anchor.map_or(0.,|a|self.position_for(a.position));value.clamp(0.,self.max_scroll_offset())
+    }
+    pub fn logical_scroll_top(&self)->ListOffset{self.offset_at(self.scroll_top())}
+    pub fn is_scrolled_to_end(&self)->Option<bool>{
+        if self.viewport.is_none()||self.measured_count!=self.item_count()||self.max_scroll_offset()==0.{None}
+        else{Some(self.max_scroll_offset()-self.scroll_top()<1.0e-6)}
+    }
+    fn preserve_anchor(&mut self,proportional:bool){
+        if self.pinned_end||self.following{return;}
+        let p=self.logical_scroll_top();let pending=if proportional&&p.offset_in_item>=0.&&p.item_ix<self.item_count(){
+            let h=self.items[p.item_ix].height as f64;Some(PendingOffset::Proportional(if h>0.{(p.offset_in_item/h).clamp(0.,1.)}else{0.}))
+        }else{Some(PendingOffset::Absolute(p.offset_in_item))};
+        self.anchor=Some(Anchor{position:p,pending});
+    }
+    /// A width change keeps old heights as estimates, preserving the logical
+    /// anchor proportionally. Deferred measurement is requested only in All mode.
+    pub fn set_viewport(&mut self,viewport:Viewport)->Result<bool,ListError>{
+        let v=Viewport::new(viewport.width,viewport.height,viewport.padding_top,viewport.padding_bottom)?;
+        let width_changed=self.viewport.is_some_and(|old|old.width!=v.width);
+        if width_changed{self.preserve_anchor(true);self.bump_generation();self.measured_count=0;self.pending_reveal=None;
+            self.next_measure=if self.measuring==MeasuringBehavior::All{Some(0)}else{None};}
+        self.viewport=Some(v);self.reset_pending=false;Ok(width_changed)
+    }
+    pub fn set_follow_mode(&mut self,mode:FollowMode){
+        if mode==FollowMode::Normal{self.pause_following_tail();self.follow_mode=mode;return;}
+        self.follow_mode=mode;self.following=true;self.pinned_end=true;self.pending_reveal=None;
+    }
+    pub fn is_following_tail(&self)->bool{self.following}
+    pub fn pause_following_tail(&mut self){
+        if self.following||self.pinned_end{let p=self.logical_scroll_top();self.anchor=Some(Anchor{position:p,pending:None});self.pinned_end=false;self.following=false;}
+    }
+    pub fn scroll_to_end(&mut self){self.pending_reveal=None;self.pinned_end=true;self.anchor=None;if self.follow_mode==FollowMode::Tail{self.following=true;}}
+    pub fn scroll_to(&mut self,offset:ListOffset)->Result<(),ListError>{
+        if offset.item_ix>self.item_count()||!offset.offset_in_item.is_finite()||offset.offset_in_item<0.{return Err(ListError::InvalidRange);}
+        if offset.item_ix==self.item_count(){self.scroll_to_end();return Ok(());}
+        self.scroll_to_pixel(self.position_for(offset));Ok(())
+    }
+    pub fn scroll_to_pixel(&mut self,y:f64)->bool{
+        if self.reset_pending||!y.is_finite(){return false;}
+        let prev=self.scroll_top();let y=y.clamp(0.,self.max_scroll_offset());self.pending_reveal=None;
+        let at_end=self.max_scroll_offset()>0.&&self.max_scroll_offset()-y<1.0e-6;
+        self.following=at_end&&self.follow_mode==FollowMode::Tail;
+        self.pinned_end=at_end&&(self.alignment==ListAlignment::Bottom||self.following);
+        // None means the top including padding, not the first row's top.
+        self.anchor=if y==0.{None}else{Some(Anchor{position:self.offset_at(y),pending:None})};
+        prev!=self.scroll_top()
+    }
+    pub fn scroll_by(&mut self,distance:f64)->bool{if !distance.is_finite()||distance==0.{return false;}self.scroll_to_pixel(self.scroll_top()+distance)}
+    pub fn scroll_event(&self)->ListScrollEvent{
+        let visible_range=self.visible_rows().visible;let count=visible_range.len();
+        ListScrollEvent{visible_range,count,is_scrolled:self.scroll_top()>0.,is_following_tail:self.following}
+    }
+    pub fn start_scrollbar_drag(&mut self){if self.scrollbar_drag_height.is_none(){self.scrollbar_drag_height=Some(self.total_height());}}
+    pub fn end_scrollbar_drag(&mut self){self.scrollbar_drag_height=None;}
+    pub fn is_scrollbar_dragging(&self)->bool{self.scrollbar_drag_height.is_some()}
+    pub fn set_offset_from_scrollbar(&mut self,y:f64)->bool{
+        if !y.is_finite(){return false;}
+        let max=self.max_offset_for_scrollbar();let actual=self.max_scroll_offset();
+        self.scroll_to_pixel(if max>0.{y.clamp(0.,max)*actual/max}else{0.})
+    }
+    pub fn set_focused(&mut self,index:Option<usize>)->Result<(),ListError>{if index.is_some_and(|i|i>=self.item_count()){return Err(ListError::InvalidRange);}self.focused=index;Ok(())}
+    /// Return row bounds only for visible or overdraw rows that are ready.
+    pub fn bounds_for_item(&self,index:usize)->Option<RowBounds>{
+        let visible=self.visible_rows();if !visible.overdraw.contains(&index)&&visible.focused_outside!=Some(index){return None;}
+        if !self.item_measured(index){return None;}self.estimated_bounds(index)
+    }
+    pub fn estimated_bounds(&self,index:usize)->Option<RowBounds>{
+        let row=self.items.get(index)?;let v=self.viewport?;let top=self.index.prefix(index)+v.padding_top-self.scroll_top();
+        Some(RowBounds{top,bottom:top+row.height as f64,width:row.width as f64,measured:self.item_measured(index)})
+    }
+    pub fn item_is_above_viewport(&self,index:usize)->Option<bool>{
+        if index>=self.item_count(){return None;}self.viewport?;
+        if index<self.logical_scroll_top().item_ix{return Some(true);}Some(self.bounds_for_item(index)?.bottom<=0.)
+    }
+    pub fn item_is_below_viewport(&self,index:usize)->Option<bool>{
+        if index>=self.item_count(){return None;}let viewport=self.viewport?;
+        if index<self.logical_scroll_top().item_ix{return Some(false);}Some(self.bounds_for_item(index)?.top>=viewport.height)
+    }
+    fn range_for(&self,top:f64,bottom:f64)->Range<usize>{
+        let n=self.item_count();let p=self.padding_top();let top=(top-p).max(0.);let bottom=(bottom-p).max(0.);
+        if top>=bottom||n==0{return 0..0;}
+        let start=self.index.locate(top);let end=self.index.locate(bottom);
+        let end=if end<n&&self.index.prefix(end)<bottom{end+1}else{end};start.min(end)..end
+    }
+    pub fn visible_rows(&self)->VisibleRows{
+        let Some(v)=self.viewport else{return VisibleRows{visible:0..0,overdraw:0..0,focused_outside:self.focused};};
+        let y=self.scroll_top();let visible=self.range_for(y,y+v.height);
+        let overdraw=self.range_for((y-self.overdraw).max(0.),y+v.height+self.overdraw);
+        let focused_outside=self.focused.filter(|i|!overdraw.contains(i));VisibleRows{visible,overdraw,focused_outside}
+    }
+    fn reveal_known(&mut self,index:usize)->bool{
+        let Some(v)=self.viewport else{return false;};let Some(bounds)=self.estimated_bounds(index) else{return false;};
+        let top=self.scroll_top();let target=if bounds.top<v.padding_top{top+bounds.top-v.padding_top}
+        else if bounds.bottom>v.height-v.padding_bottom{if bounds.bottom-bounds.top>v.height-v.padding_top-v.padding_bottom{top+bounds.top-v.padding_top}else{top+bounds.bottom-v.height+v.padding_bottom}}
+        else{return false;};self.scroll_to_pixel(target)
+    }
+    pub fn scroll_to_reveal_item(&mut self,index:usize)->Result<bool,ListError>{
+        if index>self.item_count(){return Err(ListError::InvalidRange);}if index==self.item_count(){self.scroll_to_end();return Ok(true);}
+        self.pause_following_tail();
+        if self.next_measure.is_some()&&index>self.logical_scroll_top().item_ix&&!self.item_measured(index){self.pending_reveal=Some(index);return Ok(false);}
+        self.pending_reveal=None;Ok(self.reveal_known(index))
+    }
+    /// Return rows to measure, visible first, then a bounded batch of deferred
+    /// rows. The caller may cap the budget by actual frame time, as in GPUI.
+    /// No scan of off-screen rows in Visible mode.
+    pub fn measurement_batch(&mut self,budget:usize)->Vec<usize>{
+        if budget==0{return Vec::new();}let mut out=Vec::new();let visible=self.visible_rows();
+        if let Some(i)=self.pending_reveal {if !self.item_measured(i){out.push(i);}}
+        for i in visible.overdraw{if out.len()==budget{break;}if !self.item_measured(i)&&!out.contains(&i){out.push(i);}}
+        if let Some(i)=visible.focused_outside{if out.len()<budget&&!self.item_measured(i)&&!out.contains(&i){out.push(i);}}
+        if let Some(next)=self.next_measure {
+            // Do not advance beyond a not-ready row permanently. Each pass starts
+            // at the first unmeasured row, and accepted measurements move it.
+            for i in next..self.item_count(){if out.len()==budget{break;}if !self.item_measured(i)&&!out.contains(&i){out.push(i);}}
+        }out
+    }
+    pub fn accept_measurement(&mut self,measurement:Measurement)->Result<(),ListError>{
+        if measurement.generation!=self.generation{return Err(ListError::StaleMeasurement);}
+        if measurement.index>=self.item_count(){return Err(ListError::InvalidRange);}
+        if !height_ok(measurement.height)||!height_ok(measurement.width){return Err(ListError::InvalidHeight);}
+        let i=measurement.index;let old=self.items[i];let height=if self.whole_pixel_heights{measurement.height.round()}else{measurement.height};
+        let already=self.item_measured(i);self.items[i]=Item{height,width:measurement.width,generation:self.generation,ready:measurement.ready};
+        self.index.add(i,height as f64-old.height as f64);
+        if measurement.ready&&!already{self.measured_count+=1;}else if !measurement.ready&&already{self.measured_count-=1;}
+        let pad=self.padding_top();
+        if let Some(a)=&mut self.anchor{if a.position.item_ix==i{
+            let next=match a.pending{Some(PendingOffset::Proportional(f))=>f*height as f64,Some(PendingOffset::Absolute(y))=>y,None=>a.position.offset_in_item};
+            a.position.offset_in_item=next.clamp(if i==0{-pad}else{0.},height as f64);if measurement.ready{a.pending=None;}
+        }}
+        if let Some(mut next)=self.next_measure{while next<self.item_count()&&self.item_measured(next){next+=1;}self.next_measure=(next<self.item_count()).then_some(next);}
+        if self.pending_reveal==Some(i)&&measurement.ready{self.pending_reveal=None;self.reveal_known(i);}
+        Ok(())
+    }
+    pub fn remeasure_items(&mut self,range:Range<usize>)->Result<(),ListError>{
+        if range.start>range.end||range.end>self.item_count(){return Err(ListError::InvalidRange);}
+        self.preserve_anchor(false);let start=range.start;let old=self.generation;self.bump_generation();self.measured_count=0;
+        for (index,item) in self.items.iter_mut().enumerate(){
+            if !range.contains(&index)&&item.generation==old&&item.ready{item.generation=self.generation;self.measured_count+=1;}else{item.ready=false;}
+        }
+        if self.measuring==MeasuringBehavior::All&&self.measured_count<self.item_count(){self.next_measure=Some(self.next_measure.map_or(start,|n|n.min(start)));}Ok(())
+    }
+    pub fn remeasure(&mut self){
+        self.preserve_anchor(true);self.bump_generation();self.measured_count=0;
+        self.pending_reveal=None;self.next_measure=if self.measuring==MeasuringBehavior::All{Some(0)}else{None};
+    }
+    pub fn reset(&mut self,count:usize,height:Option<f32>)->Result<(),ListError>{
+        if count>MAX_ROWS{return Err(ListError::TooManyRows);}let hint=height.unwrap_or(self.default_height);if !height_ok(hint){return Err(ListError::InvalidHeight);}
+        self.default_height=hint;self.bump_generation();self.items=vec![Item::hint(hint);count];self.index=HeightIndex::from_items(&self.items);
+        self.measured_count=0;self.pending_reveal=None;self.scrollbar_drag_height=None;self.anchor=None;self.focused=None;
+        self.pinned_end=self.alignment==ListAlignment::Bottom||self.following;self.reset_pending=true;
+        self.next_measure=if self.measuring==MeasuringBehavior::All{Some(0)}else{None};Ok(())
+    }
+    pub fn splice(&mut self,range:Range<usize>,count:usize)->Result<(),ListError>{
+        if range.start>range.end||range.end>self.item_count(){return Err(ListError::InvalidRange);}
+        let remaining=self.item_count()-range.len();if count>MAX_ROWS-remaining{return Err(ListError::TooManyRows);}
+        let remap=|i:usize|if range.contains(&i){None}else if i>=range.end{Some(i-range.len()+count)}else{Some(i)};
+        self.preserve_anchor(false);self.pending_reveal=None;
+        if let Some(a)=&mut self.anchor{match remap(a.position.item_ix){Some(i)=>a.position.item_ix=i,None=>{a.position=ListOffset{item_ix:range.start,offset_in_item:0.};a.pending=None;}}}
+        self.focused=self.focused.and_then(remap);
+        // Invalidate asynchronous callbacks on index changes. Existing ready
+        // measurements are still valid for surviving rows at this width.
+        let old_generation=self.generation;self.bump_generation();let generation=self.generation;
+        self.items.splice(range.clone(),(0..count).map(|_|Item::hint(self.default_height)));
+        self.measured_count=0;
+        for i in &mut self.items{if i.generation==old_generation&&i.ready{i.generation=generation;self.measured_count+=1;}else{i.ready=false;}}
+        self.index=HeightIndex::from_items(&self.items);
+        self.next_measure=if self.measuring==MeasuringBehavior::All&&self.measured_count<self.item_count(){Some(0)}else{None};Ok(())
+    }
+    /// Exact prefix and inverse query APIs used by virtualization and tests.
+    pub fn row_top(&self,index:usize)->Option<f64>{(index<=self.item_count()).then(||self.index.prefix(index))}
+    pub fn row_at(&self,content_y:f64)->Option<usize>{if !content_y.is_finite()||content_y<0.{None}else{Some(self.index.locate(content_y))}}
+}

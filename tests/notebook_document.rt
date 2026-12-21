@@ -1,0 +1,44 @@
+use super::*;
+use crate::json_value::Value;
+use crate::notebook::{CODE, MARKUP};
+
+fn splice_and_selection() {
+    let mut notebook = NotebookDocument::new("/w/n.ipynb", vec![CellDraft::code("python", "one")]);
+    assert_eq!(notebook.model.cells.len(), 1);
+    assert_eq!(notebook.focus, 0);
+    notebook.splice(1, 0, vec![CellDraft::code("python", "two"), CellDraft::markup("note")]).unwrap();
+    assert_eq!(notebook.model.cells.len(), 3);
+    assert_eq!(notebook.sources, ["one".to_owned(), "two".to_owned(), "note".to_owned()]);
+    notebook.splice(1, 1, Vec::new()).unwrap();
+    assert_eq!(notebook.sources, ["one".to_owned(), "note".to_owned()]);
+    notebook.set_selections(vec![(0, 2), (1, 9)]);
+    assert_eq!(notebook.focus, 0);
+    assert_eq!(notebook.selected_indices(), vec![0, 1]);
+    let ranges = cell_ranges(&[Value::Object(vec![("start".to_owned(), Value::from(1u32)), ("end".to_owned(), Value::from(2u32))].into_iter().collect())]);
+    notebook.set_selections(ranges);
+    assert_eq!(notebook.focus, 1);
+    assert_eq!(notebook.selected_indices(), vec![1]);
+}
+
+fn kind_metadata_and_output() {
+    let mut notebook = NotebookDocument::new("/w/n.ipynb", vec![CellDraft::code("python", "print(1)")]);
+    notebook.set_language(0, "markdown").unwrap();
+    assert_eq!(notebook.model.cells[0].kind, MARKUP);
+    assert_eq!(notebook.model.cells[0].language, "markdown");
+    assert_eq!(notebook.sources[0], "print(1)");
+    notebook.set_language(0, "python").unwrap();
+    assert_eq!(notebook.model.cells[0].kind, CODE);
+    assert_eq!(notebook.sources[0], "print(1)");
+    let metadata = Value::Object(vec![("nbformat".to_owned(), Value::from(4u32))].into_iter().collect());
+    notebook.set_metadata(metadata).unwrap();
+    assert_eq!(notebook.model.metadata["nbformat"].as_u64(), Some(4));
+    notebook.append_output(0, "out-1", "text/plain", b"hi").unwrap();
+    assert_eq!(notebook.model.cells[0].outputs.len(), 1);
+    assert_eq!(notebook.model.cells[0].outputs[0].items[0].mime, "text/plain");
+    assert_eq!(notebook.model.cells[0].outputs[0].items[0].data, b"hi".to_vec());
+}
+
+pub fn run() {
+    splice_and_selection();
+    kind_metadata_and_output();
+}

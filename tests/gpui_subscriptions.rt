@@ -1,0 +1,56 @@
+use super::*;
+    
+    fn test_immediate_and_pending_insertions() {
+        let subscribers = SubscriberSet::new();
+        let first = subscribers.insert(1usize, 10);
+        let (second, activate_second) = subscribers.insert_pending(1, 20);
+        let mut visited = Vec::new();
+        subscribers.retain(&1, |callback| {
+            visited.push(*callback);
+            subscribers.insert(1, 30).detach();
+            true
+        });
+        assert_eq!(visited, [10]);
+        activate_second();
+        assert_eq!(
+            subscribers.remove(&1).into_iter().collect::<Vec<_>>(),
+            [10, 20, 30]
+        );
+        drop(first);
+        drop(second);
+
+        let (pending, _activate) = subscribers.insert_pending(1, 40);
+        assert_eq!(subscribers.remove(&1).into_iter().count(), 0);
+        drop(pending);
+    }
+
+    
+    fn test_single_immediate_and_pending_insertions() {
+        let subscribers = SingleSubscriberSet::new();
+        let first = subscribers.insert(10);
+        let (second, activate_second) = subscribers.insert_pending(20);
+        let mut visited = Vec::new();
+        subscribers.retain(|callback| {
+            visited.push(*callback);
+            subscribers.insert(30).detach();
+            true
+        });
+        assert_eq!(visited, [10]);
+        activate_second();
+        assert_eq!(
+            subscribers.remove().into_iter().collect::<Vec<_>>(),
+            [10, 20, 30]
+        );
+        drop(first);
+        drop(second);
+
+        let (pending, _activate) = subscribers.insert_pending(40);
+        assert_eq!(subscribers.remove().into_iter().count(), 0);
+        drop(pending);
+    }
+
+
+
+fn dropped_pending_and_joined(){let s=SingleSubscriberSet::new();let (pending,activate)=s.insert_pending(1);drop(pending);activate();assert_eq!(s.remove().into_iter().count(),0);let a=s.insert(2);let b=s.insert(3);drop(Subscription::join(a,b));assert_eq!(s.remove().into_iter().count(),0);let x=s.insert(4);x.detach();assert_eq!(s.remove().into_iter().collect::<Vec<_>>(),vec![4]);}
+
+pub fn run(){test_immediate_and_pending_insertions();test_single_immediate_and_pending_insertions();dropped_pending_and_joined();}

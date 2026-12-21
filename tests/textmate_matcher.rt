@@ -1,0 +1,25 @@
+use super::*;
+
+    fn matches(selector: &str, scopes: &[&str]) -> bool {
+        create_matchers(selector)[0].matcher.matches(scopes)
+    }
+
+    pub fn matches_like_vscode_textmate() {
+        assert!(matches("foo", &["foo"]));
+        assert!(matches("foo", &["foo.bar"]));
+        assert!(!matches("foo", &["foobar"]));
+        assert!(matches("foo bar", &["foo", "x", "bar.baz"]));
+        assert!(!matches("foo -bar", &["foo", "bar"]));
+        assert!(matches("foo -bar", &["foo", "baz"]));
+        assert!(matches("(foo, baz) bar", &["baz", "bar"]));
+        assert!(matches("(foo | bar)", &["bar"]));
+        // A top-level `|` ends the selector, as in vscode-textmate.
+        assert!(!matches("foo | bar", &["bar"]));
+        let injections = create_matchers("L:text.html.markdown - (comment | string), R:source.js");
+        assert_eq!(injections.iter().map(|m| m.priority).collect::<Vec<_>>(), [-1, 1]);
+        assert!(!injections[0].matcher.matches(&["text.html.markdown", "comment.block"]));
+    }
+
+pub fn run() {
+    matches_like_vscode_textmate();
+}

@@ -1,0 +1,71 @@
+
+    use crate::json_value::parse_strict;
+
+    use super::*;
+
+    fn instructions(addresses: std::ops::Range<u64>) -> Vec<Value> {
+        addresses.map(|address| parse_strict(&format!(r#"{{"address":"0x{address:x}","instruction":"nop {address}"}}"#)).unwrap()).collect()
+    }
+
+    /// `loadDisassembledInstructions`' answer: the rows added.
+    fn load(disassembly: &mut Disassembly, offset: i64, instruction_offset: i64, answer: &[Value]) -> i64 {
+        let (replaced, inserted) = disassembly.merge("ref", offset, instruction_offset, answer);
+        inserted as i64 - replaced.len() as i64
+    }
+
+    fn addresses(disassembly: &Disassembly) -> Vec<u64> {
+        disassembly.entries.iter().map(|entry| entry.address).collect()
+    }
+
+    
+    fn the_first_instruction_at_offset_zero_gives_the_reference_its_address() {
+        let mut disassembly = Disassembly::default();
+        assert_eq!(load(&mut disassembly, 0, -2, &instructions(0x10..0x15)), 5);
+        assert_eq!(disassembly.reference_address("ref"), Some(0x12));
+        let entry = disassembly.entries[4].clone();
+        assert_eq!(disassembly.address_and_offset(&entry), ("ref".to_owned(), 2, 0x14));
+    }
+
+    
+    fn loads_above_and_below_join_by_address_and_replace_the_overlap() {
+        let mut disassembly = Disassembly::default();
+        disassembly.merge("ref", 0, 0, &instructions(0x20..0x30));
+        assert_eq!(load(&mut disassembly, 0, -8, &instructions(0x18..0x22)), 8);
+        assert_eq!(load(&mut disassembly, 0, 16, &instructions(0x30..0x34)), 4);
+        assert_eq!(addresses(&disassembly), (0x18..0x34).collect::<Vec<_>>());
+        assert_eq!(disassembly.index_of_address(0x20), Some(8));
+    }
+
+    
+    fn the_adapters_invalid_addresses_are_skipped() {
+        let mut disassembly = Disassembly::default();
+        let answer = [parse_strict(r#"{ "address": "-1", "instruction": "?" }"#).unwrap(), parse_strict(r#"{ "address": "junk", "instruction": "?" }"#).unwrap(), parse_strict(r#"{ "address": "4096", "instruction": "ret" }"#).unwrap()];
+        assert_eq!(load(&mut disassembly, 0, -2, &answer), 1);
+        assert_eq!(addresses(&disassembly), [4096]);
+    }
+
+    
+    fn the_location_fills_forward_and_shows_once_per_line() {
+        let mut disassembly = Disassembly::default();
+        let source = parse_strict(r#"{ "name": "a.c", "path": "/w/a.c" }"#).unwrap();
+        let answer = [
+            {let mut v=parse_strict(r#"{"address":"0x1","instruction":"a","line":3}"#).unwrap(); v.set("location",source.clone()); v},
+            parse_strict(r#"{ "address": "0x2", "instruction": "b", "line": 3 }"#).unwrap(),
+            parse_strict(r#"{ "address": "0x3", "instruction": "c", "line": 4 }"#).unwrap(),
+            parse_strict(r#"{ "address": "0x4", "instruction": "d" }"#).unwrap(),
+        ];
+        disassembly.merge("ref", 0, 0, &answer);
+        let shown: Vec<bool> = disassembly.entries.iter().map(|entry| entry.show_source_location).collect();
+        assert_eq!(shown, [true, false, true, false]);
+        assert_eq!(disassembly.entries[2].instruction["location"], source);
+        // A later load below the line already shown does not show it again.
+        disassembly.merge("ref", 0, 4, &[{let mut v=parse_strict(r#"{"address":"0x5","instruction":"e","line":4}"#).unwrap(); v.set("location",source.clone()); v}]);
+        assert!(!disassembly.entries[4].show_source_location);
+    }
+
+pub fn run() {
+    the_first_instruction_at_offset_zero_gives_the_reference_its_address();
+    loads_above_and_below_join_by_address_and_replace_the_overlap();
+    the_adapters_invalid_addresses_are_skipped();
+    the_location_fills_forward_and_shows_once_per_line();
+}

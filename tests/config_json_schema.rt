@@ -1,0 +1,138 @@
+use crate::json_value::Value;
+
+use super::{REFERENCED_SCHEMAS, RESOURCE_LANGUAGE_SETTINGS_SCHEMA_ID, compressed_content, inline_definitions, keybindings_schema, referenced_schema, settings_schemas};
+use crate::config_registry::Registry;
+
+/// keybindingService.ts `updateSchema`: an extension's command is a command name and a removal; the code action
+/// commands suggest the provided kinds of their family.
+fn the_keybindings_schema_adds_extension_commands_and_code_action_kinds() {
+    let description = crate::json_value::Value::Object(vec![("contributes".to_owned(), crate::json_value::Value::Object(vec![("commands".to_owned(), crate::json_value::Value::Array(vec![crate::json_value::Value::Object(vec![("command".to_owned(), crate::json_value::Value::from(("port.hello").clone())), ("title".to_owned(), crate::json_value::Value::from(("Hello").clone()))].into_iter().collect())]))].into_iter().collect()))].into_iter().collect());
+    let mut registry = Registry::with_extensions(&[("port.ext", &description)]);
+    registry.code_action_kinds = vec!["quickfix".into(), "refactor.extract".into(), "source.organizeImports".into()];
+    let schema = keybindings_schema(&registry);
+    let definitions = &schema["definitions"];
+    assert!(definitions["commandNames"]["enum"].as_array().unwrap().contains(&crate::json_value::Value::from(("port.hello").clone())));
+    assert!(definitions["commandType"]["anyOf"][1]["enum"].as_array().unwrap().contains(&crate::json_value::Value::from(("-port.hello").clone())));
+    let kinds = |command: &str| {
+        let all_of = definitions["commandsSchemas"]["allOf"].as_array().unwrap();
+        let addition = all_of.iter().rev().find(|entry| entry["if"]["properties"]["command"]["const"] == command).unwrap();
+        addition["then"]["properties"]["args"]["properties"]["kind"]["anyOf"][0]["enum"].clone()
+    };
+    assert_eq!(kinds("editor.action.codeAction"), crate::json_value::Value::Array(vec![crate::json_value::Value::from(("quickfix").clone()), crate::json_value::Value::from(("refactor.extract").clone()), crate::json_value::Value::from(("source.organizeImports").clone())]));
+    assert_eq!(kinds("editor.action.refactor"), crate::json_value::Value::Array(vec![crate::json_value::Value::from(("refactor.extract").clone())]));
+    assert_eq!(kinds("editor.action.sourceAction"), crate::json_value::Value::Array(vec![crate::json_value::Value::from(("source.organizeImports").clone())]));
+}
+
+/// The five `getCompressedContent` cases of base/test/common/jsonSchema.test.ts, as JSON.
+const CASES: &str = include_str!("compressed-content-cases.json");
+
+fn compressed_content_matches_json_schema_test() {
+    let cases: Vec<Value> = crate::json_value::parse_array(CASES).unwrap();
+    assert_eq!(cases.len(), 5);
+    for (index, case) in cases.iter().enumerate() {
+        assert_eq!(compressed_content(&case["schema"]), case["expected"].as_str().unwrap(), "getCompressedContent {}", index + 1);
+    }
+}
+
+fn settings_schemas_split_the_registry_by_scope() {
+    let registry = Registry::with_extensions(&[]);
+    let schemas = settings_schemas(&registry, false);
+    let schema = |id: &str| schemas.iter().find(|(schema_id, _)| *schema_id == id).map(|(_, schema)| schema).unwrap();
+    let has = |id: &str, key: &str| schema(id)["properties"].get(key).is_some();
+
+    // window.restoreWindows is application, window.zoomLevel window, workbench.localHistory.enabled resource and
+    // editor.tabSize language-overridable.
+    assert!(has("vscode://schemas/settings/user", "window.restoreWindows"));
+    assert!(!has("vscode://schemas/settings/workspace", "window.restoreWindows"));
+    assert!(has("vscode://schemas/settings/workspace", "window.zoomLevel"));
+    assert!(has("vscode://schemas/settings/folder", "workbench.localHistory.enabled"));
+    assert!(has("vscode://schemas/settings/folder", "editor.tabSize"));
+    assert!(has("vscode://schemas/settings/layout", "workbench.editor.showTabs"));
+    assert!(!has("vscode://schemas/settings/layout", "editor.tabSize"));
+    assert!(!has("vscode://schemas/settings/layout", "[yaml]"));
+    assert!(schema("vscode://schemas/settings/layout").get("patternProperties").is_none());
+    assert!(has(RESOURCE_LANGUAGE_SETTINGS_SCHEMA_ID, "editor.tabSize"));
+    assert!(!has(RESOURCE_LANGUAGE_SETTINGS_SCHEMA_ID, "workbench.localHistory.enabled"));
+    assert_eq!(schema("vscode://schemas/settings/user")["properties"]["editor.tabSize"]["default"], crate::json_value::Value::from((4).clone()));
+    assert_eq!(schema("vscode://schemas/settings/user")["properties"]["[yaml]"]["$ref"], crate::json_value::Value::from((RESOURCE_LANGUAGE_SETTINGS_SCHEMA_ID).clone()));
+    assert_eq!(schema("vscode://schemas/settings/user")["patternProperties"][r"^(\[([^\]]+)\])+$"]["$ref"], crate::json_value::Value::from((RESOURCE_LANGUAGE_SETTINGS_SCHEMA_ID).clone()));
+
+    let multi_root = settings_schemas(&registry, true);
+    let folder = &multi_root.iter().find(|(id, _)| *id == "vscode://schemas/settings/folder").unwrap().1;
+    assert!(folder["properties"].get("window.zoomLevel").is_none(), "a multi-root folder takes resource settings only");
+}
+
+fn each_registered_language_gets_an_override_property() {
+    let rust = crate::json_value::Value::Object(vec![("contributes".to_owned(), crate::json_value::Value::Object(vec![("languages".to_owned(), crate::json_value::Value::Array(vec![crate::json_value::Value::Object(vec![("id".to_owned(), crate::json_value::Value::from(("rust").clone()))].into_iter().collect())]))].into_iter().collect()))].into_iter().collect());
+    let registry = Registry::with_extensions(&[("vscode.rust", &rust)]);
+    let schemas = settings_schemas(&registry, false);
+    let user = &schemas.iter().find(|(id, _)| *id == "vscode://schemas/settings/user").unwrap().1;
+    assert_eq!(user["properties"]["[rust]"]["$ref"], crate::json_value::Value::from((RESOURCE_LANGUAGE_SETTINGS_SCHEMA_ID).clone()));
+    assert_eq!(user["properties"]["[rust]"]["default"], crate::json_value::Value::Object(crate::json_value::Map::new()));
+    assert_eq!(user["properties"]["[plaintext]"]["$ref"], crate::json_value::Value::from((RESOURCE_LANGUAGE_SETTINGS_SCHEMA_ID).clone()));
+}
+
+/// Without contributions the dumped colors and token styling round-trip through expansion and compression.
+fn referenced_schemas_without_contributions_are_the_dump() {
+    let registry = Registry::with_extensions(&[]);
+    for uri in ["vscode://schemas/workbench-colors", "vscode://schemas/token-styling", "vscode://schemas/size-customizations"] {
+        let dump = REFERENCED_SCHEMAS.iter().find(|(id, _)| *id == uri).unwrap().1;
+        assert_eq!(referenced_schema(&registry, uri).unwrap(), dump, "{uri}");
+    }
+}
+
+/// colorExtensionPoint.ts, tokenClassificationExtensionPoint.ts and debugAdapterManager.ts `updateDebugAdapterSchema`:
+/// an installed extension's colors, token types and modifiers and debuggers are in the schemas.
+fn referenced_schemas_list_an_installed_extension_s_contributions() {
+    let description = crate::json_value::Value::Object(vec![("contributes".to_owned(), crate::json_value::Value::Object(vec![("colors".to_owned(), crate::json_value::Value::Array(vec![crate::json_value::Value::Object(vec![("id".to_owned(), crate::json_value::Value::from(("port.highlight").clone())), ("description".to_owned(), crate::json_value::Value::from(("Port highlight.").clone())), ("defaults".to_owned(), crate::json_value::Value::Object(vec![("dark".to_owned(), crate::json_value::Value::from(("#ABCF").clone())), ("light".to_owned(), crate::json_value::Value::from(("#ffffff").clone())), ("highContrast".to_owned(), crate::json_value::Value::Null)].into_iter().collect()))].into_iter().collect()), crate::json_value::Value::Object(vec![("id".to_owned(), crate::json_value::Value::from(("bad id").clone())), ("description".to_owned(), crate::json_value::Value::from(("Invalid.").clone())), ("defaults".to_owned(), crate::json_value::Value::Object(vec![("dark".to_owned(), crate::json_value::Value::from(("#000000").clone()))].into_iter().collect()))].into_iter().collect())])), ("semanticTokenTypes".to_owned(), crate::json_value::Value::Array(vec![crate::json_value::Value::Object(vec![("id".to_owned(), crate::json_value::Value::from(("portType").clone())), ("description".to_owned(), crate::json_value::Value::from(("A port type.").clone()))].into_iter().collect())])), ("semanticTokenModifiers".to_owned(), crate::json_value::Value::Array(vec![crate::json_value::Value::Object(vec![("id".to_owned(), crate::json_value::Value::from(("portModifier").clone())), ("description".to_owned(), crate::json_value::Value::from(("A port modifier.").clone()))].into_iter().collect())])), ("debuggers".to_owned(), crate::json_value::Value::Array(vec![crate::json_value::Value::Object(vec![("type".to_owned(), crate::json_value::Value::from(("port").clone())), ("label".to_owned(), crate::json_value::Value::from(("Port Debug").clone())), ("configurationAttributes".to_owned(), crate::json_value::Value::Object(vec![("launch".to_owned(), crate::json_value::Value::Object(vec![("required".to_owned(), crate::json_value::Value::Array(vec![crate::json_value::Value::from(("program").clone())])), ("properties".to_owned(), crate::json_value::Value::Object(vec![("program".to_owned(), crate::json_value::Value::Object(vec![("type".to_owned(), crate::json_value::Value::from(("string").clone()))].into_iter().collect()))].into_iter().collect()))].into_iter().collect()))].into_iter().collect())), ("configurationSnippets".to_owned(), crate::json_value::Value::Array(vec![crate::json_value::Value::Object(vec![("label".to_owned(), crate::json_value::Value::from(("Port: Launch").clone())), ("body".to_owned(), crate::json_value::Value::Object(vec![("type".to_owned(), crate::json_value::Value::from(("port").clone())), ("request".to_owned(), crate::json_value::Value::from(("launch").clone())), ("name".to_owned(), crate::json_value::Value::from(("Launch").clone()))].into_iter().collect()))].into_iter().collect())]))].into_iter().collect())]))].into_iter().collect()))].into_iter().collect());
+    let registry = Registry::with_extensions(&[("port.ext", &description)]);
+    let schema = |uri| -> Value {
+        let mut schema: Value = crate::json_value::parse_strict(&referenced_schema(&registry, uri).unwrap()).unwrap();
+        let definitions = schema["$defs"].take();
+        inline_definitions(&mut schema, &definitions);
+        schema
+    };
+
+    let colors = schema("vscode://schemas/workbench-colors");
+    let highlight = &colors["properties"]["port.highlight"];
+    assert_eq!(highlight["description"], "Port highlight.");
+    assert_eq!(highlight["oneOf"][0]["defaultSnippets"][0]["body"], "${1:#aabbcc}");
+    assert!(colors["properties"]["bad id"].is_null());
+
+    let tokens = schema("vscode://schemas/token-styling");
+    assert_eq!(tokens["properties"]["portType"]["description"], "A port type.");
+    assert_eq!(tokens["properties"]["*.portModifier"]["description"], "A port modifier.");
+
+    let launch = schema("vscode://schemas/launch");
+    let definition = &launch["definitions"]["port:launch"];
+    assert_eq!(definition["required"], crate::json_value::Value::Array(vec![crate::json_value::Value::from(("name").clone()), crate::json_value::Value::from(("type").clone()), crate::json_value::Value::from(("request").clone()), crate::json_value::Value::from(("program").clone())]));
+    assert_eq!(definition["properties"]["type"]["enumDescriptions"], crate::json_value::Value::Array(vec![crate::json_value::Value::from(("Port Debug").clone())]));
+    assert_eq!(definition["properties"]["program"]["pattern"], "^(?!.*\\$\\{(env|config|command)\\.)");
+    assert!(definition["properties"]["osx"].is_null());
+    assert_eq!(launch["definitions"]["port:launch:platform"]["properties"].as_object().unwrap().keys().any(|name| name == "type"), false);
+    let items = &launch["properties"]["configurations"]["items"];
+    assert_eq!(items["oneOf"].as_array().unwrap().len(), 1);
+    assert_eq!(items["oneOf"][0]["properties"]["osx"]["$ref"], "#/definitions/port:launch:platform");
+    assert_eq!(items["defaultSnippets"][0]["label"], "Port: Launch");
+}
+
+pub fn run() {
+    lazy_schemas_match_batch_bytes();
+    the_keybindings_schema_adds_extension_commands_and_code_action_kinds();
+    compressed_content_matches_json_schema_test();
+    settings_schemas_split_the_registry_by_scope();
+    each_registered_language_gets_an_override_property();
+    referenced_schemas_without_contributions_are_the_dump();
+    referenced_schemas_list_an_installed_extension_s_contributions();
+}
+
+fn lazy_schemas_match_batch_bytes() {
+    let registry=Registry::with_extensions(&[]);
+    for multi in [false,true] {
+        for (uri, expected) in settings_schemas(&registry,multi) {
+            let actual=super::settings_schema_for(&registry,multi,uri).unwrap();
+            assert_eq!(actual.to_string(),expected.to_string(),"schema bytes for {uri}");
+        }
+    }
+    assert!(super::settings_schema_for(&registry,false,"invalid").is_none());
+}

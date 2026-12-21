@@ -1,0 +1,12 @@
+//! Canonical decomposition and combining-class ordering (Unicode data version in unicode_tables).
+use crate::unicode_tables::{CCC, DECOMP};
+fn combining(c:char)->u8{CCC.binary_search_by_key(&(c as u32),|p|p.0).ok().map(|i|CCC[i].1).unwrap_or(0)}
+fn flush(out:&mut String, pending:&mut Vec<(u8,char)>){pending.sort_by_key(|p|p.0);out.extend(pending.drain(..).map(|p|p.1));}
+fn push(out:&mut String,pending:&mut Vec<(u8,char)>,c:char){let cc=combining(c);if cc==0{flush(out,pending);out.push(c);}else{pending.push((cc,c));}}
+pub fn decompose(text:&str)->String {
+    let mut out=String::with_capacity(text.len());let mut pending=Vec::new();
+    for c in text.chars(){let cp=c as u32;
+        if (0xac00..=0xd7a3).contains(&cp){let i=cp-0xac00;push(&mut out,&mut pending,char::from_u32(0x1100+i/588).unwrap());push(&mut out,&mut pending,char::from_u32(0x1161+(i%588)/28).unwrap());if i%28!=0 {push(&mut out,&mut pending,char::from_u32(0x11a7+i%28).unwrap());}continue;}
+        if let Ok(i)=DECOMP.binary_search_by_key(&cp,|p|p.0){for d in DECOMP[i].1.chars(){push(&mut out,&mut pending,d);}}else{push(&mut out,&mut pending,c);}
+    }flush(&mut out,&mut pending);out
+}

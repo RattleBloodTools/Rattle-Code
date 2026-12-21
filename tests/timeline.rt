@@ -1,0 +1,173 @@
+
+
+use super::*;
+
+fn item(source: &str, timestamp: i64) -> Value {
+    crate::json_value::Value::Object(vec![("handle".to_owned(), crate::json_value::Value::from((format!("{source}|{timestamp}")).clone())), ("source".to_owned(), crate::json_value::Value::from((source).clone())), ("label".to_owned(), crate::json_value::Value::from((format!("{source} {timestamp}")).clone())), ("timestamp".to_owned(), crate::json_value::Value::from((timestamp).clone()))].into_iter().collect())
+}
+
+fn model(sources: &[&str]) -> Timeline {
+    let mut model = Timeline { uri: Some(crate::json_value::Value::Object(vec![("scheme".to_owned(), crate::json_value::Value::from(("file").clone())), ("path".to_owned(), crate::json_value::Value::from(("/a.txt").clone()))].into_iter().collect())), max_item_count: 50, ..Timeline::default() };
+    for source in sources {
+        model.register(TimelineProvider::from_descriptor(&crate::json_value::Value::Object(vec![("id".to_owned(), crate::json_value::Value::from((source).clone())), ("label".to_owned(), crate::json_value::Value::from((source).clone())), ("scheme".to_owned(), crate::json_value::Value::Array(vec![crate::json_value::Value::from(("file").clone()), crate::json_value::Value::from(("git").clone())]))].into_iter().collect())).unwrap());
+    }
+    model
+}
+
+fn answer(model: &mut Timeline, source: &str, items: Vec<Value>, cursor: Option<&str>) -> bool {
+    let request = model.request(source, false, None, 50, &HashSet::new()).unwrap();
+    model.respond(&request, TimelineResult::from_value(&crate::json_value::Value::Object(vec![("source".to_owned(), crate::json_value::Value::from((source).clone())), ("items".to_owned(), crate::json_value::Value::from((items).clone())), ("cursor".to_owned(), crate::json_value::Value::from((cursor).clone()))].into_iter().collect())))
+}
+
+fn labels(model: &Timeline) -> Vec<String> {
+    model
+        .rows(&HashSet::new(), 0)
+        .iter()
+        .map(|row| match row {
+            Row::Item { item, .. } => item.label.clone(),
+            Row::LoadMore { loading } => format!("load more {loading}"),
+        })
+        .collect()
+}
+
+fn merges_sources_newest_first_and_stops_where_a_paged_source_ends() {
+    let mut model = model(&["git", "local"]);
+    answer(&mut model, "git", vec![item("git", 300), item("git", 100)], Some("next"));
+    answer(&mut model, "local", vec![item("local", 200), item("local", 50)], None);
+    assert_eq!(labels(&model), ["git 300", "local 200", "git 100", "load more false"]);
+}
+
+fn a_next_page_appends_and_drops_repeated_items() {
+    let mut model = model(&["git"]);
+    answer(&mut model, "git", vec![crate::json_value::Value::Object(vec![("handle".to_owned(), crate::json_value::Value::from(("git|a").clone())), ("id".to_owned(), crate::json_value::Value::from(("a").clone())), ("label".to_owned(), crate::json_value::Value::from(("a").clone())), ("timestamp".to_owned(), crate::json_value::Value::from((30).clone()))].into_iter().collect()), crate::json_value::Value::Object(vec![("handle".to_owned(), crate::json_value::Value::from(("git|b").clone())), ("id".to_owned(), crate::json_value::Value::from(("b").clone())), ("label".to_owned(), crate::json_value::Value::from(("b").clone())), ("timestamp".to_owned(), crate::json_value::Value::from((20).clone()))].into_iter().collect())], Some("b"));
+    let request = model.request("git", false, None, 50, &HashSet::new()).unwrap();
+    assert_eq!(request.cursor.as_deref(), Some("b"));
+    let page = crate::json_value::Value::Object(vec![("items".to_owned(), crate::json_value::Value::Array(vec![crate::json_value::Value::Object(vec![("handle".to_owned(), crate::json_value::Value::from(("git|b").clone())), ("id".to_owned(), crate::json_value::Value::from(("b").clone())), ("label".to_owned(), crate::json_value::Value::from(("b").clone())), ("timestamp".to_owned(), crate::json_value::Value::from((20).clone()))].into_iter().collect()), crate::json_value::Value::Object(vec![("handle".to_owned(), crate::json_value::Value::from(("git|c").clone())), ("id".to_owned(), crate::json_value::Value::from(("c").clone())), ("label".to_owned(), crate::json_value::Value::from(("c").clone())), ("timestamp".to_owned(), crate::json_value::Value::from((10).clone()))].into_iter().collect())]))].into_iter().collect());
+    assert!(model.respond(&request, TimelineResult::from_value(&page)));
+    assert_eq!(labels(&model), ["a", "b", "c"]);
+    assert_eq!(model.request("git", false, None, 50, &HashSet::new()), None, "no cursor, nothing more to ask");
+}
+
+fn page_size_cuts_the_rows_and_load_more_shows() {
+    let mut model = model(&["git"]);
+    model.max_item_count = 2;
+    answer(&mut model, "git", vec![item("git", 3), item("git", 2), item("git", 1)], None);
+    assert_eq!(labels(&model), ["git 3", "git 2", "load more false"]);
+}
+
+fn a_replaced_request_and_a_foreign_scheme_are_ignored() {
+    let mut model = model(&["git"]);
+    let first = model.request("git", true, None, 50, &HashSet::new()).unwrap();
+    let second = model.request("git", true, None, 50, &HashSet::new()).unwrap();
+    assert_eq!(second.limit, Some(100), "a request in flight adds its limit");
+    assert!(!model.respond(&first, TimelineResult::from_value(&crate::json_value::Value::Object(vec![("items".to_owned(), crate::json_value::Value::Array(vec![crate::json_value::Value::from((item("git", 1)).clone())]))].into_iter().collect()))));
+    assert!(model.respond(&second, TimelineResult::from_value(&crate::json_value::Value::Object(vec![("items".to_owned(), crate::json_value::Value::Array(vec![crate::json_value::Value::from((item("git", 1)).clone())]))].into_iter().collect()))));
+    model.uri = Some(crate::json_value::Value::Object(vec![("scheme".to_owned(), crate::json_value::Value::from(("untitled").clone())), ("path".to_owned(), crate::json_value::Value::from(("Untitled-1").clone()))].into_iter().collect()));
+    assert_eq!(model.request("git", true, None, 50, &HashSet::new()), None);
+}
+
+fn an_answer_for_another_target_is_dropped() {
+    let mut model = model(&["git"]);
+    let request = model.request("git", true, None, 50, &HashSet::new()).unwrap();
+    model.uri = Some(crate::json_value::Value::Object(vec![("scheme".to_owned(), crate::json_value::Value::from(("file").clone())), ("path".to_owned(), crate::json_value::Value::from(("/b.txt").clone()))].into_iter().collect()));
+    assert!(!model.respond(&request, TimelineResult::from_value(&crate::json_value::Value::Object(vec![("items".to_owned(), crate::json_value::Value::Array(vec![crate::json_value::Value::from((item("git", 1)).clone())]))].into_iter().collect()))));
+    assert!(model.timelines.is_empty());
+}
+
+fn the_workspace_timeline_asks_workspace_providers_only() {
+    let mut model = model(&["git"]);
+    model.uri = None;
+    model.workspace = true;
+    assert_eq!(model.request("git", true, None, 50, &HashSet::new()), None, "a file provider has no workspace timeline");
+    model.register_workspace(TimelineProvider::from_descriptor(&crate::json_value::Value::Object(vec![("id".to_owned(), crate::json_value::Value::from(("git").clone())), ("label".to_owned(), crate::json_value::Value::from(("Git History").clone()))].into_iter().collect())).unwrap());
+    assert_eq!(model.sources().iter().map(|source| source.label.as_str()).collect::<Vec<_>>(), ["git"], "the file provider names the shared source");
+    let request = model.request("git", true, None, 50, &HashSet::new()).unwrap();
+    assert_eq!(request.uri, None);
+    assert_eq!(model.message(&HashSet::new(), true, 1).as_deref(), Some("Loading workspace timeline..."));
+    assert!(model.respond(&request, TimelineResult::from_value(&crate::json_value::Value::Object(vec![("items".to_owned(), crate::json_value::Value::Array(vec![crate::json_value::Value::from((item("git", 1)).clone())]))].into_iter().collect()))));
+    assert_eq!(labels(&model), ["git 1"]);
+    assert_eq!(model.item("git|1").map(|item| item.source.as_str()), Some("git"));
+    assert!(model.unregister("git"), "the workspace provider keeps the source");
+    assert!(!model.unregister_workspace("git"));
+    assert!(model.timelines.is_empty());
+}
+
+fn timeline_pack_formats_the_target_and_relative_time_without_english_suffixes() {
+    let _pack = crate::nls::test_pack::set(crate::json_value::Value::Object(vec![("vs/workbench/contrib/timeline/browser/timelinePane".to_owned(), crate::json_value::Value::Object(vec![("timeline.loading".to_owned(), crate::json_value::Value::from(("{0}: ładowanie…").clone())), ("timeline.noTimelineInfo".to_owned(), crate::json_value::Value::from(("Brak historii.").clone())), ("timeline.noSCM".to_owned(), crate::json_value::Value::from(("Brak kontroli wersji.").clone()))].into_iter().collect())), ("vs/base/common/date".to_owned(), crate::json_value::Value::Object(vec![("date.fromNow.in".to_owned(), crate::json_value::Value::from(("za {0}").clone())), ("date.fromNow.now".to_owned(), crate::json_value::Value::from(("teraz").clone())), ("date.fromNow.minutes.singular".to_owned(), crate::json_value::Value::from(("{0} min").clone())), ("date.fromNow.minutes.plural.ago".to_owned(), crate::json_value::Value::from(("{0} min temu").clone()))].into_iter().collect()))].into_iter().collect()));
+    let mut model = model(&["git"]);
+    let excluded = HashSet::new();
+    model.request("git", true, None, 50, &excluded);
+    assert_eq!(model.message(&excluded, false, 1).as_deref(), Some("a.txt: ładowanie…"));
+    model.pending.clear();
+    assert_eq!(model.message(&excluded, false, 0).as_deref(), Some("Brak historii. Brak kontroli wersji."));
+    assert_eq!(from_now_ago(0, 0), "teraz");
+    assert_eq!(from_now_ago(0, 120_000), "2 min temu");
+    assert_eq!(from_now_ago(60_000, 0), "za 1 min");
+}
+
+fn messages_follow_the_pane() {
+    let mut model = model(&["git"]);
+    let excluded = HashSet::new();
+    model.request("git", true, None, 50, &excluded);
+    assert_eq!(model.message(&excluded, false, 1).as_deref(), Some("Loading timeline for a.txt..."));
+    model.pending.clear();
+    assert_eq!(model.message(&excluded, false, 1).as_deref(), Some("No timeline information was provided."));
+    assert_eq!(model.message(&excluded, true, 1).as_deref(), Some("Local History will track recent changes as you save them unless the file has been excluded or is too large."));
+    assert_eq!(model.message(&HashSet::from(["git".to_string()]), true, 0).as_deref(), Some("All timeline sources have been filtered out. Source Control has not been configured."));
+    model.uri = None;
+    assert_eq!(model.message(&excluded, false, 1).as_deref(), Some("The active editor cannot provide timeline information."));
+}
+
+/// timelinePane.test.ts `stops loading when the last provider to answer provides no timeline` and `removes the items
+/// of a provider that provides no timeline after a change`.
+fn a_provider_without_a_timeline_ends_the_loading_and_drops_its_items() {
+    let excluded = HashSet::new();
+    for (items, expected) in [(vec![], (vec![], Some("No timeline information was provided. Source Control has not been configured."))), (vec![item("B", 1)], (vec!["B 1".to_owned()], None))] {
+        let mut model = model(&["A", "B"]);
+        let (a, b) = (model.request("A", true, None, 50, &excluded).unwrap(), model.request("B", true, None, 50, &excluded).unwrap());
+        model.respond(&b, TimelineResult::from_value(&crate::json_value::Value::Object(vec![("items".to_owned(), crate::json_value::Value::from((items).clone()))].into_iter().collect())));
+        model.respond(&a, None);
+        assert_eq!((labels(&model), model.message(&excluded, false, 0).as_deref()), expected);
+    }
+    let mut model = model(&["B"]);
+    answer(&mut model, "B", vec![item("B", 1)], None);
+    let request = model.reload("B", 50, &excluded).unwrap();
+    model.respond(&request, None);
+    assert_eq!(labels(&model), Vec::<String>::new());
+}
+
+fn an_item_without_a_label_is_named_after_its_resource() {
+    let timeline = TimelineResult::from_value(&crate::json_value::Value::Object(vec![("items".to_owned(), crate::json_value::Value::Array(vec![crate::json_value::Value::Object(vec![("handle".to_owned(), crate::json_value::Value::from(("h").clone())), ("timestamp".to_owned(), crate::json_value::Value::from((1).clone())), ("resourceUri".to_owned(), crate::json_value::Value::Object(vec![("scheme".to_owned(), crate::json_value::Value::from(("git").clone())), ("path".to_owned(), crate::json_value::Value::from(("/w/a.txt").clone()))].into_iter().collect()))].into_iter().collect())]))].into_iter().collect())).unwrap();
+    assert_eq!(timeline.items[0].label, "a.txt");
+    assert!(timeline.items[0].label_from_resource);
+}
+
+fn relative_times_use_the_short_words() {
+    let now = 1_000_000_000_000;
+    let ago = |seconds: i64| from_now(now - seconds * 1000, now);
+    assert_eq!([ago(10), ago(45), ago(60), ago(150), ago(3600 * 5), ago(86400), ago(86400 * 14), ago(86400 * 60), ago(86400 * 365)], ["now", "45 secs", "1 min", "3 mins", "5 hrs", "1 day", "2 wks", "2 mos", "1 yr"]);
+    assert_eq!(ago(-120), "in 2 mins");
+    assert_eq!([from_now_ago(now - 150_000, now), from_now_ago(now, now)], ["3 mins ago", "now"]);
+}
+
+fn a_repeated_relative_time_is_marked_duplicate() {
+    let mut model = model(&["git"]);
+    answer(&mut model, "git", vec![item("git", 0), item("git", -1000)], None);
+    let duplicates: Vec<bool> = model.rows(&HashSet::new(), 86_400_000 * 3).iter().map(|row| matches!(row, Row::Item { duplicate: true, .. })).collect();
+    assert_eq!(duplicates, [false, true]);
+}
+
+pub fn run() {
+    merges_sources_newest_first_and_stops_where_a_paged_source_ends();
+    a_next_page_appends_and_drops_repeated_items();
+    page_size_cuts_the_rows_and_load_more_shows();
+    a_replaced_request_and_a_foreign_scheme_are_ignored();
+    an_answer_for_another_target_is_dropped();
+    the_workspace_timeline_asks_workspace_providers_only();
+    timeline_pack_formats_the_target_and_relative_time_without_english_suffixes();
+    messages_follow_the_pane();
+    a_provider_without_a_timeline_ends_the_loading_and_drops_its_items();
+    an_item_without_a_label_is_named_after_its_resource();
+    relative_times_use_the_short_words();
+    a_repeated_relative_time_is_marked_duplicate();
+}

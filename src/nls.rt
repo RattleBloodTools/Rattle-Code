@@ -1,0 +1,50 @@
+//! Native extraction of keyed lookup and one-pass placeholder substitution from app/src/nls.rs.
+//! A caller installs a validated language pack; loading/indexing unkeyed messages is not yet migrated.
+use std::borrow::Cow;
+use std::sync::{Mutex, OnceLock};
+use crate::json_value::Value;
+static CONTENTS: OnceLock<Mutex<Option<Value>>> = OnceLock::new();
+fn store() -> &'static Mutex<Option<Value>> { CONTENTS.get_or_init(|| Mutex::new(None)) }
+pub fn replace_contents(contents: Option<Value>) -> Option<Value> {
+    std::mem::replace(&mut *store().lock().expect("language pack lock"), contents)
+}
+pub fn localize_key<'a>(key: Option<&str>, english: &'a str) -> Cow<'a, str> {
+    if let Some((module, id)) = key.and_then(|k| k.split_once('#')) {
+        let pack = store().lock().expect("language pack lock");
+        if let Some(text) = pack.as_ref().and_then(|p| p.get(module)).and_then(|p| p.get(id)).and_then(Value::as_str).filter(|s| !s.is_empty()) {
+            return Cow::Owned(text.to_owned());
+        }
+    }
+    Cow::Borrowed(english)
+}
+pub fn localize_args(key: &str, english: &str, arguments: &[&str]) -> String {
+    format_message(&localize_key(Some(key), english), arguments)
+}
+pub fn format_message(message: &str, arguments: &[&str]) -> String {
+    let mut text = String::with_capacity(message.len());
+    let mut copied = 0;
+    for (open, _) in message.match_indices('{') {
+        let start = open + 1;
+        let close = start + message[start..].bytes().take_while(u8::is_ascii_digit).count();
+        if message.as_bytes().get(close) != Some(&b'}') { continue; }
+        let Ok(index) = message[start..close].parse::<usize>() else { continue; };
+        text.push_str(&message[copied..open]);
+        text.push_str(arguments.get(index).copied().unwrap_or(&message[open..close+1]));
+        copied = close + 1;
+    }
+    text.push_str(&message[copied..]);
+    text
+}
+/// Scoped test pack: integrated test harness is sequential. Not intended for concurrent production use.
+pub mod test_pack {
+    use super::*;
+    pub struct Guard(Option<Value>);
+    impl Drop for Guard { fn drop(&mut self) { replace_contents(self.0.take()); } }
+    pub fn set(contents: Value) -> Guard { Guard(replace_contents(Some(contents))) }
+}
+
+/// Formatted English fallback until the parameter-template index is ported.
+pub fn localize_formatted<'a>(key: Option<&str>, english: &'a str) -> Cow<'a,str> {
+    let text=localize_key(key,english);
+    if text.match_indices('{').any(|(i,_)| {let tail=&text[i+1..]; let n=tail.bytes().take_while(u8::is_ascii_digit).count();n>0 && tail.as_bytes().get(n)==Some(&b'}')}) {Cow::Borrowed(english)} else {text}
+}

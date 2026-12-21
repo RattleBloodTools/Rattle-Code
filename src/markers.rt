@@ -1,0 +1,241 @@
+// Adapted from RSCode: native/crates/app/src/markers.rs
+//! The problem markers: platform/markers/common/markerService.ts.
+
+use std::sync::Arc;
+
+use crate::json_value::Value;
+
+/// `MarkerSeverity`.
+pub const HINT: u8 = 1;
+pub const INFO: u8 = 2;
+pub const WARNING: u8 = 4;
+pub const ERROR: u8 = 8;
+
+/// `MarkerTag`.
+pub const UNNECESSARY: u8 = 1;
+pub const DEPRECATED: u8 = 2;
+
+/// `IMarker`: 1-based lines and UTF-16 columns, as the owner reported them.
+#[derive(Debug, PartialEq)]
+pub struct Marker {
+    pub owner: String,
+    /// `URI.toString()` of the resource.
+    pub resource: String,
+    pub severity: u8,
+    pub message: String,
+    pub source: Option<String>,
+    /// A string, or `{ value, target }`.
+    pub code: Value,
+    pub start_line: usize,
+    pub start_column: usize,
+    pub end_line: usize,
+    pub end_column: usize,
+    pub tags: Vec<u8>,
+    pub related_information: Value,
+    pub model_version_id: Option<u64>,
+    pub origin: Option<String>,
+}
+
+impl Marker {
+    /// `_toMarker`: `None` without a message; positions below 1 and ends before starts are sanitized.
+    pub fn new(owner: &str, resource: &str, data: &Value) -> Option<Marker> {
+        let message = data["message"].as_str().filter(|message| !message.is_empty())?;
+        let number = |key: &str| data[key].as_f64().unwrap_or(0.);
+        let start_line = if number("startLineNumber") > 0. { number("startLineNumber") } else { 1. };
+        let start_column = if number("startColumn") > 0. { number("startColumn") } else { 1. };
+        let end_line = if number("endLineNumber") >= start_line { number("endLineNumber") } else { start_line };
+        let end_column = if number("endColumn") > 0. { number("endColumn") } else { start_column };
+        // `Number.MAX_VALUE` end columns saturate; `validateRange` clamps them to the line.
+        Some(Marker {
+            owner: owner.to_string(),
+            resource: resource.to_string(),
+            severity: data["severity"].as_u64().unwrap_or(0) as u8,
+            message: message.to_string(),
+            source: data["source"].as_str().map(String::from),
+            code: data["code"].clone(),
+            start_line: start_line as usize,
+            start_column: start_column as usize,
+            end_line: end_line as usize,
+            end_column: end_column as usize,
+            tags: data["tags"].as_array().into_iter().flatten().filter_map(|tag| tag.as_u64()).map(|tag| tag as u8).collect(),
+            related_information: data["relatedInformation"].clone(),
+            model_version_id: data["modelVersionId"].as_u64(),
+            origin: data["origin"].as_str().map(String::from),
+        })
+    }
+
+    /// The `IMarkerData` of the marker, as `$acceptMarkersChange` sends it.
+    pub fn to_data(&self) -> Value {
+        let mut data = crate::json_value::Value::Object(vec![("severity".to_owned(), crate::json_value::Value::from((self.severity).clone())), ("message".to_owned(), crate::json_value::Value::from((self.message).clone())), ("startLineNumber".to_owned(), crate::json_value::Value::from((self.start_line).clone())), ("startColumn".to_owned(), crate::json_value::Value::from((self.start_column).clone())), ("endLineNumber".to_owned(), crate::json_value::Value::from((self.end_line).clone())), ("endColumn".to_owned(), crate::json_value::Value::from((self.end_column).clone()))].into_iter().collect());
+        let optional = [("source", self.source.clone().map(Value::from)), ("code", Some(self.code.clone())), ("relatedInformation", Some(self.related_information.clone())), ("modelVersionId", self.model_version_id.map(Value::from)), ("origin", self.origin.clone().map(Value::from))];
+        for (key, value) in optional {
+            if let Some(value) = value.filter(|value| !value.is_null()) {
+                data[key] = value;
+            }
+        }
+        if !self.tags.is_empty() {
+            data["tags"] = self.tags.clone().into();
+        }
+        data
+    }
+
+    pub fn has_tag(&self, tag: u8) -> bool {
+        self.tags.contains(&tag)
+    }
+}
+
+/// `MarkerStatistics`.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct MarkerStatistics {
+    pub errors: usize,
+    pub warnings: usize,
+    pub infos: usize,
+    pub unknowns: usize,
+}
+
+/// `IMarkerReadOptions`.
+#[derive(Default)]
+pub struct ReadOptions<'a> {
+    pub owner: Option<&'a str>,
+    pub resource: Option<&'a str>,
+    pub severities: Option<u8>,
+    pub take: Option<usize>,
+}
+
+struct OwnerMarkers {
+    owner: String,
+    markers: Vec<Arc<Marker>>,
+    is_truncated: bool,
+}
+
+/// `MarkerService`, by resource then owner, each in insertion order as `DoubleResourceMap` keeps them.
+/// No `installResourceFilter`: only chat editing sessions install one, and the port has no chat.
+#[derive(Default)]
+pub struct MarkerService {
+    by_resource: Vec<(String, Vec<OwnerMarkers>)>,
+}
+
+impl MarkerService {
+    /// `changeOne`; returns the changed resources, what `onMarkerChanged` fires with.
+    pub fn change_one(&mut self, owner: &str, resource: &str, data: &[Value], is_truncated: bool) -> Vec<String> {
+        if data.is_empty() {
+            return match self.delete(resource, owner) {
+                true => vec![resource.to_string()],
+                false => Vec::new(),
+            };
+        }
+        let markers = data.iter().filter_map(|data| Marker::new(owner, resource, data)).map(Arc::new).collect();
+        self.set(resource, OwnerMarkers { owner: owner.to_string(), markers, is_truncated });
+        vec![resource.to_string()]
+    }
+
+    /// `changeAll`: replaces every marker of `owner` with `data`, `(resource, IMarkerData)` pairs.
+    pub fn change_all(&mut self, owner: &str, data: &[(String, Value)]) -> Vec<String> {
+        let mut changes = Vec::new();
+        for (resource, owners) in &self.by_resource {
+            if owners.iter().any(|entry| entry.owner == owner && !entry.markers.is_empty()) {
+                changes.push(resource.clone());
+            }
+        }
+        for resource in changes.clone() {
+            self.delete(&resource, owner);
+        }
+        let mut groups: Vec<(String, Vec<Arc<Marker>>)> = Vec::new();
+        for (resource, data) in data {
+            let Some(marker) = Marker::new(owner, resource, data) else { continue };
+            match groups.iter_mut().find(|(key, _)| key == resource) {
+                Some((_, markers)) => markers.push(Arc::new(marker)),
+                None => {
+                    groups.push((resource.clone(), vec![Arc::new(marker)]));
+                    changes.push(resource.clone());
+                }
+            }
+        }
+        for (resource, markers) in groups {
+            self.set(&resource, OwnerMarkers { owner: owner.to_string(), markers, is_truncated: false });
+        }
+        changes
+    }
+
+    pub fn read(&self, options: ReadOptions) -> Vec<Arc<Marker>> {
+        let mut result = Vec::new();
+        for (resource, owners) in &self.by_resource {
+            if options.resource.is_some_and(|wanted| wanted != resource) {
+                continue;
+            }
+            for entry in owners {
+                if options.owner.is_some_and(|wanted| wanted != entry.owner) {
+                    continue;
+                }
+                for marker in &entry.markers {
+                    if options.take.is_some_and(|take| take > 0 && result.len() == take) {
+                        return result;
+                    }
+                    if options.severities.is_none_or(|severities| severities & marker.severity == marker.severity) {
+                        result.push(marker.clone());
+                    }
+                }
+            }
+        }
+        result
+    }
+
+    pub fn is_source_truncated(&self, resource: &str) -> bool {
+        self.owners(resource).iter().any(|entry| entry.is_truncated)
+    }
+
+    /// `getStatistics`; markers of `unsupportedSchemas` do not count.
+    pub fn statistics(&self) -> MarkerStatistics {
+        let mut stats = MarkerStatistics::default();
+        for (resource, owners) in &self.by_resource {
+            let scheme = resource.split(':').next().unwrap_or_default();
+            if UNSUPPORTED_SCHEMES.contains(&scheme) {
+                continue;
+            }
+            for marker in owners.iter().flat_map(|entry| &entry.markers) {
+                match marker.severity {
+                    ERROR => stats.errors += 1,
+                    WARNING => stats.warnings += 1,
+                    INFO => stats.infos += 1,
+                    _ => stats.unknowns += 1,
+                }
+            }
+        }
+        stats
+    }
+
+    fn owners(&self, resource: &str) -> &[OwnerMarkers] {
+        self.by_resource.iter().find(|(key, _)| key == resource).map(|(_, owners)| owners.as_slice()).unwrap_or_default()
+    }
+
+    fn set(&mut self, resource: &str, markers: OwnerMarkers) {
+        let index = match self.by_resource.iter().position(|(key, _)| key == resource) {
+            Some(index) => index,
+            None => {
+                self.by_resource.push((resource.to_string(), Vec::new()));
+                self.by_resource.len() - 1
+            }
+        };
+        let owners = &mut self.by_resource[index].1;
+        match owners.iter_mut().find(|entry| entry.owner == markers.owner) {
+            Some(entry) => *entry = markers,
+            None => owners.push(markers),
+        }
+    }
+
+    /// Removes the markers of `owner` on `resource`, and the resource once no owner is left.
+    fn delete(&mut self, resource: &str, owner: &str) -> bool {
+        let Some(index) = self.by_resource.iter().position(|(key, _)| key == resource) else { return false };
+        let owners = &mut self.by_resource[index].1;
+        let Some(position) = owners.iter().position(|entry| entry.owner == owner) else { return false };
+        owners.remove(position);
+        if owners.is_empty() {
+            self.by_resource.remove(index);
+        }
+        true
+    }
+}
+
+/// markerService.ts `unsupportedSchemas`.
+const UNSUPPORTED_SCHEMES: [&str; 6] = ["inmemory", "vscode-scm", "walkThrough", "walkThroughSnippet", "vscode-chat-code-block", "vscode-copilot-chat-code-block"];
+

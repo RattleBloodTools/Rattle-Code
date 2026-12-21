@@ -1,0 +1,276 @@
+//! Mutable BGRA8 textures for content that changes every frame.
+//!
+//! A texture allocated through [`crate::Window::create_dynamic_texture`] is
+//! owned by the platform renderer, not by the sprite atlas: it lives outside
+//! the atlas allocator, so repainting a frame into it never invalidates the
+//! glyphs and icons sharing the atlas. Callers paint the current contents
+//! with [`crate::Window::paint_dynamic_texture`] and refresh sub-regions with
+//! [`crate::Window::update_dynamic_texture`]; the upload goes straight into
+//! the existing GPU texture instead of rebuilding an image.
+//!
+//! Renderer crates can also register a GPU-written texture through
+//! [`DynamicTexture::new_gpu`], retaining its GPU memory on their own context.
+//! GPUI tracks only the size and content version; no GPU object enters the
+//! upload platform or the process-wide metadata table.
+//!
+//! CPU uploads use [`DynamicTexturePlatform`] and
+//! [`set_dynamic_texture_platform`]. Platforms without an upload backend
+//! report an error from `create_dynamic_texture`. GPU-written handles refuse
+//! CPU updates; their renderer records writes through
+//! [`crate::Window::refresh_dynamic_texture`].
+
+use std::{borrow::Cow,collections::HashMap};
+use crate::{layout_geometry::{Bounds,DevicePixels,Size,point},gpui_scene::AtlasTextureId};
+type Result<T> = std::result::Result<T,String>;
+const LAYER_TILE_TEXTURE_BASE: u32 = 0xF000_0000;
+/// Bytes per pixel of a dynamic texture: BGRA8, matching the scene's
+/// polychrome sprite format.
+const BYTES_PER_PIXEL: usize = 4;
+
+/// Atlas texture indices at or above this base belong to dynamic textures.
+///
+/// The sprite atlas numbers its textures from small, densely reused indices,
+/// and layer tiles reserve the range at [`LAYER_TILE_TEXTURE_BASE`], so a
+/// reserved range below that keeps the three id spaces disjoint without
+/// touching `AtlasTextureKind`, which is upstream's type.
+///
+/// [`LAYER_TILE_TEXTURE_BASE`]: crate::fast::layers::scene::LAYER_TILE_TEXTURE_BASE
+const DYNAMIC_INDEX_BASE: u32 = 0xE000_0000;
+
+/// How many dynamic texture ids the reserved atlas index range holds.
+const DYNAMIC_ID_LIMIT: u32 = LAYER_TILE_TEXTURE_BASE - DYNAMIC_INDEX_BASE;
+
+/// Identifies one dynamic texture for its lifetime.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct DynamicTextureId(u32);
+
+impl DynamicTextureId {
+    /// The atlas texture id a sprite of this dynamic texture carries. The
+    /// renderer resolves these ids through the dynamic texture backend before
+    /// it falls back to the sprite atlas.
+    pub fn atlas_texture_id(self) -> AtlasTextureId {
+        AtlasTextureId {
+            index: DYNAMIC_INDEX_BASE.wrapping_add(self.0),
+            kind: 1,
+        }
+    }
+
+    /// The dynamic texture id behind an atlas texture id, if it is one.
+    pub fn from_atlas_texture_id(id: AtlasTextureId) -> Option<Self> {
+        (id.kind == 1
+            && id.index >= DYNAMIC_INDEX_BASE
+            && id.index - DYNAMIC_INDEX_BASE < DYNAMIC_ID_LIMIT)
+            .then(|| Self(id.index - DYNAMIC_INDEX_BASE))
+    }
+}
+
+/// A copyable handle to a mutable texture, not an owner of its GPU memory.
+///
+/// Applications obtain uploaded textures from
+/// [`crate::Window::create_dynamic_texture`]. Renderer crates can register
+/// GPU-written textures with [`Self::new_gpu`] and own their GPU memory.
+/// Removing a texture retires every copy of its handle.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DynamicTexture {
+    id: DynamicTextureId,
+    size: Size<DevicePixels>,
+}
+
+impl DynamicTexture {
+    pub fn id(&self)->DynamicTextureId {self.id}
+    pub fn size(&self)->Size<DevicePixels>{self.size}
+}
+/// The GPU side of dynamic textures, implemented by the platform crates that
+/// can upload into an existing texture.
+///
+/// Every method receives tightly packed BGRA8 rows — the caller repacks
+/// strided input, so the backend never sees row padding.
+pub trait DynamicTexturePlatform {
+    /// Allocates a texture of `size` for `id` and uploads `bytes` into it.
+    fn create_texture(
+        &mut self,
+        id: DynamicTextureId,
+        size: Size<DevicePixels>,
+        bytes: &[u8],
+    ) -> Result<()>;
+
+    /// Uploads `bytes` for `bounds` — relative to the texture's own origin —
+    /// into the texture allocated for `id`.
+    ///
+    /// May fail while the platform still holds earlier staged uploads, for
+    /// example when the window has not drawn to drain them. A refused
+    /// upload leaves the texture's previous contents in place.
+    fn update_texture(
+        &mut self,
+        id: DynamicTextureId,
+        bounds: Bounds<DevicePixels>,
+        bytes: &[u8],
+    ) -> Result<()>;
+
+    /// Releases the texture allocated for `id`.
+    fn remove_texture(&mut self, id: DynamicTextureId);
+}
+
+/// A live texture's created size and its content version.
+#[derive(Clone, Copy)]
+struct TextureState {
+    size: Size<DevicePixels>,
+    source: TextureSource,
+    /// Bumped on every sub-region update. Painted sprites carry it in
+    /// [`PolychromeSprite::pad`], which the scroll-layer tile hashes cover,
+    /// so tiles showing refreshed contents are re-rendered instead of
+    /// kept from the cache.
+    version: u32,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum TextureSource {
+    Upload,
+    Gpu,
+}
+
+
+/// One registry per renderer, with explicit ownership of the upload backend.
+/// The backend must outlive all handles and serialize calls on its context.
+pub struct TextureRegistry<B:DynamicTexturePlatform> {
+    backend:B,
+    next_id:u32,
+    live:HashMap<DynamicTextureId,TextureState>,
+}
+impl<B:DynamicTexturePlatform> TextureRegistry<B>{
+    pub fn new(backend:B)->Self{Self{backend,next_id:0,live:HashMap::new()}}
+    pub fn backend(&self)->&B{&self.backend}
+    fn allocate_id(&mut self)->Result<DynamicTextureId>{
+        if self.next_id>=DYNAMIC_ID_LIMIT {return Err("dynamic texture ids are exhausted".to_string());}
+        let id=DynamicTextureId(self.next_id);
+        self.next_id+=1;
+        Ok(id)
+    }
+    fn insert(&mut self,id:DynamicTextureId,size:Size<DevicePixels>,source:TextureSource)->DynamicTexture{
+        self.live.insert(id,TextureState{size,source,version:1});
+        DynamicTexture{id,size}
+    }
+    /// Allocates and uploads a strided BGRA8 image after validating the complete payload.
+    pub fn create(&mut self,size:Size<DevicePixels>,bytes:&[u8],bytes_per_row:u32)->Result<DynamicTexture>{
+        let bounds=Bounds{origin:point(DevicePixels(0),DevicePixels(0)),size};
+        let packed=validate_region(size,bounds,bytes,bytes_per_row)?;
+        let id=self.allocate_id()?;
+        self.backend.create_texture(id,size,&packed)?;
+        Ok(self.insert(id,size,TextureSource::Upload))
+    }
+    /// GPU-owned memory never enters the upload backend.
+    pub fn new_gpu(&mut self,size:Size<DevicePixels>)->Result<DynamicTexture>{
+        if size.width.0<=0 || size.height.0<=0 {return Err("dynamic texture dimensions must be positive".to_string());}
+        let id=self.allocate_id()?;
+        Ok(self.insert(id,size,TextureSource::Gpu))
+    }
+    pub fn live_size(&self,id:DynamicTextureId)->Result<Size<DevicePixels>>{
+        self.live.get(&id).map(|state|state.size).ok_or("unknown dynamic texture".to_string())
+    }
+    pub fn painted_version(&self,id:DynamicTextureId)->Result<u32>{
+        self.live.get(&id).map(|state|state.version).ok_or("unknown dynamic texture".to_string())
+    }
+    /// A rejected upload does not change the content version or invalidate the cached scene.
+    pub fn update(&mut self,texture:DynamicTexture,bounds:Bounds<DevicePixels>,bytes:&[u8],bytes_per_row:u32)->Result<()>{
+        let state=self.live.get(&texture.id).copied().ok_or("unknown dynamic texture")?;
+        if state.source!=TextureSource::Upload {return Err("GPU-written textures must be updated by their producer".to_string());}
+        let packed=validate_region(state.size,bounds,bytes,bytes_per_row)?;
+        self.backend.update_texture(texture.id,bounds,&packed)?;
+        self.mark_written(texture)
+    }
+    pub fn mark_written(&mut self,texture:DynamicTexture)->Result<()>{
+        let state=self.live.get_mut(&texture.id).ok_or("unknown dynamic texture")?;
+        state.version=state.version.wrapping_add(1).max(1);
+        Ok(())
+    }
+    pub fn remove(&mut self,texture:DynamicTexture){
+        if self.live.remove(&texture.id).is_some_and(|state|state.source==TextureSource::Upload){
+            self.backend.remove_texture(texture.id);
+        }
+    }
+    pub fn len(&self)->usize{self.live.len()}
+}
+
+/// Texture uses supplied by the scene and retained-layer recorder, rather than a global Window.
+#[derive(Default)]
+pub struct TextureDependencies(HashMap<DynamicTextureId,TextureUse>);
+#[derive(Default,Debug,PartialEq,Eq)]
+pub struct TextureUse {
+    pub direct:bool,
+    pub tiled:bool,
+    pub cached_layers:Vec<u64>,
+}
+impl TextureDependencies {
+    pub fn rebuild(&mut self,direct:&[AtlasTextureId],tiled:&[AtlasTextureId],cached:&[(u64,Vec<AtlasTextureId>)]){
+        self.0.clear();
+        for texture in direct.iter().filter_map(|id|DynamicTextureId::from_atlas_texture_id(*id)){
+            self.0.entry(texture).or_default().direct=true;
+        }
+        for texture in tiled.iter().filter_map(|id|DynamicTextureId::from_atlas_texture_id(*id)){
+            self.0.entry(texture).or_default().tiled=true;
+        }
+        for (layer,textures) in cached {
+            for texture in textures.iter().filter_map(|id|DynamicTextureId::from_atlas_texture_id(*id)){
+                let layers=&mut self.0.entry(texture).or_default().cached_layers;
+                if !layers.contains(layer) {layers.push(*layer);}
+            }
+        }
+    }
+    pub fn get(&self,id:DynamicTextureId)->Option<&TextureUse>{self.0.get(&id)}
+}
+/// Validates a sub-region against the texture's size and returns its rows
+/// tightly packed.
+fn validate_region<'a>(
+    texture_size: Size<DevicePixels>,
+    bounds: Bounds<DevicePixels>,
+    bytes: &'a [u8],
+    bytes_per_row: u32,
+) -> Result<Cow<'a, [u8]>> {
+    // i64 arithmetic: the caller's bounds are untrusted, and the i32 sums of
+    // origin and size must not wrap before they are compared.
+    let (origin_x, origin_y) = (bounds.origin.x.0 as i64, bounds.origin.y.0 as i64);
+    let (width, height) = (bounds.size.width.0 as i64, bounds.size.height.0 as i64);
+    if !(origin_x >= 0
+            && origin_y >= 0
+            && width > 0
+            && height > 0
+            && origin_x + width <= texture_size.width.0 as i64
+            && origin_y + height <= texture_size.height.0 as i64) {return Err("dynamic texture update is outside the texture".to_string());}
+
+    // Positive and bounded by the texture's i32 size, so the usize casts
+    // cannot truncate or go negative.
+    let (width, height) = (width as usize, height as usize);
+    let row_bytes = width
+        .checked_mul(BYTES_PER_PIXEL)
+        .ok_or("dynamic texture region row size overflow".to_string())?;
+    let stride = bytes_per_row as usize;
+    if !(stride >= row_bytes) {return Err("dynamic texture stride is smaller than one row".to_string());}
+
+    let required = checked_payload_len(height, stride, row_bytes)?;
+    if !(bytes.len() >= required) {return Err("dynamic texture update is shorter than the region".to_string());}
+
+    Ok(pack_rows(bytes, stride, row_bytes, height))
+}
+
+/// The exact byte length a `height`-row payload needs with `stride` bytes per
+/// row and `row_bytes` visible per row.
+fn checked_payload_len(height: usize, stride: usize, row_bytes: usize) -> Result<usize> {
+    (height - 1)
+        .checked_mul(stride)
+        .and_then(|length| length.checked_add(row_bytes))
+        .ok_or("dynamic texture payload size overflow".to_string())
+}
+
+/// Borrows already-tight rows in place, or repacks padded multi-row inputs
+/// into tightly packed rows.
+fn pack_rows(bytes: &[u8], stride: usize, row_bytes: usize, height: usize) -> Cow<'_, [u8]> {
+    if stride == row_bytes || height <= 1 {
+        return Cow::Borrowed(&bytes[..row_bytes * height]);
+    }
+    let mut packed = Vec::with_capacity(row_bytes * height);
+    for row in 0..height {
+        let start = row * stride;
+        packed.extend_from_slice(&bytes[start..start + row_bytes]);
+    }
+    Cow::Owned(packed)
+}

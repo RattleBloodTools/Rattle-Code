@@ -1,0 +1,49 @@
+use super::*;
+use crate::debug_session::{Session, StackFrame, State, Thread};
+use crate::debuggers::Debugger;
+use crate::json_value::Value;
+
+fn obj(pairs: &[(&str, Value)]) -> Value {
+    Value::Object(pairs.iter().map(|(key, value)| ((*key).to_owned(), value.clone())).collect())
+}
+
+fn session(id: &str) -> Session {
+    Session::new(id.to_owned(), 1, obj(&[("name", Value::from(id)), ("type", Value::from("node")), ("request", Value::from("launch"))]), Value::Null, None, Value::Null)
+}
+
+pub fn run() {
+    let mut service = DebugServiceModel::default();
+    let id = service.add_breakpoint("file:///a", 4);
+    assert_eq!(service.model.breakpoints.len(), 1);
+    assert!(service.model.breakpoint(&id).unwrap().base.enabled);
+    service.enable_breakpoint(&id, false);
+    assert!(!service.model.breakpoint(&id).unwrap().base.enabled);
+    service.remove_breakpoint(&id);
+    assert!(service.model.breakpoint(&id).is_none());
+    let mut focused = session("run");
+    focused.threads.push(Thread { id: 1, stopped: false, ..Thread::default() });
+    focused.threads.push(Thread { id: 2, stopped: true, frames: vec![StackFrame { id: 9, source: obj(&[("path", Value::from("a.rs"))]), ..StackFrame::default() }], ..Thread::default() });
+    service.sessions.push(focused);
+    let focus = service.focus_target(None, None);
+    assert_eq!((focus.session.as_deref(), focus.thread, focus.frame), (Some("run"), Some(2), Some(9)));
+    service.focus_frame("run", 2, 9);
+    assert_eq!(service.focus.frame, Some(9));
+    service.sessions.clear();
+    service.focus = DebugFocus::default();
+    service.begin_start();
+    assert_eq!(service.state(), State::Initializing);
+    service.finish_start(session("s"));
+    assert_eq!(service.state(), State::Initializing);
+    service.note_adapter_initialized("s");
+    assert_eq!(service.state(), State::Running);
+    service.session_ended("s");
+    assert_eq!(service.state(), State::Inactive);
+    assert_eq!(service.inactive_sessions.len(), 1);
+    let (rows, picks) = select_debugger_picks(&[("node".into(), "Node".into(), true), ("lldb".into(), "LLDB".into(), false)], &[("node".into(), "Node".into())], &[], Some("Rust"));
+    assert!(matches!(rows[0], PickRow::Separator(Some(_))));
+    assert!(matches!(picks.last(), Some(GuessPick::Install)));
+    let debugger = Debugger { debug_type: "node".into(), extension_id: "ms".into(), contribution: obj(&[("label", Value::from("Node")), ("languages", Value::Array(vec![Value::from("javascript")]))]) };
+    assert!(matches!(guess_debuggers(&[debugger], &["node".into()], Some("javascript"), &[true], &[true], &[], &[], &[]), Guess::Single(_)));
+    assert!(matches!(stop_choice(false, false, false, None, true, true, false), StopChoice::Terminate));
+    assert!(compound_plan(&Value::Object(Default::default()), &[]).is_err());
+}

@@ -1,0 +1,2 @@
+use super::*;
+pub fn run(){ let style = TokenStyle::from_settings(Some("#abcd"), Some("bolditalic"), None, Some(true), None, None); assert_eq!(style, TokenStyle { foreground: Some("#AABBCCDD".into()), bold: Some(true), underline: Some(false), strikethrough: Some(false), italic: Some(true) }); assert_eq!(color_from_hex("#ff00ffFF"), "#FF00FF"); assert_eq!(color_from_hex("red"), "#FF0000"); }

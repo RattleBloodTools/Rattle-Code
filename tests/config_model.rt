@@ -1,0 +1,219 @@
+use super::*;
+
+
+fn map(value: Value) -> Map {
+    value.as_object().unwrap().clone()
+}
+
+fn strings(items: &[&str]) -> Vec<String> {
+    items.iter().map(|item| item.to_string()).collect()
+}
+
+fn model(contents: Value, keys: &[&str], overrides: Vec<Override>) -> ConfigurationModel {
+    ConfigurationModel::new(map(contents), strings(keys), overrides)
+}
+
+fn o(identifiers: &[&str], contents: Value, keys: &[&str]) -> Override {
+    Override { identifiers: strings(identifiers), keys: strings(keys), contents: map(contents) }
+}
+
+fn removed(mut tree: Value, key: &str) -> Value {
+    remove_from_value_tree(tree.as_object_mut().unwrap(), key);
+    tree
+}
+
+fn change(keys: &[&str], overrides: &[(&str, &[&str])]) -> Change {
+    Change { keys: strings(keys), overrides: overrides.iter().map(|(identifier, keys)| (identifier.to_string(), strings(keys))).collect() }
+}
+
+fn parse(content: Value, filter: ParseFilter) -> ConfigurationModel {
+    let mut registry = Registry::default();
+    let contribution = crate::json_value::Value::Object(vec![("contributes".to_owned(), crate::json_value::Value::Object(vec![("configuration".to_owned(), crate::json_value::Value::Object(vec![("id".to_owned(), crate::json_value::Value::from(("ConfigurationModelParserTest").clone())), ("type".to_owned(), crate::json_value::Value::from(("object").clone())), ("properties".to_owned(), crate::json_value::Value::Object(vec![("ConfigurationModelParserTest.windowSetting".to_owned(), crate::json_value::Value::Object(vec![("type".to_owned(), crate::json_value::Value::from(("string").clone())), ("default".to_owned(), crate::json_value::Value::from(("isSet").clone()))].into_iter().collect()))].into_iter().collect()))].into_iter().collect()))].into_iter().collect()))].into_iter().collect());
+    registry.register_configuration("test", &contribution);
+    registry.finish();
+    parse_content(&content.to_string(), Some(&registry), &filter).model
+}
+
+fn object_merge() {
+    let mut base = map(crate::json_value::Value::Object(vec![("a".to_owned(), crate::json_value::Value::from((1).clone())), ("b".to_owned(), crate::json_value::Value::from((2).clone()))].into_iter().collect()));
+    merge_contents(&mut base, &map(crate::json_value::Value::Object(vec![("a".to_owned(), crate::json_value::Value::from((3).clone())), ("c".to_owned(), crate::json_value::Value::from((4).clone()))].into_iter().collect())));
+    assert_eq!(Value::Object(base), crate::json_value::Value::Object(vec![("a".to_owned(), crate::json_value::Value::from((3).clone())), ("b".to_owned(), crate::json_value::Value::from((2).clone())), ("c".to_owned(), crate::json_value::Value::from((4).clone()))].into_iter().collect()), "simple merge");
+    let mut base = map(crate::json_value::Value::Object(vec![("a".to_owned(), crate::json_value::Value::Object(vec![("b".to_owned(), crate::json_value::Value::from((1).clone())), ("c".to_owned(), crate::json_value::Value::from((true).clone())), ("d".to_owned(), crate::json_value::Value::from((2).clone()))].into_iter().collect()))].into_iter().collect()));
+    merge_contents(&mut base, &map(crate::json_value::Value::Object(vec![("a".to_owned(), crate::json_value::Value::Object(vec![("c".to_owned(), crate::json_value::Value::from((false).clone())), ("e".to_owned(), crate::json_value::Value::from(("a").clone()))].into_iter().collect()))].into_iter().collect())));
+    assert_eq!(Value::Object(base), crate::json_value::Value::Object(vec![("a".to_owned(), crate::json_value::Value::Object(vec![("b".to_owned(), crate::json_value::Value::from((1).clone())), ("c".to_owned(), crate::json_value::Value::from((false).clone())), ("d".to_owned(), crate::json_value::Value::from((2).clone())), ("e".to_owned(), crate::json_value::Value::from(("a").clone()))].into_iter().collect()))].into_iter().collect()));
+    let mut base = map(crate::json_value::Value::Object(vec![("a".to_owned(), crate::json_value::Value::Array(vec![crate::json_value::Value::from(("b").clone()), crate::json_value::Value::from(("c").clone())]))].into_iter().collect()));
+    merge_contents(&mut base, &map(crate::json_value::Value::Object(vec![("a".to_owned(), crate::json_value::Value::Array(vec![crate::json_value::Value::from(("b").clone()), crate::json_value::Value::from(("d").clone())]))].into_iter().collect())));
+    assert_eq!(Value::Object(base), crate::json_value::Value::Object(vec![("a".to_owned(), crate::json_value::Value::Array(vec![crate::json_value::Value::from(("b").clone()), crate::json_value::Value::from(("d").clone())]))].into_iter().collect()));
+}
+
+fn remove_from_value_tree_cases() {
+    assert_eq!(removed(crate::json_value::Value::Object(vec![("a".to_owned(), crate::json_value::Value::Object(vec![("b".to_owned(), crate::json_value::Value::from((2).clone()))].into_iter().collect()))].into_iter().collect()), "c"), crate::json_value::Value::Object(vec![("a".to_owned(), crate::json_value::Value::Object(vec![("b".to_owned(), crate::json_value::Value::from((2).clone()))].into_iter().collect()))].into_iter().collect()));
+    assert_eq!(removed(crate::json_value::Value::Object(vec![("a".to_owned(), crate::json_value::Value::Object(vec![("b".to_owned(), crate::json_value::Value::from((2).clone()))].into_iter().collect()))].into_iter().collect()), "a.b.c"), crate::json_value::Value::Object(vec![("a".to_owned(), crate::json_value::Value::Object(vec![("b".to_owned(), crate::json_value::Value::from((2).clone()))].into_iter().collect()))].into_iter().collect()));
+    assert_eq!(removed(crate::json_value::Value::Object(vec![("a".to_owned(), crate::json_value::Value::from((1).clone()))].into_iter().collect()), "a"), crate::json_value::Value::Object(crate::json_value::Map::new()));
+    assert_eq!(removed(crate::json_value::Value::Object(vec![("a".to_owned(), crate::json_value::Value::Null)].into_iter().collect()), "a"), crate::json_value::Value::Object(crate::json_value::Map::new()));
+    assert_eq!(removed(crate::json_value::Value::Object(vec![("a".to_owned(), crate::json_value::Value::Object(vec![("b".to_owned(), crate::json_value::Value::from((1).clone()))].into_iter().collect()))].into_iter().collect()), "a.b"), crate::json_value::Value::Object(crate::json_value::Map::new()));
+    assert_eq!(removed(crate::json_value::Value::Object(vec![("a".to_owned(), crate::json_value::Value::Object(vec![("b".to_owned(), crate::json_value::Value::Array(vec![crate::json_value::Value::from((1).clone())]))].into_iter().collect()))].into_iter().collect()), "a.b"), crate::json_value::Value::Object(crate::json_value::Map::new()));
+    assert_eq!(removed(crate::json_value::Value::Object(vec![("a".to_owned(), crate::json_value::Value::Array(vec![crate::json_value::Value::from((1).clone())]))].into_iter().collect()), "a.0"), crate::json_value::Value::Object(vec![("a".to_owned(), crate::json_value::Value::Array(vec![crate::json_value::Value::from((1).clone())]))].into_iter().collect()));
+    assert_eq!(removed(crate::json_value::Value::Object(vec![("a".to_owned(), crate::json_value::Value::Object(vec![("b".to_owned(), crate::json_value::Value::from((1).clone()))].into_iter().collect()))].into_iter().collect()), "a"), crate::json_value::Value::Object(crate::json_value::Map::new()));
+    assert_eq!(removed(crate::json_value::Value::Object(vec![("a".to_owned(), crate::json_value::Value::Object(vec![("b".to_owned(), crate::json_value::Value::Object(vec![("c".to_owned(), crate::json_value::Value::from((1).clone()))].into_iter().collect())), ("d".to_owned(), crate::json_value::Value::from((1).clone()))].into_iter().collect()))].into_iter().collect()), "a.b.c"), crate::json_value::Value::Object(vec![("a".to_owned(), crate::json_value::Value::Object(vec![("d".to_owned(), crate::json_value::Value::from((1).clone()))].into_iter().collect()))].into_iter().collect()));
+    assert_eq!(removed(crate::json_value::Value::Object(vec![("a".to_owned(), crate::json_value::Value::Object(vec![("b".to_owned(), crate::json_value::Value::Object(vec![("c".to_owned(), crate::json_value::Value::Object(vec![("d".to_owned(), crate::json_value::Value::from((1).clone()))].into_iter().collect())), ("d".to_owned(), crate::json_value::Value::from((1).clone()))].into_iter().collect()))].into_iter().collect()))].into_iter().collect()), "a.b.c.d"), crate::json_value::Value::Object(vec![("a".to_owned(), crate::json_value::Value::Object(vec![("b".to_owned(), crate::json_value::Value::Object(vec![("d".to_owned(), crate::json_value::Value::from((1).clone()))].into_iter().collect()))].into_iter().collect()))].into_iter().collect()));
+    assert_eq!(removed(crate::json_value::Value::Object(vec![("a".to_owned(), crate::json_value::Value::Object(vec![("b".to_owned(), crate::json_value::Value::Object(vec![("c".to_owned(), crate::json_value::Value::from((1).clone())), ("d".to_owned(), crate::json_value::Value::from((1).clone()))].into_iter().collect()))].into_iter().collect()))].into_iter().collect()), "a.b.c"), crate::json_value::Value::Object(vec![("a".to_owned(), crate::json_value::Value::Object(vec![("b".to_owned(), crate::json_value::Value::Object(vec![("d".to_owned(), crate::json_value::Value::from((1).clone()))].into_iter().collect()))].into_iter().collect()))].into_iter().collect()));
+}
+
+fn merge_changes_cases() {
+    assert_eq!(merge_changes(&[change(&["a", "b"], &[]), change(&["c", "d"], &[])]), change(&["a", "b", "c", "d"], &[]));
+    assert_eq!(merge_changes(&[change(&["a", "b"], &[]), change(&["c", "d"], &[]), change(&["a", "d", "e"], &[])]), change(&["a", "b", "c", "d", "e"], &[]));
+    assert_eq!(merge_changes(&[change(&[], &[("a", &["1", "2"])]), change(&[], &[("b", &["3", "4"])])]), change(&[], &[("a", &["1", "2"]), ("b", &["3", "4"])]));
+    assert_eq!(
+        merge_changes(&[change(&[], &[("a", &["1", "2"]), ("b", &["5", "4"])]), change(&[], &[("b", &["3", "4"])]), change(&[], &[("c", &["1", "4"]), ("a", &["2", "3"])])]),
+        change(&[], &[("a", &["1", "2", "3"]), ("b", &["5", "4", "3"]), ("c", &["1", "4"])])
+    );
+    assert_eq!(
+        merge_changes(&[change(&["b", "b"], &[("a", &["1", "2"]), ("b", &["5", "4"])]), change(&["b"], &[("b", &["3", "4"])]), change(&["c", "a"], &[("c", &["1", "4"]), ("a", &["2", "3"])])]),
+        change(&["b", "c", "a"], &[("a", &["1", "2", "3"]), ("b", &["5", "4", "3"]), ("c", &["1", "4"])])
+    );
+    assert_eq!(merge_changes(&[]), change(&[], &[]));
+}
+
+fn parser_override_identifiers() {
+    assert_eq!(parse(crate::json_value::Value::Object(vec![("[x]".to_owned(), crate::json_value::Value::Object(vec![("a".to_owned(), crate::json_value::Value::from((1).clone()))].into_iter().collect()))].into_iter().collect()), ParseFilter::default()).overrides, [o(&["x"], crate::json_value::Value::Object(vec![("a".to_owned(), crate::json_value::Value::from((1).clone()))].into_iter().collect()), &["a"])]);
+    assert_eq!(parse(crate::json_value::Value::Object(vec![("[x][y]".to_owned(), crate::json_value::Value::Object(vec![("a".to_owned(), crate::json_value::Value::from((1).clone()))].into_iter().collect()))].into_iter().collect()), ParseFilter::default()).overrides, [o(&["x", "y"], crate::json_value::Value::Object(vec![("a".to_owned(), crate::json_value::Value::from((1).clone()))].into_iter().collect()), &["a"])]);
+    assert_eq!(parse(crate::json_value::Value::Object(vec![("[x][y][x][z]".to_owned(), crate::json_value::Value::Object(vec![("a".to_owned(), crate::json_value::Value::from((1).clone()))].into_iter().collect()))].into_iter().collect()), ParseFilter::default()).overrides, [o(&["x", "y", "z"], crate::json_value::Value::Object(vec![("a".to_owned(), crate::json_value::Value::from((1).clone()))].into_iter().collect()), &["a"])]);
+}
+
+fn parser_filters() {
+    let parsed = parse(crate::json_value::Value::Object(vec![("a".to_owned(), crate::json_value::Value::from((1).clone())), ("b".to_owned(), crate::json_value::Value::from((2).clone()))].into_iter().collect()), ParseFilter { exclude: strings(&["a"]), ..ParseFilter::default() });
+    assert_eq!((parsed.get_value(Some("a")), parsed.get_value(Some("b"))), (None, Some(crate::json_value::Value::from((2).clone()))));
+    let parsed = parse(crate::json_value::Value::Object(vec![("a".to_owned(), crate::json_value::Value::from((1).clone())), ("b".to_owned(), crate::json_value::Value::from((2).clone()))].into_iter().collect()), ParseFilter { exclude: strings(&["a"]), include: strings(&["a"]), ..ParseFilter::default() });
+    assert_eq!((parsed.get_value(Some("a")), parsed.get_value(Some("b"))), (None, Some(crate::json_value::Value::from((2).clone()))));
+    let window_setting = crate::json_value::Value::Object(vec![("ConfigurationModelParserTest.windowSetting".to_owned(), crate::json_value::Value::from(("1").clone()))].into_iter().collect());
+    let parsed = parse(window_setting.clone(), ParseFilter { scopes: Some(vec![Scope::Application]), ..ParseFilter::default() });
+    assert_eq!(parsed.get_value(Some("ConfigurationModelParserTest.windowSetting")), None);
+    let parsed = parse(window_setting, ParseFilter { scopes: Some(vec![Scope::Application]), include: strings(&["ConfigurationModelParserTest.windowSetting"]), ..ParseFilter::default() });
+    assert_eq!(parsed.get_value(Some("ConfigurationModelParserTest.windowSetting")), Some(crate::json_value::Value::from(("1").clone())));
+    let parsed = parse(crate::json_value::Value::Object(vec![("constructor".to_owned(), crate::json_value::Value::from((true).clone())), ("toString".to_owned(), crate::json_value::Value::from((true).clone()))].into_iter().collect()), ParseFilter { skip_unregistered: true, ..ParseFilter::default() });
+    assert_eq!((parsed.get_value(Some("constructor")), parsed.get_value(Some("toString"))), (None, None));
+}
+
+fn parser_invalid_setting_key() {
+    let parsed = parse(crate::json_value::Value::Object(vec![("a".to_owned(), crate::json_value::Value::Null), ("a.b.c".to_owned(), crate::json_value::Value::Object(vec![("c".to_owned(), crate::json_value::Value::from((1).clone()))].into_iter().collect()))].into_iter().collect()), ParseFilter::default());
+    assert_eq!((parsed.get_value(Some("a")), parsed.get_value(Some("a.b")), parsed.get_value(Some("a.b.c"))), (Some(crate::json_value::Value::Null), None, None));
+}
+
+fn set_value() {
+    let mut m = model(crate::json_value::Value::Object(vec![("a".to_owned(), crate::json_value::Value::Object(vec![("b".to_owned(), crate::json_value::Value::from((1).clone()))].into_iter().collect()))].into_iter().collect()), &["a.b"], vec![]);
+    m.set_value("f", crate::json_value::Value::from((1).clone()));
+    assert_eq!((Value::Object(m.contents), m.keys), (crate::json_value::Value::Object(vec![("a".to_owned(), crate::json_value::Value::Object(vec![("b".to_owned(), crate::json_value::Value::from((1).clone()))].into_iter().collect())), ("f".to_owned(), crate::json_value::Value::from((1).clone()))].into_iter().collect()), strings(&["a.b", "f"])));
+    let mut m = model(crate::json_value::Value::Object(vec![("a".to_owned(), crate::json_value::Value::Object(vec![("b".to_owned(), crate::json_value::Value::from((1).clone()))].into_iter().collect())), ("f".to_owned(), crate::json_value::Value::from((1).clone()))].into_iter().collect()), &["a.b", "f"], vec![]);
+    m.set_value("f", crate::json_value::Value::from((3).clone()));
+    assert_eq!((Value::Object(m.contents), m.keys), (crate::json_value::Value::Object(vec![("a".to_owned(), crate::json_value::Value::Object(vec![("b".to_owned(), crate::json_value::Value::from((1).clone()))].into_iter().collect())), ("f".to_owned(), crate::json_value::Value::from((3).clone()))].into_iter().collect()), strings(&["a.b", "f"])));
+    let mut m = model(crate::json_value::Value::Object(vec![("a".to_owned(), crate::json_value::Value::Object(vec![("b".to_owned(), crate::json_value::Value::from((1).clone()))].into_iter().collect())), ("f".to_owned(), crate::json_value::Value::from((1).clone()))].into_iter().collect()), &["a.b", "f"], vec![]);
+    m.set_value("b.c", crate::json_value::Value::from((1).clone()));
+    assert_eq!((Value::Object(m.contents), m.keys), (crate::json_value::Value::Object(vec![("a".to_owned(), crate::json_value::Value::Object(vec![("b".to_owned(), crate::json_value::Value::from((1).clone()))].into_iter().collect())), ("f".to_owned(), crate::json_value::Value::from((1).clone())), ("b".to_owned(), crate::json_value::Value::Object(vec![("c".to_owned(), crate::json_value::Value::from((1).clone()))].into_iter().collect()))].into_iter().collect()), strings(&["a.b", "f", "b.c"])));
+    let mut m = model(crate::json_value::Value::Object(vec![("a".to_owned(), crate::json_value::Value::Object(vec![("b".to_owned(), crate::json_value::Value::from((1).clone()))].into_iter().collect())), ("b".to_owned(), crate::json_value::Value::Object(vec![("c".to_owned(), crate::json_value::Value::from((1).clone()))].into_iter().collect())), ("f".to_owned(), crate::json_value::Value::from((1).clone()))].into_iter().collect()), &["a.b", "b.c", "f"], vec![]);
+    m.set_value("b.c", crate::json_value::Value::from((3).clone()));
+    assert_eq!((Value::Object(m.contents), m.keys), (crate::json_value::Value::Object(vec![("a".to_owned(), crate::json_value::Value::Object(vec![("b".to_owned(), crate::json_value::Value::from((1).clone()))].into_iter().collect())), ("b".to_owned(), crate::json_value::Value::Object(vec![("c".to_owned(), crate::json_value::Value::from((3).clone()))].into_iter().collect())), ("f".to_owned(), crate::json_value::Value::from((1).clone()))].into_iter().collect()), strings(&["a.b", "b.c", "f"])));
+    let mut m = model(crate::json_value::Value::Object(vec![("a".to_owned(), crate::json_value::Value::Object(vec![("b".to_owned(), crate::json_value::Value::from((1).clone()))].into_iter().collect())), ("f".to_owned(), crate::json_value::Value::from((1).clone()))].into_iter().collect()), &["a.b", "f"], vec![]);
+    m.set_value("a.c", crate::json_value::Value::from((1).clone()));
+    assert_eq!((Value::Object(m.contents), m.keys), (crate::json_value::Value::Object(vec![("a".to_owned(), crate::json_value::Value::Object(vec![("b".to_owned(), crate::json_value::Value::from((1).clone())), ("c".to_owned(), crate::json_value::Value::from((1).clone()))].into_iter().collect())), ("f".to_owned(), crate::json_value::Value::from((1).clone()))].into_iter().collect()), strings(&["a.b", "f", "a.c"])));
+    let mut m = model(crate::json_value::Value::Object(vec![("a".to_owned(), crate::json_value::Value::Object(vec![("b".to_owned(), crate::json_value::Value::from((1).clone())), ("c".to_owned(), crate::json_value::Value::from((1).clone()))].into_iter().collect())), ("f".to_owned(), crate::json_value::Value::from((1).clone()))].into_iter().collect()), &["a.b", "a.c", "f"], vec![]);
+    m.set_value("a.c", crate::json_value::Value::from((3).clone()));
+    assert_eq!((Value::Object(m.contents), m.keys), (crate::json_value::Value::Object(vec![("a".to_owned(), crate::json_value::Value::Object(vec![("b".to_owned(), crate::json_value::Value::from((1).clone())), ("c".to_owned(), crate::json_value::Value::from((3).clone()))].into_iter().collect())), ("f".to_owned(), crate::json_value::Value::from((1).clone()))].into_iter().collect()), strings(&["a.b", "a.c", "f"])));
+    let mut m = model(crate::json_value::Value::Object(vec![("a".to_owned(), crate::json_value::Value::Object(vec![("b".to_owned(), crate::json_value::Value::Object(crate::json_value::Map::new()))].into_iter().collect())), ("f".to_owned(), crate::json_value::Value::from((1).clone()))].into_iter().collect()), &["a.b", "f"], vec![]);
+    m.set_value("a.b.c", crate::json_value::Value::from((1).clone()));
+    assert_eq!((Value::Object(m.contents), m.keys), (crate::json_value::Value::Object(vec![("a".to_owned(), crate::json_value::Value::Object(vec![("b".to_owned(), crate::json_value::Value::Object(vec![("c".to_owned(), crate::json_value::Value::from((1).clone()))].into_iter().collect()))].into_iter().collect())), ("f".to_owned(), crate::json_value::Value::from((1).clone()))].into_iter().collect()), strings(&["a.b", "f", "a.b.c"])));
+}
+
+fn remove_value() {
+    let mut m = model(crate::json_value::Value::Object(vec![("a".to_owned(), crate::json_value::Value::Object(vec![("b".to_owned(), crate::json_value::Value::from((2).clone()))].into_iter().collect()))].into_iter().collect()), &["a.b"], vec![]);
+    m.remove_value("a.b.c");
+    assert_eq!((Value::Object(m.contents), m.keys), (crate::json_value::Value::Object(vec![("a".to_owned(), crate::json_value::Value::Object(vec![("b".to_owned(), crate::json_value::Value::from((2).clone()))].into_iter().collect()))].into_iter().collect()), strings(&["a.b"])));
+    let mut m = model(crate::json_value::Value::Object(vec![("a".to_owned(), crate::json_value::Value::from((1).clone()))].into_iter().collect()), &["a"], vec![]);
+    m.remove_value("a");
+    assert_eq!((Value::Object(m.contents), m.keys), (crate::json_value::Value::Object(crate::json_value::Map::new()), strings(&[])));
+    let mut m = model(crate::json_value::Value::Object(vec![("a".to_owned(), crate::json_value::Value::Object(vec![("b".to_owned(), crate::json_value::Value::from((1).clone()))].into_iter().collect()))].into_iter().collect()), &["a.b"], vec![]);
+    m.remove_value("a.b");
+    assert_eq!((Value::Object(m.contents), m.keys), (crate::json_value::Value::Object(crate::json_value::Map::new()), strings(&[])));
+}
+
+fn override_for() {
+    let contents = |m: ConfigurationModel, identifier| Value::Object(m.override_for(identifier).contents);
+    let base = crate::json_value::Value::Object(vec![("a".to_owned(), crate::json_value::Value::Object(vec![("b".to_owned(), crate::json_value::Value::from((1).clone()))].into_iter().collect())), ("f".to_owned(), crate::json_value::Value::from((1).clone()))].into_iter().collect());
+    assert_eq!(contents(model(base.clone(), &[], vec![o(&["c"], crate::json_value::Value::Object(vec![("a".to_owned(), crate::json_value::Value::Object(vec![("d".to_owned(), crate::json_value::Value::from((1).clone()))].into_iter().collect()))].into_iter().collect()), &["a"])]), "c"), crate::json_value::Value::Object(vec![("a".to_owned(), crate::json_value::Value::Object(vec![("b".to_owned(), crate::json_value::Value::from((1).clone())), ("d".to_owned(), crate::json_value::Value::from((1).clone()))].into_iter().collect())), ("f".to_owned(), crate::json_value::Value::from((1).clone()))].into_iter().collect()));
+    assert_eq!(contents(model(base.clone(), &[], vec![o(&["c"], crate::json_value::Value::Object(vec![("a".to_owned(), crate::json_value::Value::Object(vec![("d".to_owned(), crate::json_value::Value::from((1).clone()))].into_iter().collect()))].into_iter().collect()), &["a"])]), "xyz"), base);
+    assert_eq!(contents(model(base.clone(), &[], vec![o(&["c"], crate::json_value::Value::Object(vec![("a".to_owned(), crate::json_value::Value::Object(vec![("d".to_owned(), crate::json_value::Value::from((1).clone()))].into_iter().collect())), ("g".to_owned(), crate::json_value::Value::from((1).clone()))].into_iter().collect()), &["a", "g"])]), "c"), crate::json_value::Value::Object(vec![("a".to_owned(), crate::json_value::Value::Object(vec![("b".to_owned(), crate::json_value::Value::from((1).clone())), ("d".to_owned(), crate::json_value::Value::from((1).clone()))].into_iter().collect())), ("f".to_owned(), crate::json_value::Value::from((1).clone())), ("g".to_owned(), crate::json_value::Value::from((1).clone()))].into_iter().collect()));
+    assert_eq!(contents(model(base, &[], vec![o(&["c"], crate::json_value::Value::Object(vec![("a".to_owned(), crate::json_value::Value::Object(vec![("d".to_owned(), crate::json_value::Value::from((1).clone()))].into_iter().collect())), ("f".to_owned(), crate::json_value::Value::Object(vec![("g".to_owned(), crate::json_value::Value::from((1).clone()))].into_iter().collect()))].into_iter().collect()), &["a", "f"])]), "c"), crate::json_value::Value::Object(vec![("a".to_owned(), crate::json_value::Value::Object(vec![("b".to_owned(), crate::json_value::Value::from((1).clone())), ("d".to_owned(), crate::json_value::Value::from((1).clone()))].into_iter().collect())), ("f".to_owned(), crate::json_value::Value::Object(vec![("g".to_owned(), crate::json_value::Value::from((1).clone()))].into_iter().collect()))].into_iter().collect()));
+    let base = crate::json_value::Value::Object(vec![("a".to_owned(), crate::json_value::Value::Object(vec![("b".to_owned(), crate::json_value::Value::from((1).clone()))].into_iter().collect())), ("f".to_owned(), crate::json_value::Value::Object(vec![("g".to_owned(), crate::json_value::Value::from((1).clone()))].into_iter().collect()))].into_iter().collect());
+    assert_eq!(contents(model(base.clone(), &[], vec![o(&["c"], crate::json_value::Value::Object(vec![("a".to_owned(), crate::json_value::Value::Object(vec![("d".to_owned(), crate::json_value::Value::from((1).clone()))].into_iter().collect())), ("f".to_owned(), crate::json_value::Value::from((1).clone()))].into_iter().collect()), &["a", "f"])]), "c"), crate::json_value::Value::Object(vec![("a".to_owned(), crate::json_value::Value::Object(vec![("b".to_owned(), crate::json_value::Value::from((1).clone())), ("d".to_owned(), crate::json_value::Value::from((1).clone()))].into_iter().collect())), ("f".to_owned(), crate::json_value::Value::from((1).clone()))].into_iter().collect()));
+    assert_eq!(contents(model(base.clone(), &[], vec![o(&["c"], crate::json_value::Value::Object(crate::json_value::Map::new()), &[])]), "c"), base);
+    assert_eq!(contents(model(crate::json_value::Value::Object(vec![("a".to_owned(), crate::json_value::Value::from((1).clone())), ("c".to_owned(), crate::json_value::Value::from((1).clone()))].into_iter().collect()), &[], vec![o(&["b"], crate::json_value::Value::Object(vec![("a".to_owned(), crate::json_value::Value::from((2).clone()))].into_iter().collect()), &["a"])]), "b"), crate::json_value::Value::Object(vec![("a".to_owned(), crate::json_value::Value::from((2).clone())), ("c".to_owned(), crate::json_value::Value::from((1).clone()))].into_iter().collect()));
+}
+
+fn override_with_multiple_identifiers() {
+    let m = model(crate::json_value::Value::Object(vec![("a".to_owned(), crate::json_value::Value::from((1).clone())), ("c".to_owned(), crate::json_value::Value::from((1).clone()))].into_iter().collect()), &["a", "c"], vec![o(&["x", "y"], crate::json_value::Value::Object(vec![("a".to_owned(), crate::json_value::Value::from((2).clone()))].into_iter().collect()), &["a"])]);
+    for identifier in ["x", "y"] {
+        let actual = m.override_for(identifier);
+        assert_eq!((Value::Object(actual.contents), actual.keys), (crate::json_value::Value::Object(vec![("a".to_owned(), crate::json_value::Value::from((2).clone())), ("c".to_owned(), crate::json_value::Value::from((1).clone()))].into_iter().collect()), strings(&["a", "c"])));
+        assert_eq!(m.keys_for_override_identifier(identifier), strings(&["a"]));
+    }
+    let m = model(crate::json_value::Value::Object(vec![("a".to_owned(), crate::json_value::Value::from((1).clone())), ("c".to_owned(), crate::json_value::Value::from((1).clone()))].into_iter().collect()), &["a", "c"], vec![o(&["x"], crate::json_value::Value::Object(vec![("a".to_owned(), crate::json_value::Value::from((3).clone())), ("b".to_owned(), crate::json_value::Value::from((1).clone()))].into_iter().collect()), &["a", "b"]), o(&["x", "y"], crate::json_value::Value::Object(vec![("a".to_owned(), crate::json_value::Value::from((2).clone()))].into_iter().collect()), &["a"])]);
+    let actual = m.override_for("x");
+    assert_eq!((Value::Object(actual.contents), actual.keys), (crate::json_value::Value::Object(vec![("a".to_owned(), crate::json_value::Value::from((3).clone())), ("c".to_owned(), crate::json_value::Value::from((1).clone())), ("b".to_owned(), crate::json_value::Value::from((1).clone()))].into_iter().collect()), strings(&["a", "c"])));
+    assert_eq!(m.keys_for_override_identifier("x"), strings(&["a", "b"]));
+}
+
+fn merge_keeps_raw_layers_in_order_only_when_filtered() {
+    let base = model(crate::json_value::Value::Object(vec![("a".to_owned(), crate::json_value::Value::from((1).clone()))].into_iter().collect()), &["a"], vec![]);
+    let plain = base.merge(&[model(crate::json_value::Value::Object(vec![("b".to_owned(), crate::json_value::Value::from((2).clone()))].into_iter().collect()), &["b"], vec![])]);
+    assert!(plain.raw.is_none());
+
+    let filtered = parse(crate::json_value::Value::Object(vec![("a".to_owned(), crate::json_value::Value::from((3).clone())), ("b".to_owned(), crate::json_value::Value::from((4).clone()))].into_iter().collect()), ParseFilter { skip_unregistered: true, ..Default::default() });
+    assert!(filtered.is_empty());
+    let mixed = plain.merge(&[filtered]);
+    let merged = mixed.merge(&[model(crate::json_value::Value::Object(vec![("b".to_owned(), crate::json_value::Value::from((5).clone()))].into_iter().collect()), &["b"], vec![])]);
+    assert_eq!(merged.keys, strings(&["a", "b"]));
+    assert_eq!(merged.get_value(None), Some(crate::json_value::Value::Object(vec![("a".to_owned(), crate::json_value::Value::from((1).clone())), ("b".to_owned(), crate::json_value::Value::from((5).clone()))].into_iter().collect())));
+    assert_eq!(merged.raw_configuration().get_value(None), Some(crate::json_value::Value::Object(vec![("a".to_owned(), crate::json_value::Value::from((3).clone())), ("b".to_owned(), crate::json_value::Value::from((5).clone()))].into_iter().collect())));
+}
+
+fn merge() {
+    let result = model(crate::json_value::Value::Object(vec![("a".to_owned(), crate::json_value::Value::from((1).clone())), ("b".to_owned(), crate::json_value::Value::from((2).clone()))].into_iter().collect()), &["a", "b"], vec![]).merge(&[model(crate::json_value::Value::Object(vec![("a".to_owned(), crate::json_value::Value::from((3).clone())), ("c".to_owned(), crate::json_value::Value::from((4).clone()))].into_iter().collect()), &["a", "c"], vec![])]);
+    assert_eq!((Value::Object(result.contents), result.keys), (crate::json_value::Value::Object(vec![("a".to_owned(), crate::json_value::Value::from((3).clone())), ("b".to_owned(), crate::json_value::Value::from((2).clone())), ("c".to_owned(), crate::json_value::Value::from((4).clone()))].into_iter().collect()), strings(&["a", "b", "c"])));
+    let result = model(crate::json_value::Value::Object(vec![("a".to_owned(), crate::json_value::Value::Object(vec![("b".to_owned(), crate::json_value::Value::from((1).clone()))].into_iter().collect()))].into_iter().collect()), &["a.b"], vec![]).merge(&[model(crate::json_value::Value::Object(vec![("a".to_owned(), crate::json_value::Value::Object(vec![("b".to_owned(), crate::json_value::Value::from((2).clone()))].into_iter().collect()))].into_iter().collect()), &["a.b"], vec![])]);
+    assert_eq!(result.get_value(Some("a")), Some(crate::json_value::Value::Object(vec![("b".to_owned(), crate::json_value::Value::from((2).clone()))].into_iter().collect())));
+    assert_eq!(result.keys, strings(&["a.b"]));
+
+    let base = model(crate::json_value::Value::Object(vec![("a".to_owned(), crate::json_value::Value::Object(vec![("b".to_owned(), crate::json_value::Value::from((1).clone()))].into_iter().collect()))].into_iter().collect()), &["a.b"], vec![o(&["c"], crate::json_value::Value::Object(vec![("a".to_owned(), crate::json_value::Value::from((2).clone()))].into_iter().collect()), &["a"])]);
+    let result = base.merge(&[model(crate::json_value::Value::Object(vec![("a".to_owned(), crate::json_value::Value::Object(vec![("b".to_owned(), crate::json_value::Value::from((2).clone()))].into_iter().collect()))].into_iter().collect()), &["a.b"], vec![o(&["c"], crate::json_value::Value::Object(vec![("b".to_owned(), crate::json_value::Value::from((2).clone()))].into_iter().collect()), &["b"])])]);
+    assert_eq!(Value::Object(result.contents.clone()), crate::json_value::Value::Object(vec![("a".to_owned(), crate::json_value::Value::Object(vec![("b".to_owned(), crate::json_value::Value::from((2).clone()))].into_iter().collect()))].into_iter().collect()));
+    assert_eq!(result.overrides, [o(&["c"], crate::json_value::Value::Object(vec![("a".to_owned(), crate::json_value::Value::from((2).clone())), ("b".to_owned(), crate::json_value::Value::from((2).clone()))].into_iter().collect()), &["a", "b"])]);
+    assert_eq!(Value::Object(result.override_for("c").contents), crate::json_value::Value::Object(vec![("a".to_owned(), crate::json_value::Value::from((2).clone())), ("b".to_owned(), crate::json_value::Value::from((2).clone()))].into_iter().collect()));
+
+    let base = model(crate::json_value::Value::Object(vec![("a".to_owned(), crate::json_value::Value::Object(vec![("b".to_owned(), crate::json_value::Value::from((1).clone()))].into_iter().collect())), ("f".to_owned(), crate::json_value::Value::from((1).clone()))].into_iter().collect()), &["a.b", "f"], vec![o(&["c"], crate::json_value::Value::Object(vec![("a".to_owned(), crate::json_value::Value::Object(vec![("d".to_owned(), crate::json_value::Value::from((1).clone()))].into_iter().collect()))].into_iter().collect()), &["a"])]);
+    let result = base.merge(&[model(crate::json_value::Value::Object(vec![("a".to_owned(), crate::json_value::Value::Object(vec![("b".to_owned(), crate::json_value::Value::from((2).clone()))].into_iter().collect()))].into_iter().collect()), &["a.b"], vec![o(&["c"], crate::json_value::Value::Object(vec![("a".to_owned(), crate::json_value::Value::Object(vec![("e".to_owned(), crate::json_value::Value::from((2).clone()))].into_iter().collect()))].into_iter().collect()), &["a"])])]);
+    assert_eq!(Value::Object(result.contents.clone()), crate::json_value::Value::Object(vec![("a".to_owned(), crate::json_value::Value::Object(vec![("b".to_owned(), crate::json_value::Value::from((2).clone()))].into_iter().collect())), ("f".to_owned(), crate::json_value::Value::from((1).clone()))].into_iter().collect()));
+    assert_eq!(result.overrides, [o(&["c"], crate::json_value::Value::Object(vec![("a".to_owned(), crate::json_value::Value::Object(vec![("d".to_owned(), crate::json_value::Value::from((1).clone())), ("e".to_owned(), crate::json_value::Value::from((2).clone()))].into_iter().collect()))].into_iter().collect()), &["a"])]);
+    assert_eq!(Value::Object(result.override_for("c").contents), crate::json_value::Value::Object(vec![("a".to_owned(), crate::json_value::Value::Object(vec![("b".to_owned(), crate::json_value::Value::from((2).clone())), ("d".to_owned(), crate::json_value::Value::from((1).clone())), ("e".to_owned(), crate::json_value::Value::from((2).clone()))].into_iter().collect())), ("f".to_owned(), crate::json_value::Value::from((1).clone()))].into_iter().collect()));
+    assert_eq!(result.keys, strings(&["a.b", "f"]));
+
+    let m = model(crate::json_value::Value::Object(vec![("a".to_owned(), crate::json_value::Value::from((1).clone())), ("c".to_owned(), crate::json_value::Value::from((1).clone()))].into_iter().collect()), &["a", "c"], vec![o(&["y"], crate::json_value::Value::Object(vec![("c".to_owned(), crate::json_value::Value::from((1).clone()))].into_iter().collect()), &["c"]), o(&["x", "y"], crate::json_value::Value::Object(vec![("a".to_owned(), crate::json_value::Value::from((2).clone()))].into_iter().collect()), &["a"])]);
+    let target = model(crate::json_value::Value::Object(vec![("a".to_owned(), crate::json_value::Value::from((2).clone())), ("b".to_owned(), crate::json_value::Value::from((1).clone()))].into_iter().collect()), &["a", "b"], vec![o(&["x"], crate::json_value::Value::Object(vec![("a".to_owned(), crate::json_value::Value::from((3).clone())), ("b".to_owned(), crate::json_value::Value::from((2).clone()))].into_iter().collect()), &["a", "b"]), o(&["x", "y"], crate::json_value::Value::Object(vec![("b".to_owned(), crate::json_value::Value::from((3).clone()))].into_iter().collect()), &["b"])]);
+    let actual = m.merge(&[target]);
+    assert_eq!((Value::Object(actual.contents), actual.keys), (crate::json_value::Value::Object(vec![("a".to_owned(), crate::json_value::Value::from((2).clone())), ("c".to_owned(), crate::json_value::Value::from((1).clone())), ("b".to_owned(), crate::json_value::Value::from((1).clone()))].into_iter().collect()), strings(&["a", "c", "b"])));
+    assert_eq!(actual.overrides, [o(&["y"], crate::json_value::Value::Object(vec![("c".to_owned(), crate::json_value::Value::from((1).clone()))].into_iter().collect()), &["c"]), o(&["x", "y"], crate::json_value::Value::Object(vec![("a".to_owned(), crate::json_value::Value::from((2).clone())), ("b".to_owned(), crate::json_value::Value::from((3).clone()))].into_iter().collect()), &["a", "b"]), o(&["x"], crate::json_value::Value::Object(vec![("a".to_owned(), crate::json_value::Value::from((3).clone())), ("b".to_owned(), crate::json_value::Value::from((2).clone()))].into_iter().collect()), &["a", "b"])]);
+}
+
+pub fn run() {
+    object_merge();
+    remove_from_value_tree_cases();
+    merge_changes_cases();
+    parser_override_identifiers();
+    parser_filters();
+    parser_invalid_setting_key();
+    set_value();
+    remove_value();
+    override_for();
+    override_with_multiple_identifiers();
+    merge_keeps_raw_layers_in_order_only_when_filtered();
+    merge();
+}

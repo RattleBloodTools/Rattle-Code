@@ -1,0 +1,55 @@
+use super::*;
+    
+    fn brace_expansion() {
+        let cases: [(&str, &[&str]); 18] = [
+            ("eep/{a,b}/test", &["eep/a/test", "eep/b/test"]),
+            ("eep/{a,b}/{c,d,e}", &["eep/a/c", "eep/a/d", "eep/a/e", "eep/b/c", "eep/b/d", "eep/b/e"]),
+            ("eep/{a,b}/\\{c,d,e}", &["eep/a/{c,d,e}", "eep/b/{c,d,e}"]),
+            ("eep/{a,b\\}/test", &["eep/{a,b}/test"]),
+            ("eep/{a,b\\\\}/test", &["eep/a/test", "eep/b\\\\/test"]),
+            ("eep/{a,b\\\\\\}/test", &["eep/{a,b\\\\}/test"]),
+            ("e\\{ep/{a,b}/test", &["e{ep/a/test", "e{ep/b/test"]),
+            ("eep/{a,\\b}/test", &["eep/a/test", "eep/\\b/test"]),
+            ("{a/*.*,b/*.*}", &["a/*.*", "b/*.*"]),
+            ("{{}", &["{{}"]),
+            ("aa{{}", &["aa{{}"]),
+            ("{b{}", &["{b{}"]),
+            ("{{}c", &["{{}c"]),
+            ("{{}}", &["{{}}"]),
+            ("\\{{}}", &["{}"]),
+            ("{}foo", &["foo"]),
+            ("bar{ }foo", &["bar foo"]),
+            ("{}", &[""]),
+        ];
+        for (pattern, expected) in cases {
+            assert_eq!(perform_brace_expansion_for_ripgrep(pattern), expected, "{pattern}");
+        }
+    }
+
+    
+    fn exclude_exception_globs_walk_only_the_folders_leading_to_anchored_exceptions() {
+        let globs = |exceptions: &[&str]| exclude_exception_globs(&exceptions.iter().map(|exception| exception.to_string()).collect::<Vec<_>>(), false);
+        assert_eq!(
+            globs(&["node_modules/{@types,typescript}", "src/**/keep.js", "gulpfile.js"]),
+            [
+                "!*", "/node_modules/", "/src/", "/src/**/", "/node_modules/@types", "/node_modules/@types/**", "/node_modules/typescript",
+                "/node_modules/typescript/**", "/src/**/keep.js", "/src/**/keep.js/**", "/gulpfile.js", "/gulpfile.js/**", "!**/.git", "!**/.svn",
+                "!**/.hg", "!**/.jj"
+            ]
+        );
+        assert_eq!(
+            globs(&["node_modules/@types", "**/Scripts"]),
+            ["/node_modules/@types", "/node_modules/@types/**", "**/Scripts", "**/Scripts/**", "!**/.git", "!**/.svn", "!**/.hg", "!**/.jj"]
+        );
+        assert_eq!(
+            globs(&["{.git,.hg}/hooks"]),
+            ["!*", "/.git/", "/.hg/", "/.git/hooks", "/.git/hooks/**", "/.hg/hooks", "/.hg/hooks/**", "!**/.svn", "!**/.jj"]
+        );
+        // ripgrepTextSearchEngineUtils.test.ts (1.150.0 #352205): with ignoreGlobCase `.GIT` names `.git`.
+        assert_eq!(
+            exclude_exception_globs(&[".GIT/hooks".to_string()], true),
+            ["!*", "/.GIT/", "/.GIT/hooks", "/.GIT/hooks/**", "!**/.svn", "!**/.hg", "!**/.jj"]
+        );
+    }
+
+pub fn run(){brace_expansion();exclude_exception_globs_walk_only_the_folders_leading_to_anchored_exceptions();}

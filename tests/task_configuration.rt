@@ -1,0 +1,56 @@
+use crate::task_definitions::definitions;
+use super::*;
+
+fn tasks_json_gives_custom_tasks_and_configurations() {
+    let contributes = crate::json_value::Value::Object(vec![("taskDefinitions".to_owned(), crate::json_value::Value::Array(vec![crate::json_value::Value::Object(vec![("type".to_owned(), crate::json_value::Value::from(("npm").clone())), ("required".to_owned(), crate::json_value::Value::Array(vec![crate::json_value::Value::from(("script").clone())])), ("properties".to_owned(), crate::json_value::Value::Object(vec![("script".to_owned(), crate::json_value::Value::Object(vec![("type".to_owned(), crate::json_value::Value::from(("string").clone()))].into_iter().collect())), ("path".to_owned(), crate::json_value::Value::Object(vec![("type".to_owned(), crate::json_value::Value::from(("string").clone()))].into_iter().collect()))].into_iter().collect()))].into_iter().collect())]))].into_iter().collect());
+    let definitions = definitions(&[("vscode.npm", &contributes)]);
+    let config = crate::json_value::Value::Object(vec![("version".to_owned(), crate::json_value::Value::from(("2.0.0").clone())), ("problemMatcher".to_owned(), crate::json_value::Value::from(("$tsc").clone())), ("tasks".to_owned(), crate::json_value::Value::Array(vec![crate::json_value::Value::Object(vec![("label".to_owned(), crate::json_value::Value::from(("echo").clone())), ("type".to_owned(), crate::json_value::Value::from(("shell").clone())), ("command".to_owned(), crate::json_value::Value::from(("echo hi").clone())), ("group".to_owned(), crate::json_value::Value::Object(vec![("kind".to_owned(), crate::json_value::Value::from(("build").clone())), ("isDefault".to_owned(), crate::json_value::Value::from((true).clone()))].into_iter().collect()))].into_iter().collect()), crate::json_value::Value::Object(vec![("label".to_owned(), crate::json_value::Value::from(("list").clone())), ("type".to_owned(), crate::json_value::Value::from(("process").clone())), ("command".to_owned(), crate::json_value::Value::from(("ls").clone())), ("args".to_owned(), crate::json_value::Value::Array(vec![crate::json_value::Value::from(("-l").clone())])), ("problemMatcher".to_owned(), crate::json_value::Value::Array(vec![]))].into_iter().collect()), crate::json_value::Value::Object(vec![("type".to_owned(), crate::json_value::Value::from(("npm").clone())), ("script".to_owned(), crate::json_value::Value::from(("build").clone())), ("dependsOn".to_owned(), crate::json_value::Value::from(("echo").clone()))].into_iter().collect()), crate::json_value::Value::Object(vec![("type".to_owned(), crate::json_value::Value::from(("grunt").clone())), ("task".to_owned(), crate::json_value::Value::from(("x").clone()))].into_iter().collect()), crate::json_value::Value::Object(vec![("type".to_owned(), crate::json_value::Value::from(("shell").clone()))].into_iter().collect())]))].into_iter().collect());
+    let folder_uri = crate::json_value::Value::Object(vec![("$mid".to_owned(), crate::json_value::Value::from((1).clone())), ("scheme".to_owned(), crate::json_value::Value::from(("file").clone())), ("path".to_owned(), crate::json_value::Value::from(("/w").clone()))].into_iter().collect());
+    let mut next = 0;
+    let (tasks, errors) = parse_tasks_json(&config, Path::new("/w"), &folder_uri, &definitions, &mut |_| {
+        next += 1;
+        format!("id{next}")
+    });
+    assert_eq!(tasks.len(), 3);
+    assert_eq!(tasks[0].execution, Some(crate::json_value::Value::Object(vec![("commandLine".to_owned(), crate::json_value::Value::from(("echo hi").clone())), ("options".to_owned(), crate::json_value::Value::Null)].into_iter().collect())));
+    assert_eq!(tasks[0].group, Some(crate::json_value::Value::Object(vec![("_id".to_owned(), crate::json_value::Value::from(("build").clone())), ("isDefault".to_owned(), crate::json_value::Value::from((true).clone()))].into_iter().collect())));
+    assert_eq!(tasks[0].problem_matchers, [crate::json_value::Value::from(("$tsc").clone())]);
+    assert_eq!(tasks[1].execution, Some(crate::json_value::Value::Object(vec![("process".to_owned(), crate::json_value::Value::from(("ls").clone())), ("args".to_owned(), crate::json_value::Value::Array(vec![crate::json_value::Value::from(("-l").clone())])), ("options".to_owned(), crate::json_value::Value::Null)].into_iter().collect())));
+    assert!(tasks[1].problem_matchers.is_empty() && tasks[1].has_defined_matchers);
+    assert!(tasks[2].configures);
+    assert_eq!((tasks[2].id.as_str(), tasks[2].label.as_str()), ("vscode.npm.script,build,type,npm,", "npm: build"));
+    assert_eq!(tasks[2].depends_on, [crate::json_value::Value::from(("echo").clone())]);
+    assert_eq!(tasks[2].to_dto()["source"]["extensionId"], "$core");
+    assert_eq!(errors.len(), 2);
+    assert!(errors[0].starts_with("Error: there is no registered task type 'grunt'"));
+    assert!(errors[1].starts_with("Error: a task must provide a label property."));
+}
+
+fn a_provided_task_dto_gets_its_extension_keyed_id() {
+    let dto = crate::json_value::Value::Object(vec![("_id".to_owned(), crate::json_value::Value::from(("ignored").clone())), ("name".to_owned(), crate::json_value::Value::from(("build").clone())), ("definition".to_owned(), crate::json_value::Value::Object(vec![("type".to_owned(), crate::json_value::Value::from(("npm").clone())), ("script".to_owned(), crate::json_value::Value::from(("build").clone()))].into_iter().collect())), ("source".to_owned(), crate::json_value::Value::Object(vec![("label".to_owned(), crate::json_value::Value::from(("npm").clone())), ("extensionId".to_owned(), crate::json_value::Value::from(("vscode.npm").clone()))].into_iter().collect())), ("execution".to_owned(), crate::json_value::Value::Object(vec![("commandLine".to_owned(), crate::json_value::Value::from(("npm run build").clone()))].into_iter().collect())), ("problemMatchers".to_owned(), crate::json_value::Value::Array(vec![]))].into_iter().collect());
+    let task = Task::from_dto(&dto, None, None).unwrap();
+    assert_eq!((task.id.as_str(), task.label.as_str()), ("vscode.npm.script,build,type,npm,", "npm: build"));
+    let custom = crate::json_value::Value::Object(vec![("_id".to_owned(), crate::json_value::Value::from(("uuid-1").clone())), ("name".to_owned(), crate::json_value::Value::from(("c").clone())), ("definition".to_owned(), crate::json_value::Value::Object(vec![("type".to_owned(), crate::json_value::Value::from(("t").clone()))].into_iter().collect())), ("source".to_owned(), crate::json_value::Value::Object(vec![("label".to_owned(), crate::json_value::Value::from(("x").clone()))].into_iter().collect())), ("execution".to_owned(), crate::json_value::Value::Object(vec![("customExecution".to_owned(), crate::json_value::Value::from(("customExecution").clone()))].into_iter().collect())), ("problemMatchers".to_owned(), crate::json_value::Value::Array(vec![]))].into_iter().collect());
+    assert_eq!(Task::from_dto(&custom, None, None).unwrap().id, "uuid-1");
+}
+
+fn a_configuration_carries_its_run_options_onto_the_provided_task() {
+    let provided = Task { definition: crate::json_value::Value::Object(vec![("type".to_owned(), crate::json_value::Value::from(("t").clone())), ("_key".to_owned(), crate::json_value::Value::from(("k").clone()))].into_iter().collect()), run_options: crate::json_value::Value::Object(crate::json_value::Map::new()), ..Task::default() };
+    let configuration = Task { definition: crate::json_value::Value::Object(vec![("type".to_owned(), crate::json_value::Value::from(("t").clone())), ("_key".to_owned(), crate::json_value::Value::from(("k").clone()))].into_iter().collect()), configures: true, run_options: crate::json_value::Value::Object(vec![("instanceLimit".to_owned(), crate::json_value::Value::from((2).clone()))].into_iter().collect()), ..Task::default() };
+    assert!(configuration.configures_task(&provided));
+    assert_eq!(provided.customize(&configuration).run_options, crate::json_value::Value::Object(vec![("instanceLimit".to_owned(), crate::json_value::Value::from((2).clone()))].into_iter().collect()));
+}
+
+fn presentation_takes_the_enums_as_numbers_and_the_globals_for_what_the_task_leaves_out() {
+    let task = crate::json_value::Value::Object(vec![("reveal".to_owned(), crate::json_value::Value::from(("Silent").clone())), ("panel".to_owned(), crate::json_value::Value::from(("dedicated").clone())), ("clear".to_owned(), crate::json_value::Value::from((true).clone())), ("focus".to_owned(), crate::json_value::Value::from(("yes").clone()))].into_iter().collect());
+    let globals = crate::json_value::Value::Object(vec![("reveal".to_owned(), crate::json_value::Value::from(("never").clone())), ("revealProblems".to_owned(), crate::json_value::Value::from(("onProblem").clone())), ("showReuseMessage".to_owned(), crate::json_value::Value::from((false).clone())), ("group".to_owned(), crate::json_value::Value::from(("g").clone()))].into_iter().collect());
+    assert_eq!(presentation_options(&task, Some(&globals)), crate::json_value::Value::Object(vec![("reveal".to_owned(), crate::json_value::Value::from((2).clone())), ("panel".to_owned(), crate::json_value::Value::from((2).clone())), ("clear".to_owned(), crate::json_value::Value::from((true).clone())), ("revealProblems".to_owned(), crate::json_value::Value::from((2).clone())), ("showReuseMessage".to_owned(), crate::json_value::Value::from((false).clone())), ("group".to_owned(), crate::json_value::Value::from(("g").clone()))].into_iter().collect()));
+    assert_eq!(presentation_options(&Value::Null, None), Value::Null);
+}
+
+pub fn run() {
+    tasks_json_gives_custom_tasks_and_configurations();
+    a_provided_task_dto_gets_its_extension_keyed_id();
+    a_configuration_carries_its_run_options_onto_the_provided_task();
+    presentation_takes_the_enums_as_numbers_and_the_globals_for_what_the_task_leaves_out();
+}

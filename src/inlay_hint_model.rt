@@ -1,0 +1,228 @@
+//! inlayHintsController.ts: anchors, the version cache, the visible range and merged hints. No drawing.
+use crate::editor_coords::{Position, char_column, tracked};
+use crate::json_value::Value;
+use crate::word_operations::{DEFAULT_WORD_SEPARATORS, WordClassifier, word_at_position};
+
+pub const MAX_DECORATORS: usize = 1500;
+pub const FIXED_LENGTHS_DELAY_MS: u64 = 800;
+pub const EXTRA_LINES: usize = 30;
+const CACHE_LIMIT: usize = 50;
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Hint {
+    pub position: Position,
+    pub after: bool,
+    pub label: String,
+    pub padding_left: bool,
+    pub padding_right: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RenderedPart {
+    pub text: String,
+    pub index: usize,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct CacheEntry {
+    model_id: u64,
+    version: u64,
+    hints: Vec<Hint>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct HintCache {
+    entries: Vec<CacheEntry>,
+}
+
+impl HintCache {
+    pub fn store(&mut self, model_id: u64, version: u64, hints: Vec<Hint>) {
+        self.note_version(model_id, version);
+        self.entries.retain(|entry| entry.model_id != model_id || entry.version != version);
+        self.entries.push(CacheEntry { model_id, version, hints });
+        while self.entries.len() > CACHE_LIMIT {
+            self.entries.remove(0);
+        }
+    }
+
+    pub fn restore(&mut self, model_id: u64, version: u64) -> Option<Vec<Hint>> {
+        let index = self.entries.iter().position(|entry| entry.model_id == model_id && entry.version == version)?;
+        let entry = self.entries.remove(index);
+        let hints = entry.hints.clone();
+        self.entries.push(entry);
+        Some(hints)
+    }
+
+    pub fn note_version(&mut self, model_id: u64, version: u64) {
+        self.entries.retain(|entry| entry.model_id != model_id || entry.version == version);
+    }
+}
+
+pub fn trim_to_lines(hints: &[Hint], start: usize, end: usize) -> Vec<Hint> {
+    hints.iter().filter(|hint| hint.position.line >= start && hint.position.line <= end).cloned().collect()
+}
+
+pub fn move_hints(hints: &[Hint], start: Position, end: Position, new_end: Position) -> Vec<Hint> {
+    hints.iter().map(|hint| {
+        let mut moved = hint.clone();
+        moved.position = tracked(hint.position, start, end, new_end, !hint.after);
+        moved
+    }).collect()
+}
+
+pub fn merge_hint_ranges(spans: &[(usize, usize)], line_count: usize) -> Vec<(usize, usize)> {
+    let last_line = line_count.saturating_sub(1);
+    let mut ranges: Vec<(usize, usize)> = Vec::new();
+    for (start, end) in spans {
+        let start = start.saturating_sub(EXTRA_LINES);
+        let end = (end + EXTRA_LINES).min(last_line);
+        if let Some(last) = ranges.last_mut() {
+            let last_end: usize = last.1;
+            if start <= last_end + 1 {
+                last.1 = last_end.max(end);
+                continue;
+            }
+        }
+        ranges.push((start, end));
+    }
+    ranges
+}
+
+pub fn merge_hints(mut hints: Vec<Hint>) -> Vec<Hint> {
+    hints.sort_by(|a, b| (a.position, a.after).cmp(&(b.position, b.after)));
+    let mut merged: Vec<Hint> = Vec::new();
+    for hint in hints {
+        match merged.last_mut() {
+            Some(last) if last.position == hint.position && last.after == hint.after => last.label.push_str(&hint.label),
+            _ => merged.push(hint),
+        }
+    }
+    merged
+}
+
+pub fn anchor_hint(line: &str, line_index: usize, column_one_based: usize, token_ends: &[usize]) -> (Position, bool) {
+    let column = char_column(line, column_one_based.saturating_sub(1));
+    let classifier = WordClassifier::new(DEFAULT_WORD_SEPARATORS);
+    let after = match word_at_position(&classifier, line, column) {
+        Some(word) => word.start < column,
+        None => token_starts_before(line, column, token_ends),
+    };
+    (Position::new(line_index, column), after)
+}
+
+fn token_starts_before(line: &str, column: usize, token_ends: &[usize]) -> bool {
+    let owned;
+    let ends: &[usize] = if token_ends.is_empty() {
+        owned = vec![line.chars().count()];
+        &owned
+    } else {
+        owned = Vec::new();
+        token_ends
+    };
+    if ends.is_empty() {
+        return false;
+    }
+    let index = ends.iter().position(|&end| end > column).unwrap_or(ends.len() - 1);
+    let start = if index == 0 { 0 } else { ends[index - 1] };
+    if start < column {
+        return true;
+    }
+    let one_char = line.chars().skip(start).take(ends[index].saturating_sub(start)).map(char::len_utf16).sum::<usize>() == 1;
+    one_char && index > 1
+}
+
+pub fn rendered_parts(label: &Value, line_total: &mut usize, maximum_length: usize, fixed_length: Option<usize>) -> Vec<RenderedPart> {
+    let labels: Vec<String> = match label {
+        Value::String(text) => vec![text.clone()],
+        parts => parts.as_array().into_iter().flatten().map(|part| part["label"].as_str().unwrap_or_default().to_owned()).collect(),
+    };
+    let mut parts = Vec::new();
+    let mut actual = 0usize;
+    for (index, label) in labels.into_iter().enumerate() {
+        let mut text: Vec<char> = label.chars().collect();
+        *line_total += text.len();
+        let mut too_long = false;
+        let over = if maximum_length != 0 { *line_total as isize - maximum_length as isize } else { 0 };
+        if over > 0 {
+            text.truncate(text.len().saturating_sub(over as usize));
+            text.push('\u{2026}');
+            too_long = true;
+        }
+        actual += text.len();
+        if let Some(fixed) = fixed_length
+            && actual >= fixed
+        {
+            let over_fixed = actual - fixed;
+            actual -= over_fixed;
+            text.truncate(text.len().saturating_sub(1 + over_fixed));
+            text.push('\u{2026}');
+            too_long = true;
+        }
+        let text: String = text.into_iter().map(|c| if c == ' ' || c == '\t' { '\u{a0}' } else { c }).collect();
+        parts.push(RenderedPart { text, index });
+        if too_long {
+            break;
+        }
+    }
+    if let Some(fixed) = fixed_length
+        && actual < fixed
+    {
+        let index = parts.last().map_or(0, |part| part.index);
+        parts.push(RenderedPart { text: "\u{200a}".repeat(fixed - actual), index });
+    }
+    parts
+}
+
+pub fn hints_hidden(mode: &str, alt: bool, ctrl: bool, shift: bool, platform: bool) -> bool {
+    let pressed = alt && ctrl && !(shift || platform);
+    match mode {
+        "off" => true,
+        "onUnlessPressed" => pressed,
+        "offUnlessPressed" => !pressed,
+        _ => false,
+    }
+}
+
+pub fn fixed_lengths(cursor_line: usize, cursor_column: usize, within_delay: bool, old_lengths: &[usize], targets: &[(usize, Position)]) -> Vec<(usize, usize)> {
+    if !within_delay {
+        return Vec::new();
+    }
+    let chosen: Vec<usize> = targets.iter().filter(|(_, position)| position.line == cursor_line && position.column <= cursor_column).map(|(id, _)| *id).collect();
+    let mut fixed = Vec::new();
+    let mut lengths = old_lengths.iter().copied();
+    let mut last = None;
+    let mut index = 0;
+    loop {
+        let target = chosen.get(index).copied();
+        let length = lengths.next();
+        match (target, length) {
+            (None, None) => break,
+            (Some(target), length) => {
+                fixed.push((target, length.unwrap_or(0)));
+                last = Some(fixed.len() - 1);
+                index += 1;
+            }
+            (None, Some(length)) => {
+                if let Some(last) = last {
+                    let rest: usize = lengths.sum();
+                    fixed[last].1 += length + rest;
+                }
+                break;
+            }
+        }
+    }
+    fixed
+}
+
+pub fn hint_provider_handles(ordered: &[u64]) -> Vec<u64> {
+    let mut handles = ordered.to_vec();
+    handles.reverse();
+    handles
+}
+
+pub fn label_length(label: &Value) -> usize {
+    match label {
+        Value::String(text) => text.encode_utf16().count(),
+        parts => parts.as_array().into_iter().flatten().map(|part| part["label"].as_str().unwrap_or_default().encode_utf16().count()).sum(),
+    }
+}

@@ -1,0 +1,8 @@
+use super::*;
+pub fn run(){
+ let e=ScannedExtension{id:"sample".into(),location:"/ext".into(),description:parse_strict(r##"{"contributes":{"languages":[{"id":"demo","extensions":[".d",".demo"],"filenames":["DEMOFILE"],"aliases":["Demo"],"firstLine":"#!demo"},{"id":"special","filenamePatterns":["*.special.d"]},{"id":1}],"grammars":[{"language":"nope","scopeName":"source.nope","path":"nope.json"},{"language":"demo","scopeName":"source.demo","path":"demo.json"}]}}"##).unwrap()};
+ let mut registry=Languages::new(&[e]);assert_eq!(registry.messages.len(),2);assert_eq!(registry.language_of(Path::new("/w/X.DEMO"),""),"demo");assert_eq!(registry.language_of(Path::new("/w/DEMOFILE"),""),"demo");assert_eq!(registry.language_of(Path::new("/w/x.special.d"),""),"special");assert_eq!(registry.language_of(Path::new("/w/run"),"#!demo"),"demo");assert_eq!(registry.id_by_name("DEMO"),Some("demo"));assert_eq!(registry.grammars.scope_name("demo"),Some("source.demo"));
+ assert!(registry.off_side("plaintext"));
+ let associations=parse_strict(r##"{"*.d":"demo","*.special.d":"special"}"##).unwrap();assert_eq!(Languages::configured_language(&associations,Path::new("/w/a.special.d")).as_deref(),Some("special"));
+ let config=parse_strict(r##"{"comments":{"lineComment":"//","blockComment":["/*","*/"]},"brackets":[["{","}"]] }"##).unwrap();assert!(registry.set_extension_configuration(7,"demo",&config));assert_eq!(registry.comments("demo").line,Some("//"));assert_eq!(registry.remove_extension_configuration(7).as_deref(),Some("demo"));assert_eq!(registry.comments("demo").line,None);
+}

@@ -1,0 +1,121 @@
+use super::*;
+use crate::content_change::ContentChange;
+use crate::document_editor::{ContentChanged, EditReason};
+use crate::editor_coords::{Position, Selection};
+use crate::json_value::{parse_strict, stringify};
+
+fn file(path: &str, model_id: u32, preview: bool) -> OpenDocument {
+    OpenDocument {
+        scheme: "file".to_owned(),
+        path: path.to_owned(),
+        language_id: "plaintext".to_owned(),
+        version_id: 3,
+        lines: vec!["héllo".to_owned(), String::new()],
+        eol: "\n".to_owned(),
+        dirty: true,
+        readonly: false,
+        encoding: "utf8".to_owned(),
+        selections: vec![Selection::caret(Position::new(0, 0))],
+        model_id,
+        group: 0,
+        preview,
+        pinned: !preview,
+        too_large: false,
+        open_error: false,
+        active: true,
+        visible: Vec::new(),
+    }
+}
+
+fn added_document_and_editor_use_the_host_keys() {
+    let mut host = HostDocuments::new();
+    let update = host.accept(&[file("/w/a b.txt", 1, false)]);
+    let delta = update.delta.clone().unwrap();
+    assert_eq!(parse_strict(&stringify(&delta)).unwrap(), delta);
+    let document = &delta["addedDocuments"][0];
+    assert_eq!(document["languageId"].as_str(), Some("plaintext"));
+    assert_eq!(document["versionId"].as_u64(), Some(3));
+    assert_eq!(document["lines"][0].as_str(), Some("héllo"));
+    assert_eq!(document["EOL"].as_str(), Some("\n"));
+    assert_eq!(document["isDirty"].as_bool(), Some(true));
+    assert_eq!(document["encoding"].as_str(), Some("utf8"));
+    assert_eq!(document["uri"]["scheme"].as_str(), Some("file"));
+    assert_eq!(document["uri"]["path"].as_str(), Some("/w/a b.txt"));
+    let editor = &delta["addedEditors"][0];
+    assert_eq!(editor["id"].as_str(), Some("vs.editor.ICodeEditor:1,$model1"));
+    assert_eq!(delta["newActiveEditor"].as_str(), Some("vs.editor.ICodeEditor:1,$model1"));
+    assert_eq!(editor["editorPosition"].as_u64(), Some(0));
+    assert_eq!(editor["visibleRanges"][0]["endLineNumber"].as_u64(), Some(2));
+    assert_eq!(editor["visibleRanges"][0]["endColumn"].as_u64(), Some(1));
+    assert_eq!(editor["selections"][0]["selectionStartColumn"].as_u64(), Some(1));
+    assert_eq!(update.activations, ["onLanguage:plaintext".to_owned(), "onLanguage".to_owned()]);
+    let tab = &update.tab_operations[0];
+    assert_eq!(tab["kind"].as_u64(), Some(TAB_OPEN as u64));
+    assert_eq!(tab["index"].as_u64(), Some(0));
+    assert_eq!(tab["tabDto"]["isActive"].as_bool(), Some(true));
+    assert_eq!(tab["tabDto"]["isPinned"].as_bool(), Some(true));
+    assert_eq!(tab["tabDto"]["id"].as_str(), Some("0~default-workbench.editors.files.fileEditorInput-file:///w/a%20b.txt "));
+    assert_eq!(update.tab_model.is_none(), true);
+}
+
+fn a_second_document_of_the_same_language_emits_no_activation() {
+    let mut host = HostDocuments::new();
+    host.accept(&[file("/w/a b.txt", 1, false)]);
+    let mut preview = file("/w/b.txt", 2, true);
+    preview.active = true;
+    let update = host.accept(&[preview]);
+    let delta = update.delta.unwrap();
+    assert_eq!(delta["removedEditors"][0].as_str(), Some("vs.editor.ICodeEditor:1,$model1"));
+    assert_eq!(delta["addedEditors"][0]["id"].as_str(), Some("vs.editor.ICodeEditor:1,$model2"));
+    assert_eq!(update.activations.len(), 0);
+    assert_eq!(update.tab_operations[0]["kind"].as_u64(), Some(TAB_CLOSE as u64));
+    assert_eq!(update.tab_operations[1]["kind"].as_u64(), Some(TAB_OPEN as u64));
+    assert_eq!(update.tab_operations[1]["tabDto"]["isPreview"].as_bool(), Some(true));
+}
+
+fn a_placeholder_is_a_tab_without_a_document() {
+    let mut host = HostDocuments::new();
+    let mut placeholder = file("/w/missing.txt", 9, false);
+    placeholder.open_error = true;
+    let update = host.accept(&[placeholder]);
+    assert_eq!(update.delta.is_none(), true);
+    assert_eq!(update.tab_operations.len(), 1);
+    assert_eq!(is_document(&file("/w/a.txt", 1, false)), true);
+    let mut welcome = file("/w/welcome", 1, false);
+    welcome.scheme = "walkThrough".to_owned();
+    assert_eq!(is_document(&welcome), false);
+    let mut comment = file("/w/c", 1, false);
+    comment.scheme = "comment".to_owned();
+    assert_eq!(is_text_editor(&comment), false);
+}
+
+fn sync_limit_and_change_reason() {
+    assert_eq!(exceeds_sync_limit(SYNC_LIMIT_UTF16), false);
+    assert_eq!(exceeds_sync_limit(SYNC_LIMIT_UTF16 + 1), true);
+    assert_eq!(cursor_style_code("block"), 2);
+    assert_eq!(cursor_style_code("line"), 1);
+    assert_eq!(color_theme(ThemeKind::HighContrastDark), "hcDark");
+    assert_eq!(editor_options(4, None, true, 1, 1)["originalIndentSize"].as_str(), Some("tabSize"));
+    let document = file("/w/a b.txt", 1, false);
+    let change = ContentChanged {
+        changes: vec![ContentChange { start_line: 1, start_column: 1, end_line: 1, end_column: 1, range_offset: 0, range_length: 0, text: "x".to_owned() }],
+        version_id: 4,
+        is_undoing: false,
+        is_redoing: false,
+        reason: EditReason::Unknown("type"),
+        was_dirty: false,
+    };
+    let args = model_changed_args(&document, &change);
+    assert_eq!(args[2].as_bool(), Some(true));
+    assert_eq!(args[1]["detailedReason"]["source"].as_str(), Some("unknown"));
+    assert_eq!(args[1]["detailedReason"]["name"].as_str(), Some("type"));
+    assert_eq!(args[1]["isFlush"].as_bool(), Some(false));
+    assert_eq!(detailed_reason(EditReason::EolChange)["source"].as_str(), Some("eolChange"));
+}
+
+pub fn run() {
+    added_document_and_editor_use_the_host_keys();
+    a_second_document_of_the_same_language_emits_no_activation();
+    a_placeholder_is_a_tab_without_a_document();
+    sync_limit_and_change_reason();
+}

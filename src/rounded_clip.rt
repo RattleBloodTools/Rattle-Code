@@ -1,0 +1,187 @@
+//! Rounded overflow clips keep their own padding-edge geometry. Intersecting
+//! rectangular culling bounds must never move a corner or give a descendant
+//! its ancestor's radius (zed#37480).
+//!
+//! Scopes refer to the unsorted paint operation stream, rather than GPU batch
+//! indices: batching can reorder non-overlapping primitives. Replaying a view
+//! copies the scopes owned by that view under the caller's current scope.
+
+use std::ops::Range;
+
+use crate::layout_geometry::*;
+use crate::gpui_style::{Style,Overflow};
+
+/// The curved padding edge, in device pixels. Adjacent borders can have
+/// different widths, so the inner corner is generally an ellipse.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Shape {
+    pub bounds: Bounds<ScaledPixels>,
+    pub radii: Corners<Size<ScaledPixels>>,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub enum ClipOperation {
+    Begin(Shape),
+    End,
+}
+
+impl ClipOperation {
+    pub fn translated(self, delta: Point<ScaledPixels>) -> Self {
+        match self {
+            Self::Begin(mut shape) => {
+                shape.bounds.origin += delta;
+                Self::Begin(shape)
+            }
+            Self::End => Self::End,
+        }
+    }
+
+    pub fn hash(self, hasher: &mut impl std::hash::Hasher) {
+        match self {
+            Self::Begin(shape) => {
+                hasher.write_u8(3);
+                for value in [
+                    shape.bounds.origin.x,
+                    shape.bounds.origin.y,
+                    shape.bounds.size.width,
+                    shape.bounds.size.height,
+                    shape.radii.top_left.width,
+                    shape.radii.top_left.height,
+                    shape.radii.top_right.width,
+                    shape.radii.top_right.height,
+                    shape.radii.bottom_right.width,
+                    shape.radii.bottom_right.height,
+                    shape.radii.bottom_left.width,
+                    shape.radii.bottom_left.height,
+                ] {
+                    hasher.write_u32(value.0.to_bits());
+                }
+            }
+            Self::End => hasher.write_u8(4),
+        }
+    }
+}
+
+impl Shape {
+    pub fn for_style(style: &Style, bounds: Bounds<Pixels>, rem: Pixels, scale: f32) -> Option<Self> {
+        // CSS curves overflow's padding edge only when both axes clip.
+        if style.overflow.x == Overflow::Visible || style.overflow.y == Overflow::Visible {
+            return None;
+        }
+        // Match the radii used to paint this element's background and border.
+        let radii = style
+            .corner_radii
+            .to_pixels(rem)
+            .map(|r| (*r).min(Pixels(bounds.size.width.0.min(bounds.size.height.0) / 2.)));
+        if radii.max() <= Pixels::ZERO {
+            return None;
+        }
+        let widths = style.border_widths.to_pixels(rem);
+        let inner = |radius: Pixels, horizontal: Pixels, vertical: Pixels| {
+            size(
+                ScaledPixels(f32::from((radius - horizontal).max(Pixels::ZERO)) * scale),
+                ScaledPixels(f32::from((radius - vertical).max(Pixels::ZERO)) * scale),
+            )
+        };
+        Some(Self {
+            bounds: Bounds {
+                origin: (bounds.origin + point(widths.left, widths.top)).scale(scale),
+                size: size(
+                    (bounds.size.width - widths.left - widths.right).max(Pixels::ZERO),
+                    (bounds.size.height - widths.top - widths.bottom).max(Pixels::ZERO),
+                )
+                .scale(scale),
+            },
+            radii: Corners {
+                top_left: inner(radii.top_left, widths.left, widths.top),
+                top_right: inner(radii.top_right, widths.right, widths.top),
+                bottom_right: inner(radii.bottom_right, widths.right, widths.bottom),
+                bottom_left: inner(radii.bottom_left, widths.left, widths.bottom),
+            },
+        })
+    }
+
+    /// Tests the geometric intersection independently of
+    /// antialiasing. Check every corner: an unusually thick opposite border
+    /// can cut through a corner's quarter ellipse.
+    pub fn contains(&self, position: Point<ScaledPixels>) -> bool {
+        let b = self.bounds;
+        if b.is_empty() || !b.contains(&position) {
+            return false;
+        }
+        let corners = [
+            (b.origin, self.radii.top_left, 1., 1.),
+            (b.top_right(), self.radii.top_right, -1., 1.),
+            (b.bottom_right(), self.radii.bottom_right, -1., -1.),
+            (b.bottom_left(), self.radii.bottom_left, 1., -1.),
+        ];
+        corners.into_iter().all(|(corner, radius, dx, dy)| {
+            let rx = radius.width.0;
+            let ry = radius.height.0;
+            if rx == 0. || ry == 0. {
+                return true;
+            }
+            let x = (position.x.0 - corner.x.0) * dx;
+            let y = (position.y.0 - corner.y.0) * dy;
+            x >= rx || y >= ry || { let a=(x-rx)/rx; let b=(y-ry)/ry; a*a+b*b } <= 1.
+        })
+    }
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct Scope {
+    pub operations: Range<usize>,
+    pub shape: Shape,
+    pub parent: Option<usize>,
+}
+
+/// Private scene data; ContentMask and all public primitive layouts stay
+/// unchanged. An ordinary rectangular scene never allocates any scope data.
+#[derive(Default)]
+pub struct SceneClips {
+    pub scopes: Vec<Scope>,
+    active: Vec<usize>,
+    pub compiled: bool,
+}
+
+impl SceneClips {
+    pub fn begin(&mut self, operation: usize, shape: Shape) -> usize {
+        let index = self.scopes.len();
+        self.scopes.push(Scope {
+            operations: operation..operation,
+            shape,
+            parent: self.active.last().copied(),
+        });
+        self.active.push(index);
+        index
+    }
+
+    pub fn end(&mut self, scope: usize, operation: usize) {
+        assert_eq!(self.active.last().copied(), Some(scope));
+        assert!(operation >= self.scopes[scope].operations.start);
+        self.active.pop();
+        self.scopes[scope].operations.end = operation;
+    }
+}
+
+
+impl SceneClips {
+    pub fn clear(&mut self) { self.scopes.clear(); self.active.clear(); self.compiled=false; }
+    /// Each active scope owns its original geometry rather than inheriting an ancestor's corners.
+    pub fn contains_at(&self,index:usize,position:Point<ScaledPixels>)->bool {
+        self.scopes.iter().filter(|scope|scope.operations.contains(&index)).all(|scope|scope.shape.contains(position))
+    }
+    pub fn record(&mut self,index:usize,op:ClipOperation)->Result<(),String> {
+        self.compiled=false;
+        match op {
+            ClipOperation::Begin(shape)=>{ self.begin(index,shape); }
+            ClipOperation::End=>{
+                let scope=self.active.last().copied().ok_or("unbalanced clip end")?;
+                if index<self.scopes[scope].operations.start {return Err("clip operation precedes begin".to_string());}
+                self.end(scope,index);
+            }
+        }
+        Ok(())
+    }
+    pub fn is_balanced(&self)->bool {self.active.is_empty()}
+}

@@ -1,0 +1,288 @@
+//! inlineCompletionsModel.ts and controller/commands.ts: the suggestion list, selection, accept and debounce, without the network.
+use crate::document_editor::{EditReason, Editor};
+use crate::editor_coords::{Position, Selection};
+use crate::ghost_text::{GhostTextMode, Replacement, compute_ghost_text, end_positions_after_applying, inline_completion_is_visible, remove_common_prefix_and_suffix, secondary_edits};
+use crate::snippet_parser::{Indentation, expand};
+
+const DEBOUNCE_MS: u64 = 50;
+const WORD_SEPARATORS: &str = "`~!@#$%^&*()-=+[{]}\\|;:'\",.<>/?";
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PartialKind {
+    Word,
+    Line,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct SuggestInfo {
+    pub edit: Replacement,
+    pub kind: u64,
+    pub is_snippet: bool,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct FetchKey {
+    pub model_id: u64,
+    pub version: u64,
+    pub head: Position,
+    pub explicit: bool,
+    pub providers: Vec<u64>,
+    pub suggest: Option<SuggestInfo>,
+}
+
+impl FetchKey {
+    pub fn satisfies(&self, other: &FetchKey) -> bool {
+        (self.model_id, self.version, self.head, &self.suggest) == (other.model_id, other.version, other.head, &other.suggest)
+            && (!other.explicit || self.explicit)
+            && other.providers.iter().all(|handle| self.providers.contains(handle))
+    }
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct Completion {
+    pub handle: u64,
+    pub pid: u64,
+    pub idx: u64,
+    pub edit: Replacement,
+    pub original: (Position, Position),
+    pub forward_stable: bool,
+    pub snippet: Option<String>,
+    pub additional: Vec<(Position, Position, String)>,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct InlineSession {
+    pub active: bool,
+    pub items: Vec<Completion>,
+    pub suggest_items: Vec<Completion>,
+    pub selected: Option<Replacement>,
+    pub cycle: isize,
+    pub version: u64,
+    pub explicit_fetch: bool,
+}
+
+pub fn debounce_delay_ms(explicit: bool, provider_delays: &[Option<u64>]) -> u64 {
+    match explicit {
+        true => 0,
+        false => provider_delays.iter().copied().flatten().max().unwrap_or(DEBOUNCE_MS),
+    }
+}
+
+pub fn debounce_elapsed(now_ms: u64, issued_ms: u64, delay_ms: u64) -> bool {
+    now_ms.saturating_sub(issued_ms) >= delay_ms
+}
+
+pub fn earliest_shown_ms(now_ms: u64, explicit: bool, min_show_delay_ms: u64) -> u64 {
+    now_ms.saturating_add(if explicit { 0 } else { min_show_delay_ms })
+}
+
+fn is_word_char(c: char) -> bool {
+    !c.is_whitespace() && !WORD_SEPARATORS.contains(c)
+}
+
+pub fn next_word(text: &str) -> String {
+    let word_start = text.find(is_word_char);
+    let mut until = match word_start {
+        Some(0) => text.find(|c: char| !is_word_char(c)).unwrap_or(text.len()),
+        Some(start) => start,
+        None => text.len(),
+    };
+    if let Some(start) = text.find(char::is_whitespace) {
+        let end = text[start..].find(|c: char| !c.is_whitespace()).map_or(text.len(), |length| start + length);
+        until = until.min(end);
+    }
+    text[..until].to_owned()
+}
+
+pub fn rebased(edit: &Replacement, start: Position, end: Position, new_end: Position) -> Replacement {
+    let moved = |position: Position| match position.line == end.line {
+        true => Position::new(new_end.line, new_end.column + position.column.saturating_sub(end.column)),
+        false => Position::new(position.line + new_end.line - end.line, position.column),
+    };
+    let range = if edit.end < start {
+        (edit.start, edit.end)
+    } else if edit.start > end {
+        (moved(edit.start), moved(edit.end))
+    } else {
+        (edit.start.min(start), if edit.end <= end { new_end } else { moved(edit.end) })
+    };
+    Replacement { start: range.0, end: range.1, text: edit.text.clone() }
+}
+
+pub fn can_be_reused(item: &Completion, lines: &[String], head: Position) -> bool {
+    let length = |start: Position, end: Position| (end.line - start.line, if end.line == start.line { end.column.saturating_sub(start.column) } else { end.column });
+    item.edit.start <= head && head <= item.edit.end && inline_completion_is_visible(&item.edit, Some(item.original.0), lines, head) && length(item.edit.start, item.edit.end) >= length(item.original.0, item.original.1)
+}
+
+fn range_positions(lines: &[String], range_line: &crate::json_value::Value, range_column: &crate::json_value::Value) -> Position {
+    let line = (range_line.as_u64().unwrap_or(1).max(1) as usize - 1).min(lines.len().saturating_sub(1));
+    let column = crate::editor_coords::char_column(&lines[line], range_column.as_u64().unwrap_or(1).max(1) as usize - 1);
+    Position::new(line, column)
+}
+
+pub fn completion_from_dto(lines: &[String], default_range: (Position, Position), indentation: Indentation, handle: u64, pid: u64, completion: &crate::json_value::Value) -> Option<Completion> {
+    let (text, snippet) = match &completion["insertText"] {
+        crate::json_value::Value::String(text) => (text.clone(), None),
+        crate::json_value::Value::Object(_) => {
+            let template = completion["insertText"]["snippet"].as_str()?.to_owned();
+            let expanded = expand(&template, "", false, indentation, |_: &str| None).text;
+            (expanded, Some(template))
+        }
+        _ => return None,
+    };
+    let positions = |range: &crate::json_value::Value| {
+        let (start, end) = (range_positions(lines, &range["startLineNumber"], &range["startColumn"]), range_positions(lines, &range["endLineNumber"], &range["endColumn"]));
+        (start.min(end), start.max(end))
+    };
+    let (start, end) = match completion["range"].is_object() {
+        true => positions(&completion["range"]),
+        false => default_range,
+    };
+    let mut additional = Vec::new();
+    for edit in completion["additionalTextEdits"].as_array().into_iter().flatten() {
+        let (edit_start, edit_end) = positions(&edit["range"]);
+        additional.push((edit_start, edit_end, edit["text"].as_str().unwrap_or_default().to_owned()));
+    }
+    Some(Completion {
+        handle,
+        pid,
+        idx: completion["idx"].as_u64().unwrap_or_default(),
+        edit: Replacement { start, end, text },
+        original: (start, end),
+        forward_stable: false,
+        snippet,
+        additional,
+    })
+}
+
+impl InlineSession {
+    pub fn visible<'a>(&'a self, lines: &[String], head: Position) -> Vec<(Replacement, &'a Completion)> {
+        let mut visible = Vec::new();
+        for item in &self.items {
+            let semantic_id = remove_common_prefix_and_suffix(&item.edit, lines);
+            if inline_completion_is_visible(&item.edit, Some(item.original.0), lines, head) && !visible.iter().any(|(other, _)| *other == semantic_id) {
+                visible.push((semantic_id, item));
+            }
+        }
+        visible
+    }
+
+    pub fn selected_item(&self, lines: &[String], head: Position) -> Option<Completion> {
+        let visible = self.visible(lines, head);
+        let selected = visible.iter().find(|(id, _)| Some(id) == self.selected.as_ref());
+        selected.or(visible.first()).map(|(_, item)| (*item).clone())
+    }
+
+    pub fn cycle(&mut self, lines: &[String], head: Position, delta: isize) {
+        self.cycle += delta;
+        self.active = true;
+        self.apply_cycle(lines, head);
+    }
+
+    pub fn apply_cycle(&mut self, lines: &[String], head: Position) {
+        let delta = std::mem::take(&mut self.cycle);
+        if delta == 0 {
+            return;
+        }
+        let visible = self.visible(lines, head);
+        if visible.is_empty() {
+            return;
+        }
+        let index = visible.iter().position(|(id, _)| Some(id) == self.selected.as_ref()).unwrap_or(0);
+        let next = (index as isize + delta).rem_euclid(visible.len() as isize) as usize;
+        self.selected = Some(visible[next].0.clone());
+    }
+
+    pub fn set_items(&mut self, mut items: Vec<Completion>, lines: &[String], head: Position, preserve: Option<(u64, u64, u64)>) {
+        if let Some(id) = preserve {
+            if let Some(kept) = self.items.iter().find(|item| (item.handle, item.pid, item.idx) == id).filter(|item| can_be_reused(item, lines, head)).cloned() {
+                match items.iter().position(|item| item.edit == kept.edit) {
+                    Some(index) => items[..=index].rotate_right(1),
+                    None => items.insert(0, kept),
+                }
+            }
+        }
+        self.items = items;
+        self.suggest_items.clear();
+    }
+
+    pub fn accept(&mut self, editor: &mut Editor) -> bool {
+        let lines = editor.document().lines().to_vec();
+        let head = editor.selection().head;
+        let Some(item) = self.selected_item(&lines, head) else { return false };
+        let state_edits = vec![item.edit.clone()];
+        let additional = item.additional.iter().map(|(start, end, text)| Replacement { start: *start, end: *end, text: text.clone() });
+        let all: Vec<Replacement> = state_edits.iter().cloned().chain(additional).collect();
+        if item.snippet.is_none() && end_positions_after_applying(&all).is_none() {
+            return false;
+        }
+        self.items.clear();
+        self.suggest_items.clear();
+        self.selected = None;
+        match &item.snippet {
+            Some(template) => {
+                let edits = vec![(item.edit.start, item.edit.end, String::new(), false)];
+                let mut edits = edits;
+                edits.extend(item.additional.iter().map(|(start, end, text)| (*start, *end, text.clone(), false)));
+                editor.execute_edits(edits, Some(vec![Selection::caret(item.edit.start)]), EditReason::Unknown("inlineSuggestion.accept"));
+                let expanded = expand(template, "", false, Indentation { tab_size: 4, indent_size: None, insert_spaces: true }, |_: &str| None).text;
+                editor.execute_edits(vec![(item.edit.start, item.edit.start, expanded, false)], None, EditReason::Unknown("inlineSuggestion.accept"));
+            }
+            None => {
+                let minimal: Vec<Replacement> = state_edits.iter().map(|edit| remove_common_prefix_and_suffix(edit, editor.document().lines())).collect();
+                let selections = end_positions_after_applying(&minimal).map(|ends| ends.into_iter().map(Selection::caret).collect());
+                let mut edits: Vec<_> = state_edits.into_iter().map(|edit| (edit.start, edit.end, edit.text, false)).collect();
+                edits.extend(item.additional.iter().map(|(start, end, text)| (*start, *end, text.clone(), false)));
+                editor.execute_edits(edits, selections, EditReason::Unknown("inlineSuggestion.accept"));
+            }
+        }
+        self.active = true;
+        true
+    }
+
+    pub fn accept_part(&mut self, editor: &mut Editor, kind: PartialKind) -> bool {
+        let lines = editor.document().lines().to_vec();
+        let head = editor.selection().head;
+        let Some(item) = self.selected_item(&lines, head) else { return false };
+        let Some(shown) = compute_ghost_text(&item.edit, &lines, GhostTextMode::SubwordSmart, Some(head), 0) else { return false };
+        if shown.is_empty() || shown.parts.is_empty() {
+            return false;
+        }
+        let part = &shown.parts[0];
+        let text = match kind {
+            PartialKind::Word => next_word(&part.text),
+            PartialKind::Line => part.text.split_inclusive('\n').next().unwrap_or_default().to_owned(),
+        };
+        if item.snippet.is_some() || (text == part.text && shown.parts.len() == 1) {
+            return self.accept(editor);
+        }
+        let ghost_position = Position::new(shown.line, part.column);
+        let positions: Vec<Position> = editor.selections().iter().map(|selection| selection.end()).collect();
+        if positions.is_empty() {
+            return false;
+        }
+        let (start, end) = (positions[0].min(ghost_position), positions[0].max(ghost_position));
+        let between = crate::editor_coords::text_between(editor.document().lines(), start, end);
+        let primary = Replacement { start, end, text: between + &text };
+        let mut replacements = vec![primary.clone()];
+        replacements.extend(secondary_edits(editor.document().lines(), &positions, &primary));
+        let Some(ends) = end_positions_after_applying(&replacements) else { return false };
+        let selections = ends.into_iter().map(Selection::caret).collect();
+        let edits = replacements.into_iter().map(|edit| (edit.start, edit.end, edit.text, false)).collect();
+        editor.execute_edits(edits, Some(selections), EditReason::Unknown("inlineSuggestion.accept"));
+        true
+    }
+}
+
+pub fn provider_matchers(extension_id: &str, group_id: Option<&str>) -> Vec<String> {
+    let exact = match group_id {
+        Some(group) => format!("{extension_id}:{group}"),
+        None => extension_id.to_owned(),
+    };
+    let mut matchers = vec![exact, format!("{extension_id}:*")];
+    if group_id.is_some() {
+        matchers.push(extension_id.to_owned());
+    }
+    matchers.dedup();
+    matchers
+}

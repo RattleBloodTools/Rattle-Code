@@ -1,0 +1,473 @@
+// Extracted from workbench/configuration_migration.rs. In-memory settings layers only; no file writes.
+use crate::json_value::{Value,Map};
+use crate::config_model::{parse_raw,ParseFilter};
+
+/// Apply original ordered migration rules to a single raw settings document, preserving language blocks.
+/// Returns the number of writes that actually change a key. The caller owns persistence.
+pub fn migrate_layer(raw: &mut Map) -> usize {
+    let mut changed=0;
+    for migration in migrations() {
+        let model=parse_raw(raw.clone(),None,&ParseFilter::default()).0;
+        let mut writes=Vec::new();
+        if let Some(value)=model.get_value(Some(&migration.key)) {
+            let read=|key:&str| model.get_value(Some(key));
+            writes=(migration.migrate)(&value,&read);
+        }
+        let mut blocks=Vec::new();
+        for (key,value) in raw.iter() {
+            if !crate::config_model::is_override_key(key) {continue;}
+            let Some(map)=value.as_object() else {continue};
+            let layer=parse_raw(map.clone(),None,&ParseFilter::default()).0;
+            if let Some(value)=layer.get_value(Some(&migration.key)) {
+                let read=|key:&str| layer.get_value(Some(key));
+                blocks.push((key.clone(),(migration.migrate)(&value,&read)));
+            }
+        }
+        changed+=apply(raw,writes);
+        for (key,writes) in blocks {
+            if let Some(Value::Object(mut map))=raw.get(&key).cloned() {
+                changed+=apply(&mut map,writes);
+                raw.insert(key,Value::Object(map));
+            }
+        }
+    }
+    changed
+}
+fn apply(raw:&mut Map,writes:Pairs)->usize {
+    let mut changed=0;
+    for (key,value) in writes {
+        if raw.get(&key)==value.as_ref(){continue;}
+        match value { Some(value)=>{raw.insert(key,value);},None=>{raw.remove(&key);}}
+        changed+=1;
+    }
+    changed
+}
+/// `ConfigurationKeyValuePairs`: `None` removes the key.
+type Pairs = Vec<(String, Option<Value>)>;
+
+struct Migration {
+    key: String,
+    migrate: Box<dyn Fn(&Value, &dyn Fn(&str) -> Option<Value>) -> Pairs>,
+}
+
+fn migrations() -> Vec<Migration> {
+    let mut migrations: Vec<Migration> = editor_migrations()
+        .into_iter()
+        .map(|(key, migrate)| Migration {
+            key: format!("editor.{key}"),
+            migrate: Box::new(move |value, read| {
+                let mut pairs = Pairs::new();
+                migrate(value, &|key| read(&format!("editor.{key}")), &mut |key, value| pairs.push((format!("editor.{key}"), value)));
+                pairs
+            }),
+        })
+        .collect();
+    // diffEditorHelper.ts
+    migrations.push(Migration {
+        key: "diffEditor.experimental.collapseUnchangedRegions".into(),
+        migrate: Box::new(|value, _| vec![("diffEditor.hideUnchangedRegions.enabled".into(), Some(value.clone())), ("diffEditor.experimental.collapseUnchangedRegions".into(), None)]),
+    });
+    migrations.extend(workbench_migrations());
+    migrations.extend(accessibility_migrations());
+    migrations.extend(contribution_migrations());
+    migrations
+}
+
+fn migration(key: &str, migrate: impl Fn(&Value, &dyn Fn(&str) -> Option<Value>) -> Pairs + 'static) -> Migration {
+    Migration { key: key.into(), migrate: Box::new(migrate) }
+}
+
+fn pair(key: &str, value: Option<Value>) -> (String, Option<Value>) {
+    (key.into(), value)
+}
+
+/// The old key goes, its value moves to the new key unless that one is set.
+fn move_unless_set(old: &'static str, new: &'static str) -> Migration {
+    migration(old, move |value, read| {
+        let mut pairs = vec![pair(old, None)];
+        if read(new).is_none() {
+            pairs.push(pair(new, Some(value.clone())));
+        }
+        pairs
+    })
+}
+
+/// The old key goes, its value moves to the new key.
+fn rename(old: &'static str, new: &'static str) -> Migration {
+    migration(old, move |value, _| vec![pair(new, Some(value.clone())), pair(old, None)])
+}
+
+/// workbench.contribution.ts; `includeApplication` adds nothing since the port's application settings are the user's.
+fn workbench_migrations() -> Vec<Migration> {
+    vec![
+        move_unless_set("workbench.experimental.modernUIFrostedGlass", "workbench.modernUIFrostedGlass"),
+        move_unless_set("workbench.experimental.modernUIFrostedGlassOpacity", "workbench.modernUIFrostedGlassOpacity"),
+        move_unless_set("workbench.editor.experimental.newTabButton", "workbench.editor.newTabButton"),
+        migration("workbench.activityBar.visible", |value, _| {
+            let mut pairs = vec![pair("workbench.activityBar.visible", None)];
+            if *value == Value::from(false) {
+                pairs.push(pair("workbench.activityBar.location", Some(Value::from("hidden"))));
+            }
+            pairs
+        }),
+        migration("workbench.activityBar.location", |value, _| {
+            if *value == Value::from("side") { vec![pair("workbench.activityBar.location", Some(Value::from("default")))] } else { vec![] }
+        }),
+        migration("workbench.editor.doubleClickTabToToggleEditorGroupSizes", |value, _| match value {
+            Value::Bool(expand) => vec![pair("workbench.editor.doubleClickTabToToggleEditorGroupSizes", Some(Value::from(if *expand { "expand" } else { "off" })))],
+            _ => vec![],
+        }),
+        migration("workbench.editor.showTabs", |value, _| match value {
+            Value::Bool(multiple) => vec![pair("workbench.editor.showTabs", Some(Value::from(if *multiple { "multiple" } else { "single" })))],
+            _ => vec![],
+        }),
+        migration("workbench.editor.tabCloseButton", |value, _| match value.as_str() {
+            Some("left" | "right") => vec![pair("workbench.editor.tabActionLocation", Some(value.clone()))],
+            Some("off") => vec![pair("workbench.editor.tabActionCloseVisibility", Some(Value::from(false)))],
+            _ => vec![],
+        }),
+        migration("zenMode.hideTabs", |value, _| {
+            let mut pairs = vec![pair("zenMode.hideTabs", None)];
+            if *value == Value::from(true) {
+                pairs.push(pair("zenMode.showTabs", Some(Value::from("single"))));
+            }
+            pairs
+        }),
+        migration("workbench.experimental.floatingPanels", |value, read| {
+            let mut pairs = vec![pair("workbench.experimental.floatingPanels", None)];
+            if *value == Value::from(true) && read("workbench.experimental.modernUI").is_none() {
+                pairs.push(pair("workbench.experimental.modernUI", Some(Value::from(true))));
+            }
+            pairs
+        }),
+        migration("workbench.experimental.styleOverrides", |value, read| {
+            let mut pairs = vec![pair("workbench.experimental.styleOverrides", None)];
+            if value.as_array().is_some_and(|overrides| !overrides.is_empty()) && read("workbench.experimental.modernUI").is_none() {
+                pairs.push(pair("workbench.experimental.modernUI", Some(Value::from(true))));
+            }
+            pairs
+        }),
+    ]
+}
+
+/// `(legacySoundSettingsKey, legacyAnnouncementSettingsKey, settingsKey)` of accessibilitySignalService.ts, without the
+/// chat and voice signals of removed features.
+const LEGACY_SIGNAL_KEYS: &[(&str, Option<&str>, &str)] = &[
+    ("audioCues.lineHasError", Some("accessibility.alert.error"), "accessibility.signals.lineHasError"),
+    ("audioCues.lineHasWarning", Some("accessibility.alert.warning"), "accessibility.signals.lineHasWarning"),
+    ("audioCues.lineHasFoldedArea", Some("accessibility.alert.foldedArea"), "accessibility.signals.lineHasFoldedArea"),
+    ("audioCues.lineHasBreakpoint", Some("accessibility.alert.breakpoint"), "accessibility.signals.lineHasBreakpoint"),
+    ("audioCues.lineHasInlineSuggestion", None, "accessibility.signals.lineHasInlineSuggestion"),
+    ("audioCues.nextEditSuggestion", None, "accessibility.signals.nextEditSuggestion"),
+    ("audioCues.terminalQuickFix", Some("accessibility.alert.terminalQuickFix"), "accessibility.signals.terminalQuickFix"),
+    ("audioCues.onDebugBreak", Some("accessibility.alert.onDebugBreak"), "accessibility.signals.onDebugBreak"),
+    ("audioCues.noInlayHints", Some("accessibility.alert.noInlayHints"), "accessibility.signals.noInlayHints"),
+    ("audioCues.taskCompleted", Some("accessibility.alert.taskCompleted"), "accessibility.signals.taskCompleted"),
+    ("audioCues.taskFailed", Some("accessibility.alert.taskFailed"), "accessibility.signals.taskFailed"),
+    ("audioCues.terminalCommandFailed", Some("accessibility.alert.terminalCommandFailed"), "accessibility.signals.terminalCommandFailed"),
+    ("audioCues.terminalBell", Some("accessibility.alert.terminalBell"), "accessibility.signals.terminalBell"),
+    ("audioCues.notebookCellCompleted", Some("accessibility.alert.notebookCellCompleted"), "accessibility.signals.notebookCellCompleted"),
+    ("audioCues.notebookCellFailed", Some("accessibility.alert.notebookCellFailed"), "accessibility.signals.notebookCellFailed"),
+    ("audioCues.diffLineInserted", None, "accessibility.signals.diffLineInserted"),
+    ("audioCues.diffLineDeleted", None, "accessibility.signals.diffLineDeleted"),
+    ("audioCues.diffLineModified", None, "accessibility.signals.diffLineModified"),
+    ("audioCues.codeActionRequestTriggered", Some("accessibility.alert.codeActionRequestTriggered"), "accessibility.signals.codeActionTriggered"),
+    ("audioCues.codeActionApplied", None, "accessibility.signals.codeActionApplied"),
+    ("audioCues.chatResponsePending", Some("accessibility.alert.progress"), "accessibility.signals.progress"),
+    ("audioCues.clear", Some("accessibility.alert.clear"), "accessibility.signals.clear"),
+    ("audioCues.save", Some("accessibility.alert.save"), "accessibility.signals.save"),
+    ("audioCues.format", Some("accessibility.alert.format"), "accessibility.signals.format"),
+];
+
+/// accessibilityConfiguration.ts, without `accessibility.voice.autoSynthesize` (voice chat is removed).
+fn accessibility_migrations() -> Vec<Migration> {
+    let mut migrations = vec![
+        rename("audioCues.volume", "accessibility.signalOptions.volume"),
+        rename("audioCues.debouncePositionChanges", "accessibility.signalOptions.debouncePositionChanges"),
+        migration("accessibility.signalOptions", |_, read| {
+            let options = read("accessibility.signalOptions");
+            let option = |path: &[&str]| path.iter().try_fold(options.as_ref()?, |value, key| value.get(*key)).cloned();
+            let first_truthy = |values: Vec<Option<Value>>| values.into_iter().flatten().find(is_truthy);
+            let delays = |kind: &str| {
+                first_truthy(vec![read(&format!("accessibility.signalOptions.experimental.delays.{kind}")), option(&["experimental.delays", kind]), option(&["delays", kind])])
+            };
+            let volume = first_truthy(vec![read("accessibility.signalOptions.volume"), option(&["volume"]), read("accessibility.signals.sounds.volume"), read("audioCues.volume")]);
+            let debounce = first_truthy(vec![
+                read("accessibility.signalOptions.debouncePositionChanges"),
+                option(&["debouncePositionChanges"]),
+                read("accessibility.signals.debouncePositionChanges"),
+                read("audioCues.debouncePositionChanges"),
+            ]);
+            let mut pairs = Pairs::new();
+            let found = [
+                ("accessibility.signalOptions.volume", volume),
+                ("accessibility.signalOptions.experimental.delays.general", delays("general")),
+                ("accessibility.signalOptions.experimental.delays.errorAtPosition", delays("errorAtPosition")),
+                ("accessibility.signalOptions.experimental.delays.warningAtPosition", delays("warningAtPosition")),
+                ("accessibility.signalOptions.debouncePositionChanges", debounce),
+            ];
+            for (key, value) in found {
+                if value.is_some() {
+                    pairs.push(pair(key, value));
+                }
+            }
+            pairs.push(pair("accessibility.signalOptions", None));
+            pairs
+        }),
+        rename("accessibility.signals.sounds.volume", "accessibility.signalOptions.volume"),
+        rename("accessibility.signals.debouncePositionChanges", "accessibility.signalOptions.debouncePositionChanges"),
+        rename("accessibility.signals.chatResponsePending", "accessibility.signals.progress"),
+    ];
+    for &(sound_key, announcement_key, settings_key) in LEGACY_SIGNAL_KEYS {
+        migrations.push(migration(sound_key, move |sound, read| {
+            let announcement = announcement_key.and_then(|key| read(key)).filter(|value| !value.is_null()).map(|value| announcement_value(&value));
+            vec![pair(sound_key, None), pair(settings_key, Some(signal_value(Some(sound.clone()), announcement)))]
+        }));
+    }
+    for &(sound_key, announcement_key, settings_key) in LEGACY_SIGNAL_KEYS {
+        let Some(announcement_key) = announcement_key else { continue };
+        migrations.push(migration(announcement_key, move |announcement, read| {
+            let sound = [read(settings_key).and_then(|value| value.get("sound").cloned()), read(sound_key)].into_iter().flatten().find(is_truthy);
+            vec![pair(settings_key, Some(signal_value(sound, Some(announcement_value(announcement))))), pair(announcement_key, None), pair(sound_key, None)]
+        }));
+    }
+    migrations
+}
+
+/// A legacy announcement that is not a string: `auto` when truthy, else `off`.
+fn announcement_value(value: &Value) -> Value {
+    if value.is_string() { value.clone() } else { Value::from(if is_truthy(value) { "auto" } else { "off" }) }
+}
+
+/// `{ announcement, sound }` with an `undefined` member left out, as JSON.stringify does.
+fn signal_value(sound: Option<Value>, announcement: Option<Value>) -> Value {
+    let mut signal = Map::new();
+    if let Some(announcement) = announcement {
+        signal.insert("announcement".into(), announcement);
+    }
+    if let Some(sound) = sound {
+        signal.insert("sound".into(), sound);
+    }
+    Value::Object(signal)
+}
+
+/// terminalConfiguration.ts, debugSettingMigration.ts, extensions.contribution.ts, search.contribution.ts,
+/// testing/common/configuration.ts and gettingStarted.contribution.ts.
+fn contribution_migrations() -> Vec<Migration> {
+    vec![
+        migration("terminal.integrated.enableBell", |enable_bell, read| {
+            let announcement = read("accessibility.signals.terminalBell")
+                .and_then(|value| value.get("announcement").cloned())
+                .filter(|value| !value.is_null())
+                .or_else(|| read("accessibility.alert.terminalBell"))
+                .map(|value| announcement_value(&value));
+            let sound = Value::from(if is_truthy(enable_bell) { "on" } else { "off" });
+            vec![
+                pair("accessibility.signals.terminalBell", Some(signal_value(Some(sound), announcement))),
+                pair("terminal.integrated.enableBell", None),
+                pair("terminal.integrated.enableVisualBell", Some(enable_bell.clone())),
+            ]
+        }),
+        migration("debug.autoExpandLazyVariables", |value, _| match value {
+            Value::Bool(on) => vec![pair("debug.autoExpandLazyVariables", Some(Value::from(if *on { "on" } else { "off" })))],
+            _ => vec![],
+        }),
+        migration("extensions.autoUpdate", |value, _| {
+            if *value == Value::from("on") || *value == Value::from("off") {
+                return vec![];
+            }
+            let off = *value == Value::from(false) || *value == Value::from("onlySelectedExtensions");
+            vec![pair("extensions.autoUpdate", Some(Value::from(if off { "off" } else { "on" })))]
+        }),
+        rename("search.experimental.quickAccess.preserveInput", "search.quickAccess.preserveInput"),
+        migration("testing.openTesting", |value, _| vec![pair("testing.automaticallyOpenTestResults", Some(value.clone()))]),
+        migration("workbench.startupEditor", |value, _| {
+            if *value == Value::from("agentSessionsWelcomePage") { vec![pair("workbench.startupEditor", Some(Value::from("welcomePage")))] } else { vec![] }
+        }),
+    ]
+}
+
+type EditorMigration = Box<dyn Fn(&Value, &dyn Fn(&str) -> Option<Value>, &mut dyn FnMut(&str, Option<Value>))>;
+
+/// `EditorSettingMigration.items` of migrateOptions.ts, keys without `editor.`.
+fn editor_migrations() -> Vec<(&'static str, EditorMigration)> {
+    let simple: [(&str, Vec<(Value, Value)>); 17] = [
+        ("wordWrap", vec![(Value::from(true), Value::from("on")), (Value::from(false), Value::from("off"))]),
+        ("lineNumbers", vec![(Value::from(true), Value::from("on")), (Value::from(false), Value::from("off"))]),
+        ("cursorBlinking", vec![(Value::from("visible"), Value::from("solid"))]),
+        ("renderWhitespace", vec![(Value::from(true), Value::from("boundary")), (Value::from(false), Value::from("none"))]),
+        ("renderLineHighlight", vec![(Value::from(true), Value::from("line")), (Value::from(false), Value::from("none"))]),
+        ("acceptSuggestionOnEnter", vec![(Value::from(true), Value::from("on")), (Value::from(false), Value::from("off"))]),
+        ("tabCompletion", vec![(Value::from(false), Value::from("off")), (Value::from(true), Value::from("onlySnippets"))]),
+        ("hover", vec![(Value::from(true), Value::Object(vec![("enabled".to_string(), Value::from(true))].into_iter().collect())), (Value::from(false), Value::Object(vec![("enabled".to_string(), Value::from(false))].into_iter().collect()))]),
+        ("parameterHints", vec![(Value::from(true), Value::Object(vec![("enabled".to_string(), Value::from(true))].into_iter().collect())), (Value::from(false), Value::Object(vec![("enabled".to_string(), Value::from(false))].into_iter().collect()))]),
+        ("autoIndent", vec![(Value::from(false), Value::from("advanced")), (Value::from(true), Value::from("full"))]),
+        ("matchBrackets", vec![(Value::from(true), Value::from("always")), (Value::from(false), Value::from("never"))]),
+        ("renderFinalNewline", vec![(Value::from(true), Value::from("on")), (Value::from(false), Value::from("off"))]),
+        ("cursorSmoothCaretAnimation", vec![(Value::from(true), Value::from("on")), (Value::from(false), Value::from("off"))]),
+        ("occurrencesHighlight", vec![(Value::from(true), Value::from("singleFile")), (Value::from(false), Value::from("off"))]),
+        ("wordBasedSuggestions", vec![(Value::from(true), Value::from("matchingDocuments")), (Value::from(false), Value::from("off"))]),
+        ("defaultColorDecorators", vec![(Value::from(true), Value::from("auto")), (Value::from(false), Value::from("never"))]),
+        ("minimap.autohide", vec![(Value::from(true), Value::from("mouseover")), (Value::from(false), Value::from("none"))]),
+    ];
+    let mut items: Vec<(&'static str, EditorMigration)> = Vec::new();
+    for (key, values) in simple {
+        items.push((
+            key,
+            Box::new(move |value, _, write| {
+                if let Some((_, new_value)) = values.iter().find(|(old_value, _)| old_value == value) {
+                    write(key, Some(new_value.clone()));
+                }
+            }),
+        ));
+    }
+    items.push((
+        "autoClosingBrackets",
+        Box::new(|value, read, write| {
+            if *value == Value::from(false) {
+                write("autoClosingBrackets", Some(Value::from("never")));
+                if read("autoClosingQuotes").is_none() {
+                    write("autoClosingQuotes", Some(Value::from("never")));
+                }
+                if read("autoSurround").is_none() {
+                    write("autoSurround", Some(Value::from("never")));
+                }
+            }
+        }),
+    ));
+    for (old, new) in [("renderIndentGuides", "guides.indentation"), ("highlightActiveIndentGuide", "guides.highlightActiveIndentation")] {
+        items.push((
+            old,
+            Box::new(move |value, read, write| {
+                write(old, None);
+                if read(new).is_none() {
+                    write(new, Some(Value::from(is_truthy(value))));
+                }
+            }),
+        ));
+    }
+    items.push((
+        "suggest.filteredTypes",
+        Box::new(|value, read, write| {
+            let Value::Object(types) = value else { return };
+            for (kind, setting) in SUGGEST_FILTERED_TYPES {
+                if types.get(*kind) == Some(&Value::from(false)) && read(&format!("suggest.{setting}")).is_none() {
+                    write(&format!("suggest.{setting}"), Some(Value::from(false)));
+                }
+            }
+            write("suggest.filteredTypes", None);
+        }),
+    ));
+    items.push((
+        "quickSuggestions",
+        Box::new(|value, _, write| {
+            let Value::Bool(enabled) = value else { return };
+            let value = if *enabled { "on" } else { "off" };
+            write("quickSuggestions", Some(Value::Object(vec![("comments".to_string(), Value::from(value)), ("strings".to_string(), Value::from(value)), ("other".to_string(), Value::from(value))].into_iter().collect())));
+        }),
+    ));
+    // Each moves a boolean (or number) to a new key unless the new key is set; upstream's key for the edit context one
+    // carries `editor.` twice, so it reads `editor.editor.experimentalEditContextEnabled`.
+    let moves: [(&'static str, &'static str, fn(&Value) -> bool); 4] = [
+        ("experimental.stickyScroll.enabled", "stickyScroll.enabled", Value::is_boolean),
+        ("experimental.stickyScroll.maxLineCount", "stickyScroll.maxLineCount", Value::is_number),
+        ("editor.experimentalEditContextEnabled", "editor.editContext", Value::is_boolean),
+        ("codeActionWidget.includeNearbyQuickfixes", "codeActionWidget.includeNearbyQuickFixes", Value::is_boolean),
+    ];
+    for (old, new, applies) in moves {
+        items.push((
+            old,
+            Box::new(move |value, read, write| {
+                if !applies(value) {
+                    return;
+                }
+                write(old, None);
+                if read(new).is_none() {
+                    write(new, Some(value.clone()));
+                }
+            }),
+        ));
+    }
+    items.push((
+        "codeActionsOnSave",
+        Box::new(|value, _, write| {
+            let Value::Object(actions) = value else { return };
+            if !actions.values().any(Value::is_boolean) {
+                return;
+            }
+            let mut migrated = actions.clone();
+            for action in migrated.values_mut() {
+                if let Value::Bool(enabled) = action {
+                    *action = Value::from(if *enabled { "explicit" } else { "never" });
+                }
+            }
+            write("codeActionsOnSave", Some(Value::Object(migrated)));
+        }),
+    ));
+    items.push((
+        "lightbulb.enabled",
+        Box::new(|value, _, write| {
+            if let Value::Bool(enabled) = value {
+                write("lightbulb.enabled", if *enabled { None } else { Some(Value::from("off")) });
+            }
+        }),
+    ));
+    items.push((
+        "inlineSuggest.edits.codeShifting",
+        Box::new(|value, _, write| {
+            if let Value::Bool(enabled) = value {
+                write("inlineSuggest.edits.codeShifting", None);
+                write("inlineSuggest.edits.allowCodeShifting", Some(Value::from(if *enabled { "always" } else { "never" })));
+            }
+        }),
+    ));
+    items.push((
+        "hover.enabled",
+        Box::new(|value, _, write| {
+            if let Value::Bool(enabled) = value {
+                write("hover.enabled", Some(Value::from(if *enabled { "on" } else { "off" })));
+            }
+        }),
+    ));
+    items
+}
+
+const SUGGEST_FILTERED_TYPES: &[(&str, &str)] = &[
+    ("method", "showMethods"),
+    ("function", "showFunctions"),
+    ("constructor", "showConstructors"),
+    ("deprecated", "showDeprecated"),
+    ("field", "showFields"),
+    ("variable", "showVariables"),
+    ("class", "showClasses"),
+    ("struct", "showStructs"),
+    ("interface", "showInterfaces"),
+    ("module", "showModules"),
+    ("property", "showProperties"),
+    ("event", "showEvents"),
+    ("operator", "showOperators"),
+    ("unit", "showUnits"),
+    ("value", "showValues"),
+    ("constant", "showConstants"),
+    ("enum", "showEnums"),
+    ("enumMember", "showEnumMembers"),
+    ("keyword", "showKeywords"),
+    ("text", "showWords"),
+    ("color", "showColors"),
+    ("file", "showFiles"),
+    ("reference", "showReferences"),
+    ("folder", "showFolders"),
+    ("typeParameter", "showTypeParameters"),
+    ("snippet", "showSnippets"),
+];
+
+/// JavaScript's `!!value`.
+fn is_truthy(value: &Value) -> bool {
+    match value {
+        Value::Null => false,
+        Value::Bool(value) => *value,
+        Value::Number(number) => number.as_f64().is_some_and(|number| number != 0.0 && !number.is_nan()),
+        Value::String(text) => !text.is_empty(),
+        Value::Array(_) | Value::Object(_) => true,
+    }
+}

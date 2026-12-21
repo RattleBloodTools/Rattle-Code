@@ -1,0 +1,43 @@
+use super::*;
+use crate::config_variables::js_number;
+use crate::document_editor::Editor;
+use crate::editor_coords::{Position, Selection};
+
+pub fn run() {
+    numbers_step_their_last_digit_and_value_sets_wrap();
+    a_caret_replaces_its_word_and_a_selection_its_text();
+}
+
+pub fn numbers_step_their_last_digit_and_value_sets_wrap() {
+    assert_eq!(next_value("1", true).as_deref(), Some("2"));
+    assert_eq!(next_value("1", false).as_deref(), Some("0"));
+    assert_eq!(next_value("0", false), None);
+    assert_eq!(next_value("1.5", true).as_deref(), Some("2.5"));
+    assert_eq!(next_value("0.1", false).as_deref(), Some("-0.9"));
+    assert_eq!(next_value("-1.25", true).as_deref(), Some("-0.25"));
+    assert_eq!(next_value("9", true).as_deref(), Some("10"));
+    assert_eq!(next_value("0x10", true), None);
+    assert_eq!(next_value("true", true).as_deref(), Some("false"));
+    assert_eq!(next_value("false", true).as_deref(), Some("true"));
+    assert_eq!(next_value("Private", false).as_deref(), Some("WriteOnly"));
+    assert_eq!(next_value("protected", true).as_deref(), Some("private"));
+    assert_eq!(next_value("maybe", true), None);
+    assert_eq!(js_number(1e21), "1e+21");
+    assert_eq!(js_number(1.5e-7), "1.5e-7");
+}
+
+fn replace(text: &str, anchor: usize, head: usize, up: bool) -> (String, Selection) {
+    let mut model = Editor::new(text, "\n", 1 << 20).unwrap();
+    model.set_selections(vec![Selection { anchor: Position::new(0, anchor), head: Position::new(0, head) }]);
+    model.in_place_replace(up);
+    (model.document().lines[0].clone(), model.selections[0])
+}
+
+pub fn a_caret_replaces_its_word_and_a_selection_its_text() {
+    let range = |anchor, head| Selection { anchor: Position::new(0, anchor), head: Position::new(0, head) };
+    assert_eq!(replace("x = true;", 5, 5, true), ("x = false;".into(), range(4, 9)));
+    assert_eq!(replace("x = 41;", 4, 4, true), ("x = 51;".into(), range(4, 4)));
+    assert_eq!(replace("x = 41;", 4, 6, true), ("x = 42;".into(), range(4, 6)));
+    assert_eq!(replace("x = 1.5;", 4, 7, false), ("x = 0.5;".into(), range(4, 7)));
+    assert_eq!(replace("x = y;", 4, 4, true), ("x = y;".into(), range(4, 4)));
+}

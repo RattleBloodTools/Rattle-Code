@@ -1,0 +1,303 @@
+
+    use super::*;
+    use crate::json_value::{Map, Number, Value};
+    use SyntaxKind::*;
+
+    fn assert_kinds(text: &str, kinds: &[SyntaxKind]) {
+        let mut scanner = Scanner::new(text, false);
+        let mut actual = Vec::new();
+        loop {
+            let kind = scanner.scan();
+            if kind == Eof {
+                break;
+            }
+            actual.push(kind);
+        }
+        assert_eq!(actual, kinds, "{text:?}");
+    }
+
+    fn assert_scan_error(text: &str, kind: SyntaxKind, error: ScanError) {
+        let mut scanner = Scanner::new(text, false);
+        scanner.scan();
+        assert_eq!((scanner.token(), scanner.token_error()), (kind, error));
+    }
+
+    fn options(allow_trailing_comma: bool, disallow_comments: bool) -> ParseOptions {
+        ParseOptions { allow_trailing_comma, disallow_comments, ..ParseOptions::default() }
+    }
+
+    fn assert_valid(input: &str, expected: Value, options: ParseOptions) {
+        let mut errors = Vec::new();
+        let actual = parse(input, &mut errors, options);
+        assert_eq!(errors, [], "{input:?}");
+        assert_eq!(actual, Some(expected), "{input:?}");
+    }
+
+    fn assert_invalid(input: &str, expected: Value, options: ParseOptions) {
+        let mut errors = Vec::new();
+        let actual = parse(input, &mut errors, options);
+        assert!(!errors.is_empty(), "{input:?}");
+        assert_eq!(actual, Some(expected), "{input:?}");
+    }
+
+    /// The tree as upstream's `Node` objects, checking each child's parent on the way.
+    fn node_json(tree: &Tree, index: usize) -> Value {
+        let node = tree.node(index);
+        let kind = match node.kind {
+            NodeType::Object => "object",
+            NodeType::Array => "array",
+            NodeType::Property => "property",
+            NodeType::String => "string",
+            NodeType::Number => "number",
+            NodeType::Boolean => "boolean",
+            NodeType::Null => "null",
+        };
+        let mut json = Map::new();
+        json.insert("type".to_owned(), Value::String(kind.to_owned()));
+        json.insert("offset".to_owned(), Value::Number(Number::Unsigned(node.offset as u64)));
+        json.insert("length".to_owned(), Value::Number(Number::Unsigned(node.length as u64)));
+        if let Some(colon) = node.colon_offset {
+            json.insert("colonOffset".to_owned(), Value::Number(Number::Unsigned(colon as u64)));
+        }
+        match node.kind {
+            NodeType::Object | NodeType::Array | NodeType::Property => {
+                for &child in &node.children {
+                    assert_eq!(tree.node(child).parent, Some(index));
+                }
+                json.insert("children".to_owned(), Value::Array(node.children.iter().map(|&child| node_json(tree, child)).collect()));
+            }
+            _ => { json.insert("value".to_owned(), node.value.clone()); },
+        }
+        Value::Object(json)
+    }
+
+    fn assert_tree(input: &str, expected: Value, expected_errors: &[ParseErrorCode], options: ParseOptions) {
+        let mut errors = Vec::new();
+        let tree = parse_tree(input, &mut errors, options);
+        assert_eq!(errors.iter().map(|error| error.error).collect::<Vec<_>>(), expected_errors);
+        assert_eq!(node_json(&tree, tree.root.unwrap()), expected);
+    }
+
+    
+    fn tokens() {
+        assert_kinds("{", &[OpenBraceToken]);
+        assert_kinds("}", &[CloseBraceToken]);
+        assert_kinds("[", &[OpenBracketToken]);
+        assert_kinds("]", &[CloseBracketToken]);
+        assert_kinds(":", &[ColonToken]);
+        assert_kinds(",", &[CommaToken]);
+    }
+
+    
+    fn comments() {
+        assert_kinds("// this is a comment", &[LineCommentTrivia]);
+        assert_kinds("// this is a comment\n", &[LineCommentTrivia, LineBreakTrivia]);
+        assert_kinds("/* this is a comment*/", &[BlockCommentTrivia]);
+        assert_kinds("/* this is a \r\ncomment*/", &[BlockCommentTrivia]);
+        assert_kinds("/* this is a \ncomment*/", &[BlockCommentTrivia]);
+        assert_kinds("/* this is a", &[BlockCommentTrivia]);
+        assert_kinds("/* this is a \ncomment", &[BlockCommentTrivia]);
+        assert_kinds("/ ttt", &[Unknown, Trivia, Unknown]);
+    }
+
+    
+    fn strings() {
+        for text in ["\"test\"", "\"\\\"\"", "\"\\/\"", "\"\\b\"", "\"\\f\"", "\"\\n\"", "\"\\r\"", "\"\\t\"", "\"\\v\"", "\"\u{88ff}\"", "\"\u{200b}\u{2028}\"", "\"test"] {
+            assert_kinds(text, &[StringLiteral]);
+        }
+        assert_kinds("\"test\n\"", &[StringLiteral, LineBreakTrivia, StringLiteral]);
+        assert_scan_error("\"\t\"", StringLiteral, ScanError::InvalidCharacter);
+        assert_scan_error("\"\t \"", StringLiteral, ScanError::InvalidCharacter);
+    }
+
+    
+    fn numbers() {
+        for text in ["0", "0.1", "-0.1", "-1", "1", "123456789", "10", "90", "90E+123", "90e+123", "90e-123", "90E-123", "90E123", "90e123"] {
+            assert_kinds(text, &[NumericLiteral]);
+        }
+        assert_kinds("01", &[NumericLiteral, NumericLiteral]);
+        assert_kinds("-01", &[NumericLiteral, NumericLiteral]);
+        assert_kinds("-", &[Unknown]);
+        assert_kinds(".0", &[Unknown]);
+    }
+
+    
+    fn keywords() {
+        assert_kinds("true", &[TrueKeyword]);
+        assert_kinds("false", &[FalseKeyword]);
+        assert_kinds("null", &[NullKeyword]);
+        assert_kinds("true false null", &[TrueKeyword, Trivia, FalseKeyword, Trivia, NullKeyword]);
+        assert_kinds("nulllll", &[Unknown]);
+        assert_kinds("True", &[Unknown]);
+        assert_kinds("foo-bar", &[Unknown]);
+        assert_kinds("foo bar", &[Unknown, Trivia, Unknown]);
+    }
+
+    
+    fn trivia() {
+        assert_kinds(" ", &[Trivia]);
+        assert_kinds("  \t  ", &[Trivia]);
+        assert_kinds("  \t  \n  \t  ", &[Trivia, LineBreakTrivia, Trivia]);
+        assert_kinds("\r\n", &[LineBreakTrivia]);
+        assert_kinds("\r", &[LineBreakTrivia]);
+        assert_kinds("\n", &[LineBreakTrivia]);
+        assert_kinds("\n\r", &[LineBreakTrivia, LineBreakTrivia]);
+        assert_kinds("\n   \n", &[LineBreakTrivia, Trivia, LineBreakTrivia]);
+    }
+
+    
+    fn parse_literals() {
+        let default = ParseOptions::default();
+        assert_valid("true", Value::Bool(true), default);
+        assert_valid("false", Value::Bool(false), default);
+        assert_valid("null", Value::Null, default);
+        assert_valid("\"foo\"", Value::String("foo".to_owned()), default);
+        assert_valid(r#""\"-\\-\/-\b-\f-\n-\r-\t""#, Value::String("\"-\\-/-\u{8}-\u{c}-\n-\r-\t".to_owned()), default);
+        assert_valid(r#""\u00DC""#, Value::String("Ü".to_owned()), default);
+        assert_valid("9", Value::Number(Number::Unsigned(9)), default);
+        assert_valid("-9", Value::Number(Number::Negative(-9)), default);
+        assert_valid("0.129", Value::Number(Number::Float(0.129)), default);
+        assert_valid("23e3", Value::Number(Number::Float(23000.0)), default);
+        assert_valid("1.2E+3", Value::Number(Number::Float(1200.0)), default);
+        assert_valid("1.2E-3", Value::Number(Number::Float(0.0012)), default);
+        assert_valid("1.2E-3 // comment", Value::Number(Number::Float(0.0012)), default);
+    }
+
+    
+    fn parse_objects() {
+        let default = ParseOptions::default();
+        assert_valid("{}", Value::Object(Map::new()), default);
+        assert_valid(r#"{ "foo": true }"#, Value::Object([("foo".to_owned(),Value::Bool(true))].into_iter().collect()), default);
+        assert_valid(r#"{ "bar": 8, "xoo": "foo" }"#, Value::Object([("bar".to_owned(),Value::Number(Number::Unsigned(8))),("xoo".to_owned(),Value::String("foo".to_owned()))].into_iter().collect()), default);
+        assert_valid(r#"{ "hello": [], "world": {} }"#, Value::Object([("hello".to_owned(),Value::Array(vec![])),("world".to_owned(),Value::Object(Map::new()))].into_iter().collect()), default);
+        assert_valid(r#"{ "a": false, "b": true, "c": [ 7.4 ] }"#, Value::Object([("a".to_owned(),Value::Bool(false)),("b".to_owned(),Value::Bool(true)),("c".to_owned(),Value::Array(vec![Value::Number(Number::Float(7.4))]))].into_iter().collect()), default);
+        assert_valid(
+            r#"{ "lineComment": "//", "blockComment": ["/*", "*/"], "brackets": [ ["{", "}"], ["[", "]"], ["(", ")"] ] }"#,
+            Value::Object([("lineComment".to_owned(),Value::String("//".to_owned())),("blockComment".to_owned(),Value::Array(vec![Value::String("/*".to_owned()),Value::String("*/".to_owned())])),("brackets".to_owned(),Value::Array(vec![Value::Array(vec![Value::String("{".to_owned()),Value::String("}".to_owned())]),Value::Array(vec![Value::String("[".to_owned()),Value::String("]".to_owned())]),Value::Array(vec![Value::String("(".to_owned()),Value::String(")".to_owned())])]))].into_iter().collect()),
+            default,
+        );
+        assert_valid(r#"{ "hello": { "again": { "inside": 5 }, "world": 1 }}"#, Value::Object([("hello".to_owned(),Value::Object([("again".to_owned(),Value::Object([("inside".to_owned(),Value::Number(Number::Unsigned(5)))].into_iter().collect())),("world".to_owned(),Value::Number(Number::Unsigned(1)))].into_iter().collect()))].into_iter().collect()), default);
+        assert_valid(r#"{ "foo": /*hello*/true }"#, Value::Object([("foo".to_owned(),Value::Bool(true))].into_iter().collect()), default);
+        assert_valid(r#"{ "__proto__": { "polluted": true } }"#, Value::Object([("__proto__".to_owned(),Value::Object([("polluted".to_owned(),Value::Bool(true))].into_iter().collect()))].into_iter().collect()), default);
+    }
+
+    
+    fn parse_arrays() {
+        let default = ParseOptions::default();
+        assert_valid("[]", Value::Array(vec![]), default);
+        assert_valid("[ [],  [ [] ]]", Value::Array(vec![Value::Array(vec![]),Value::Array(vec![Value::Array(vec![])])]), default);
+        assert_valid("[ 1, 2, 3 ]", Value::Array(vec![Value::Number(Number::Unsigned(1)),Value::Number(Number::Unsigned(2)),Value::Number(Number::Unsigned(3))]), default);
+        assert_valid(r#"[ { "a": null } ]"#, Value::Array(vec![Value::Object([("a".to_owned(),Value::Null)].into_iter().collect())]), default);
+    }
+
+    
+    fn parse_objects_with_errors() {
+        let default = ParseOptions::default();
+        assert_invalid("{,}", Value::Object(Map::new()), default);
+        assert_invalid(r#"{ "foo": true, }"#, Value::Object([("foo".to_owned(),Value::Bool(true))].into_iter().collect()), options(false, false));
+        assert_invalid(r#"{ "bar": 8 "xoo": "foo" }"#, Value::Object([("bar".to_owned(),Value::Number(Number::Unsigned(8))),("xoo".to_owned(),Value::String("foo".to_owned()))].into_iter().collect()), default);
+        assert_invalid(r#"{ ,"bar": 8 }"#, Value::Object([("bar".to_owned(),Value::Number(Number::Unsigned(8)))].into_iter().collect()), default);
+        assert_invalid(r#"{ ,"bar": 8, "foo" }"#, Value::Object([("bar".to_owned(),Value::Number(Number::Unsigned(8)))].into_iter().collect()), default);
+        assert_invalid(r#"{ "bar": 8, "foo": }"#, Value::Object([("bar".to_owned(),Value::Number(Number::Unsigned(8)))].into_iter().collect()), default);
+        assert_invalid(r#"{ 8, "foo": 9 }"#, Value::Object([("foo".to_owned(),Value::Number(Number::Unsigned(9)))].into_iter().collect()), default);
+    }
+
+    
+    fn parse_arrays_with_errors() {
+        let default = ParseOptions::default();
+        assert_invalid("[,]", Value::Array(vec![]), default);
+        assert_invalid("[ 1, 2, ]", Value::Array(vec![Value::Number(Number::Unsigned(1)),Value::Number(Number::Unsigned(2))]), options(false, false));
+        assert_invalid("[ 1 2, 3 ]", Value::Array(vec![Value::Number(Number::Unsigned(1)),Value::Number(Number::Unsigned(2)),Value::Number(Number::Unsigned(3))]), default);
+        assert_invalid("[ ,1, 2, 3 ]", Value::Array(vec![Value::Number(Number::Unsigned(1)),Value::Number(Number::Unsigned(2)),Value::Number(Number::Unsigned(3))]), default);
+        assert_invalid("[ ,1, 2, 3, ]", Value::Array(vec![Value::Number(Number::Unsigned(1)),Value::Number(Number::Unsigned(2)),Value::Number(Number::Unsigned(3))]), options(false, false));
+    }
+
+    
+    fn parse_disallow_comments() {
+        let no_comments = options(true, true);
+        assert_valid(r#"[ 1, 2, null, "foo" ]"#, Value::Array(vec![Value::Number(Number::Unsigned(1)),Value::Number(Number::Unsigned(2)),Value::Null,Value::String("foo".to_owned())]), no_comments);
+        assert_valid(r#"{ "hello": [], "world": {} }"#, Value::Object([("hello".to_owned(),Value::Array(vec![])),("world".to_owned(),Value::Object(Map::new()))].into_iter().collect()), no_comments);
+        assert_invalid(r#"{ "foo": /*comment*/ true }"#, Value::Object([("foo".to_owned(),Value::Bool(true))].into_iter().collect()), no_comments);
+    }
+
+    
+    fn parse_trailing_comma() {
+        let allow = options(true, false);
+        assert_valid(r#"{ "hello": [], }"#, Value::Object([("hello".to_owned(),Value::Array(vec![]))].into_iter().collect()), ParseOptions::default());
+        assert_valid(r#"{ "hello": [], }"#, Value::Object([("hello".to_owned(),Value::Array(vec![]))].into_iter().collect()), allow);
+        assert_valid(r#"{ "hello": [] }"#, Value::Object([("hello".to_owned(),Value::Array(vec![]))].into_iter().collect()), allow);
+        assert_valid(r#"{ "hello": [], "world": {}, }"#, Value::Object([("hello".to_owned(),Value::Array(vec![])),("world".to_owned(),Value::Object(Map::new()))].into_iter().collect()), allow);
+        assert_valid(r#"{ "hello": [], "world": {} }"#, Value::Object([("hello".to_owned(),Value::Array(vec![])),("world".to_owned(),Value::Object(Map::new()))].into_iter().collect()), allow);
+        assert_valid(r#"{ "hello": [1,] }"#, Value::Object([("hello".to_owned(),Value::Array(vec![Value::Number(Number::Unsigned(1))]))].into_iter().collect()), allow);
+        let disallow = options(false, false);
+        assert_invalid(r#"{ "hello": [], }"#, Value::Object([("hello".to_owned(),Value::Array(vec![]))].into_iter().collect()), disallow);
+        assert_invalid(r#"{ "hello": [], "world": {}, }"#, Value::Object([("hello".to_owned(),Value::Array(vec![])),("world".to_owned(),Value::Object(Map::new()))].into_iter().collect()), disallow);
+    }
+
+    
+    fn tree_literals() {
+        let default = ParseOptions::default();
+        assert_tree("true", Value::Object([("type".to_owned(),Value::String("boolean".to_owned())),("offset".to_owned(),Value::Number(Number::Unsigned(0))),("length".to_owned(),Value::Number(Number::Unsigned(4))),("value".to_owned(),Value::Bool(true))].into_iter().collect()), &[], default);
+        assert_tree("false", Value::Object([("type".to_owned(),Value::String("boolean".to_owned())),("offset".to_owned(),Value::Number(Number::Unsigned(0))),("length".to_owned(),Value::Number(Number::Unsigned(5))),("value".to_owned(),Value::Bool(false))].into_iter().collect()), &[], default);
+        assert_tree("null", Value::Object([("type".to_owned(),Value::String("null".to_owned())),("offset".to_owned(),Value::Number(Number::Unsigned(0))),("length".to_owned(),Value::Number(Number::Unsigned(4))),("value".to_owned(),Value::Null)].into_iter().collect()), &[], default);
+        assert_tree("23", Value::Object([("type".to_owned(),Value::String("number".to_owned())),("offset".to_owned(),Value::Number(Number::Unsigned(0))),("length".to_owned(),Value::Number(Number::Unsigned(2))),("value".to_owned(),Value::Number(Number::Unsigned(23)))].into_iter().collect()), &[], default);
+        assert_tree("-1.93e-19", Value::Object([("type".to_owned(),Value::String("number".to_owned())),("offset".to_owned(),Value::Number(Number::Unsigned(0))),("length".to_owned(),Value::Number(Number::Unsigned(9))),("value".to_owned(),Value::Number(Number::Float(-1.93e-19)))].into_iter().collect()), &[], default);
+        assert_tree("\"hello\"", Value::Object([("type".to_owned(),Value::String("string".to_owned())),("offset".to_owned(),Value::Number(Number::Unsigned(0))),("length".to_owned(),Value::Number(Number::Unsigned(7))),("value".to_owned(),Value::String("hello".to_owned()))].into_iter().collect()), &[], default);
+    }
+
+    
+    fn tree_arrays() {
+        let default = ParseOptions::default();
+        assert_tree("[]", Value::Object([("type".to_owned(),Value::String("array".to_owned())),("offset".to_owned(),Value::Number(Number::Unsigned(0))),("length".to_owned(),Value::Number(Number::Unsigned(2))),("children".to_owned(),Value::Array(vec![]))].into_iter().collect()), &[], default);
+        assert_tree("[ 1 ]", Value::Object([("type".to_owned(),Value::String("array".to_owned())),("offset".to_owned(),Value::Number(Number::Unsigned(0))),("length".to_owned(),Value::Number(Number::Unsigned(5))),("children".to_owned(),Value::Array(vec![Value::Object([("type".to_owned(),Value::String("number".to_owned())),("offset".to_owned(),Value::Number(Number::Unsigned(2))),("length".to_owned(),Value::Number(Number::Unsigned(1))),("value".to_owned(),Value::Number(Number::Unsigned(1)))].into_iter().collect())]))].into_iter().collect()), &[], default);
+        assert_tree(
+            "[ 1,\"x\"]",
+            Value::Object([("type".to_owned(),Value::String("array".to_owned())),("offset".to_owned(),Value::Number(Number::Unsigned(0))),("length".to_owned(),Value::Number(Number::Unsigned(8))),("children".to_owned(),Value::Array(vec![Value::Object([("type".to_owned(),Value::String("number".to_owned())),("offset".to_owned(),Value::Number(Number::Unsigned(2))),("length".to_owned(),Value::Number(Number::Unsigned(1))),("value".to_owned(),Value::Number(Number::Unsigned(1)))].into_iter().collect()),Value::Object([("type".to_owned(),Value::String("string".to_owned())),("offset".to_owned(),Value::Number(Number::Unsigned(4))),("length".to_owned(),Value::Number(Number::Unsigned(3))),("value".to_owned(),Value::String("x".to_owned()))].into_iter().collect())]))].into_iter().collect()),
+            &[],
+            default,
+        );
+        assert_tree("[[]]", Value::Object([("type".to_owned(),Value::String("array".to_owned())),("offset".to_owned(),Value::Number(Number::Unsigned(0))),("length".to_owned(),Value::Number(Number::Unsigned(4))),("children".to_owned(),Value::Array(vec![Value::Object([("type".to_owned(),Value::String("array".to_owned())),("offset".to_owned(),Value::Number(Number::Unsigned(1))),("length".to_owned(),Value::Number(Number::Unsigned(2))),("children".to_owned(),Value::Array(vec![]))].into_iter().collect())]))].into_iter().collect()), &[], default);
+    }
+
+    
+    fn tree_objects() {
+        let default = ParseOptions::default();
+        assert_tree("{ }", Value::Object([("type".to_owned(),Value::String("object".to_owned())),("offset".to_owned(),Value::Number(Number::Unsigned(0))),("length".to_owned(),Value::Number(Number::Unsigned(3))),("children".to_owned(),Value::Array(vec![]))].into_iter().collect()), &[], default);
+        assert_tree(
+            r#"{ "val": 1 }"#,
+            Value::Object([("type".to_owned(),Value::String("object".to_owned())),("offset".to_owned(),Value::Number(Number::Unsigned(0))),("length".to_owned(),Value::Number(Number::Unsigned(12))),("children".to_owned(),Value::Array(vec![Value::Object([("type".to_owned(),Value::String("property".to_owned())),("offset".to_owned(),Value::Number(Number::Unsigned(2))),("length".to_owned(),Value::Number(Number::Unsigned(8))),("colonOffset".to_owned(),Value::Number(Number::Unsigned(7))),("children".to_owned(),Value::Array(vec![Value::Object([("type".to_owned(),Value::String("string".to_owned())),("offset".to_owned(),Value::Number(Number::Unsigned(2))),("length".to_owned(),Value::Number(Number::Unsigned(5))),("value".to_owned(),Value::String("val".to_owned()))].into_iter().collect()),Value::Object([("type".to_owned(),Value::String("number".to_owned())),("offset".to_owned(),Value::Number(Number::Unsigned(9))),("length".to_owned(),Value::Number(Number::Unsigned(1))),("value".to_owned(),Value::Number(Number::Unsigned(1)))].into_iter().collect())]))].into_iter().collect())]))].into_iter().collect()),
+            &[],
+            default,
+        );
+        assert_tree(
+            r#"{"id": "$", "v": [ null, null] }"#,
+            Value::Object([("type".to_owned(),Value::String("object".to_owned())),("offset".to_owned(),Value::Number(Number::Unsigned(0))),("length".to_owned(),Value::Number(Number::Unsigned(32))),("children".to_owned(),Value::Array(vec![Value::Object([("type".to_owned(),Value::String("property".to_owned())),("offset".to_owned(),Value::Number(Number::Unsigned(1))),("length".to_owned(),Value::Number(Number::Unsigned(9))),("colonOffset".to_owned(),Value::Number(Number::Unsigned(5))),("children".to_owned(),Value::Array(vec![Value::Object([("type".to_owned(),Value::String("string".to_owned())),("offset".to_owned(),Value::Number(Number::Unsigned(1))),("length".to_owned(),Value::Number(Number::Unsigned(4))),("value".to_owned(),Value::String("id".to_owned()))].into_iter().collect()),Value::Object([("type".to_owned(),Value::String("string".to_owned())),("offset".to_owned(),Value::Number(Number::Unsigned(7))),("length".to_owned(),Value::Number(Number::Unsigned(3))),("value".to_owned(),Value::String("$".to_owned()))].into_iter().collect())]))].into_iter().collect()),Value::Object([("type".to_owned(),Value::String("property".to_owned())),("offset".to_owned(),Value::Number(Number::Unsigned(12))),("length".to_owned(),Value::Number(Number::Unsigned(18))),("colonOffset".to_owned(),Value::Number(Number::Unsigned(15))),("children".to_owned(),Value::Array(vec![Value::Object([("type".to_owned(),Value::String("string".to_owned())),("offset".to_owned(),Value::Number(Number::Unsigned(12))),("length".to_owned(),Value::Number(Number::Unsigned(3))),("value".to_owned(),Value::String("v".to_owned()))].into_iter().collect()),Value::Object([("type".to_owned(),Value::String("array".to_owned())),("offset".to_owned(),Value::Number(Number::Unsigned(17))),("length".to_owned(),Value::Number(Number::Unsigned(13))),("children".to_owned(),Value::Array(vec![Value::Object([("type".to_owned(),Value::String("null".to_owned())),("offset".to_owned(),Value::Number(Number::Unsigned(19))),("length".to_owned(),Value::Number(Number::Unsigned(4))),("value".to_owned(),Value::Null)].into_iter().collect()),Value::Object([("type".to_owned(),Value::String("null".to_owned())),("offset".to_owned(),Value::Number(Number::Unsigned(25))),("length".to_owned(),Value::Number(Number::Unsigned(4))),("value".to_owned(),Value::Null)].into_iter().collect())]))].into_iter().collect())]))].into_iter().collect())]))].into_iter().collect()),
+            &[],
+            default,
+        );
+        assert_tree(
+            r#"{  "id": { "foo": { } } , }"#,
+            Value::Object([("type".to_owned(),Value::String("object".to_owned())),("offset".to_owned(),Value::Number(Number::Unsigned(0))),("length".to_owned(),Value::Number(Number::Unsigned(27))),("children".to_owned(),Value::Array(vec![Value::Object([("type".to_owned(),Value::String("property".to_owned())),("offset".to_owned(),Value::Number(Number::Unsigned(3))),("length".to_owned(),Value::Number(Number::Unsigned(20))),("colonOffset".to_owned(),Value::Number(Number::Unsigned(7))),("children".to_owned(),Value::Array(vec![Value::Object([("type".to_owned(),Value::String("string".to_owned())),("offset".to_owned(),Value::Number(Number::Unsigned(3))),("length".to_owned(),Value::Number(Number::Unsigned(4))),("value".to_owned(),Value::String("id".to_owned()))].into_iter().collect()),Value::Object([("type".to_owned(),Value::String("object".to_owned())),("offset".to_owned(),Value::Number(Number::Unsigned(9))),("length".to_owned(),Value::Number(Number::Unsigned(14))),("children".to_owned(),Value::Array(vec![Value::Object([("type".to_owned(),Value::String("property".to_owned())),("offset".to_owned(),Value::Number(Number::Unsigned(11))),("length".to_owned(),Value::Number(Number::Unsigned(10))),("colonOffset".to_owned(),Value::Number(Number::Unsigned(16))),("children".to_owned(),Value::Array(vec![Value::Object([("type".to_owned(),Value::String("string".to_owned())),("offset".to_owned(),Value::Number(Number::Unsigned(11))),("length".to_owned(),Value::Number(Number::Unsigned(5))),("value".to_owned(),Value::String("foo".to_owned()))].into_iter().collect()),Value::Object([("type".to_owned(),Value::String("object".to_owned())),("offset".to_owned(),Value::Number(Number::Unsigned(18))),("length".to_owned(),Value::Number(Number::Unsigned(3))),("children".to_owned(),Value::Array(vec![]))].into_iter().collect())]))].into_iter().collect())]))].into_iter().collect())]))].into_iter().collect())]))].into_iter().collect()),
+            &[ParseErrorCode::PropertyNameExpected, ParseErrorCode::ValueExpected],
+            options(false, false),
+        );
+    }
+
+pub fn run(){
+tokens();
+comments();
+strings();
+numbers();
+keywords();
+trivia();
+parse_literals();
+parse_objects();
+parse_arrays();
+parse_objects_with_errors();
+parse_arrays_with_errors();
+parse_disallow_comments();
+parse_trailing_comma();
+tree_literals();
+tree_arrays();
+tree_objects();
+}

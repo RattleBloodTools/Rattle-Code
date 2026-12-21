@@ -1,0 +1,9 @@
+use super::*;
+pub fn run(){
+    assert_eq!(PROXY_NAMES.len(),172);
+    assert_eq!(PROXY_NAMES[0],"MainThreadAuthentication");
+    for (i, name) in PROXY_NAMES.iter().enumerate() {
+        assert!(!name.is_empty());
+        assert!(!PROXY_NAMES[..i].contains(name));
+    }
+}

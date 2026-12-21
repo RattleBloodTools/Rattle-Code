@@ -1,0 +1,293 @@
+use super::*;
+    fn glyph_at(x: f32, index: usize) -> ShapedGlyph {
+        ShapedGlyph {
+            id: GlyphId(0),
+            position: point(px(x), px(0.)),
+            index,
+            is_emoji: false,
+        }
+    }
+
+    
+    fn split_preserves_glyph_order_across_run_joins() {
+        for indices in [
+            [1, 1, 1, 1],
+            [0, 0, 2, 3],
+            [3, 1, 1, 0],
+            [1, 3, 0, 2],
+            [0, 2, 1, 0],
+        ] {
+            let source: Vec<_> = indices
+                .iter()
+                .enumerate()
+                .map(|(x, &index)| glyph_at(x as f32, index))
+                .collect();
+            for join in 0..=source.len() {
+                let mut glyphs = ShapedGlyphs::from_vec(source[..join].to_vec());
+                let mut suffix = source[join..].iter().cloned().collect();
+                glyphs.append(&mut suffix);
+                assert_eq!(glyphs.order, ShapedGlyphs::from_vec(source.clone()).order);
+                assert_eq!(suffix.order, GlyphIndexOrder::Constant);
+                for split in 0..=4 {
+                    let (left, right) = glyphs.split_at_index(split, px(10.));
+                    for (half, is_right) in [(left, false), (right, true)] {
+                        assert_eq!(half.order, ShapedGlyphs::from_vec(half.to_vec()).order);
+                        let actual = half.iter().map(|g| (g.index, g.position.x));
+                        let expected = source
+                            .iter()
+                            .filter(|g| (g.index >= split) == is_right)
+                            .map(|g| {
+                                if is_right {
+                                    (g.index - split, g.position.x - px(10.))
+                                } else {
+                                    (g.index, g.position.x)
+                                }
+                            });
+                        assert!(
+                            actual.eq(expected),
+                            "indices={indices:?}, join={join}, split={split}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    fn make_layout(glyphs: Vec<ShapedGlyph>) -> LineLayout {
+        LineLayout {
+            font_size: px(16.),
+            width: px(100.),
+            ascent: px(12.),
+            descent: px(4.),
+            runs: vec![ShapedRun {
+                font_id: FontId(0),
+                glyphs: ShapedGlyphs::from_vec(glyphs),
+            }],
+            len: 0,
+        }
+    }
+
+    /// A shaper can place a trailing zero-advance glyph, such as a zero-width space, a few ulps past
+    /// the line's width: cosmic-text sums word widths for the width but accumulates advances for
+    /// glyph positions. When that glyph is a wrap boundary, hit testing between the width and the
+    /// glyph used to panic (ZED-BW8, ZED-75K, ZED-81Z); it now hits the end of that row.
+    
+    fn index_for_position_past_line_width() {
+        let width = px(30.);
+        let past_width = f32::from_bits(30f32.to_bits()+1);
+        let layout = WrappedLineLayout {
+            unwrapped_layout: Rc::new(LineLayout {
+                width,
+                len: "abc\u{200b}".len(),
+                ..make_layout(vec![
+                    glyph_at(0., 0),
+                    glyph_at(10., 1),
+                    glyph_at(20., 2),
+                    glyph_at(past_width, 3),
+                ])
+            }),
+            wrap_boundaries: Vec::from([
+                WrapBoundary {
+                    run_ix: 0,
+                    glyph_ix: 2,
+                },
+                WrapBoundary {
+                    run_ix: 0,
+                    glyph_ix: 3,
+                },
+            ]),
+            wrap_width: Some(px(10.)),
+        };
+        let line_height = px(20.);
+        let at_width_in_second_row = point(width - px(20.), line_height + px(1.));
+
+        assert_eq!(
+            layout.index_for_position(at_width_in_second_row, line_height),
+            Err(3)
+        );
+    }
+
+    fn glyph_x_positions(layout: &LineLayout) -> Vec<f32> {
+        layout.runs[0]
+            .glyphs
+            .iter()
+            .map(|g| f32::from(g.position.x))
+            .collect()
+    }
+
+    
+    fn test_wrap_preserves_shaped_clusters() {
+        let mut layout = make_layout(vec![
+            glyph_at(0., 0),
+            glyph_at(5., 0),
+            glyph_at(10., 3),
+            glyph_at(15., 3),
+        ]);
+        layout.width = px(20.);
+        layout.len = "你好".len();
+        assert_eq!(
+            layout
+                .compute_wrap_boundaries("你好", px(15.), None, &mut WrapScratch::default(), &[3])
+                .as_slice(),
+            &[WrapBoundary {
+                run_ix: 0,
+                glyph_ix: 2
+            }],
+        );
+
+        let mut layout = make_layout(vec![glyph_at(0., 0), glyph_at(10., 0)]);
+        layout.width = px(20.);
+        layout.len = 1;
+        assert!(
+            layout
+                .compute_wrap_boundaries("a", px(10.), None, &mut WrapScratch::default(), &[])
+                .is_empty()
+        );
+    }
+
+    
+    fn test_wrap_right_to_left_text() {
+        for (text, indices, expected_boundaries) in [
+            ("אבג דהו", vec![11, 9, 7, 6, 4, 2, 0], vec![4]),
+            ("a אבג b", vec![0, 1, 6, 4, 2, 8, 9], vec![2, 6]),
+        ] {
+            let mut layout = make_layout(
+                indices
+                    .iter()
+                    .enumerate()
+                    .map(|(position, index)| glyph_at(position as f32 * 10., *index))
+                    .collect(),
+            );
+            layout.width = px(indices.len() as f32 * 10.);
+            layout.len = text.len();
+            assert_eq!(
+                layout.compute_wrap_boundaries(text, px(40.), None, &mut WrapScratch::default(), if text.starts_with("a") { &[2,9] } else { &[7] }),
+                expected_boundaries
+                    .into_iter()
+                    .map(|glyph_ix| WrapBoundary {
+                        run_ix: 0,
+                        glyph_ix
+                    })
+                    .collect::<Vec<WrapBoundary>>(),
+                "{text:?}",
+            );
+        }
+    }
+
+    
+    fn test_wrap_ignores_breaks_inside_shaped_clusters() {
+        let text = "x a-bcde";
+        let mut layout = make_layout(
+            [0, 1, 2, 5, 6, 7]
+                .into_iter()
+                .map(|index| glyph_at(index as f32 * 10., index))
+                .collect(),
+        );
+        layout.width = px(80.);
+        layout.len = text.len();
+        assert_eq!(
+            layout
+                .compute_wrap_boundaries(text, px(60.), None, &mut WrapScratch::default(), &[2,4])
+                .as_slice(),
+            &[WrapBoundary {
+                run_ix: 0,
+                glyph_ix: 2
+            }],
+        );
+    }
+
+    
+    fn test_force_width_latin_unchanged() {
+        let cell_width = px(8.);
+        let mut layout = make_layout(vec![glyph_at(0., 0), glyph_at(8., 1), glyph_at(16., 2)]);
+
+        apply_force_width_to_layout(&mut layout, cell_width);
+
+        let positions = glyph_x_positions(&layout);
+        assert_eq!(positions, vec![0., 8., 16.]);
+    }
+
+    
+    fn test_force_width_combining_marks_not_advanced() {
+        let cell_width = px(8.);
+        // Simulates Thai "กี" — base consonant at x=0, combining vowel also at x=0
+        let mut layout = make_layout(vec![
+            glyph_at(0., 0), // ก (base)
+            glyph_at(0., 3), // ี (combining mark, same x)
+        ]);
+
+        apply_force_width_to_layout(&mut layout, cell_width);
+
+        let positions = glyph_x_positions(&layout);
+        assert_eq!(positions, vec![0., 0.]);
+    }
+
+    
+    fn test_force_width_base_after_combining_mark() {
+        let cell_width = px(8.);
+        let mut layout = make_layout(vec![glyph_at(0., 0), glyph_at(0., 3), glyph_at(8., 6)]);
+
+        apply_force_width_to_layout(&mut layout, cell_width);
+
+        let positions = glyph_x_positions(&layout);
+        assert_eq!(positions, vec![0., 0., 8.]);
+    }
+
+    
+    fn test_force_width_multiple_combining_marks() {
+        let cell_width = px(8.);
+        // Simulates "ก้" — base + vowel + tone mark (two combining marks stacked)
+        let mut layout = make_layout(vec![
+            glyph_at(0., 0), // ก (base)
+            glyph_at(0., 3), // vowel (combining)
+            glyph_at(0., 6), // tone mark (combining)
+            glyph_at(8., 9), // next base
+        ]);
+
+        apply_force_width_to_layout(&mut layout, cell_width);
+
+        let positions = glyph_x_positions(&layout);
+        assert_eq!(positions, vec![0., 0., 0., 8.]);
+    }
+
+    
+    fn test_force_width_corrects_drifted_base_positions() {
+        let cell_width = px(8.);
+        // Font metrics don't perfectly match cell grid — glyphs drift >1px from cell boundary
+        let mut layout = make_layout(vec![
+            glyph_at(0.5, 0),  // within 1px tolerance, kept as-is
+            glyph_at(10.2, 1), // >1px off from 8.0, corrected
+            glyph_at(19.8, 2), // >1px off from 16.0, corrected
+        ]);
+
+        apply_force_width_to_layout(&mut layout, cell_width);
+
+        let positions = glyph_x_positions(&layout);
+        assert_eq!(positions, vec![0.5, 8., 16.]);
+    }
+
+    
+    fn test_force_width_combining_mark_after_within_tolerance_base() {
+        let cell_width = px(8.);
+        // Base glyph is within 1px of grid so it keeps its shaped position.
+        // The combining mark must align to the base's actual position, not the grid slot.
+        let mut layout = make_layout(vec![glyph_at(0.5, 0), glyph_at(0.5, 3)]);
+
+        apply_force_width_to_layout(&mut layout, cell_width);
+
+        let positions = glyph_x_positions(&layout);
+        assert_eq!(positions, vec![0.5, 0.5]);
+    }
+
+
+
+fn cache_generations_and_clamping(){
+ let mut cache=LineLayoutCache::default();let mut key=CacheKey{text:Rc::new("abcdefgh".to_owned()),font_size:px(12.),runs:vec![FontRun{len:8,font_id:FontId(1)}],wrap_width:Some(px(20.)),max_lines:None,force_width:None};
+ let shape=|_:&CacheKey|{let mut l=make_layout((0..8).map(|i|glyph_at(i as f32*10.,i)).collect());l.width=px(80.);l.len=8;l};
+ let old=cache.layout_wrapped_line(key.clone(),&[],shape);assert!(old.wrap_boundaries.len()>1);
+ cache.finish_frame();let reused=cache.layout_wrapped_line(key.clone(),&[],|_|panic!("cache miss"));assert!(Rc::ptr_eq(&old,&reused));
+ key.max_lines=Some(1);let clamped=cache.layout_wrapped_line(key.clone(),&[],shape);assert!(clamped.wrap_boundaries.is_empty());
+ cache.set_font_generation(1);let new=cache.layout_wrapped_line(key,&[],shape);assert!(!Rc::ptr_eq(&clamped,&new));
+}
+
+pub fn run(){split_preserves_glyph_order_across_run_joins();index_for_position_past_line_width();test_wrap_preserves_shaped_clusters();test_wrap_right_to_left_text();test_wrap_ignores_breaks_inside_shaped_clusters();test_force_width_latin_unchanged();test_force_width_combining_marks_not_advanced();test_force_width_base_after_combining_mark();test_force_width_multiple_combining_marks();test_force_width_corrects_drifted_base_positions();test_force_width_combining_mark_after_within_tolerance_base();cache_generations_and_clamping();}

@@ -1,0 +1,528 @@
+// Adapted from RSCode: native/crates/config/src/json_schema.rs
+//! `getCompressedContent` of base/common/jsonSchema.ts and the settings schemas of the JSON contribution registry
+//! (platform/jsonschemas/common/jsonContributionRegistry.ts) that configurationRegistry.ts and
+//! configurationService.ts `registerConfigurationSchemas` register.
+
+use std::collections::HashMap;
+
+use crate::json_value::{Map, Value};
+
+use crate::config_model::is_override_key;
+use crate::config_registry::{Registry, Scope};
+
+/// The schemas the settings schemas `$ref`, as the reference serves them (compressed), dumped by port/tools/generate/dump-settings
+/// with its built-in extensions; `referenced_schema` adds the installed extensions' contributions.
+pub const REFERENCED_SCHEMAS: [(&str, &str); 10] = [
+    ("vscode://schemas/workbench-colors", include_str!("schemas/workbench-colors.json")),
+    ("vscode://schemas/token-styling", include_str!("schemas/token-styling.json")),
+    ("vscode://schemas/textmate-colors", include_str!("schemas/textmate-colors.json")),
+    ("vscode://schemas/size-customizations", include_str!("schemas/size-customizations.json")),
+    ("vscode://schemas/launch", include_str!("schemas/launch.json")),
+    // extensionsRegistry.ts `schemaId`, the package.json schema extension-editing's jsonValidation names.
+    ("vscode://schemas/vscode-extensions", include_str!("schemas/vscode-extensions.json")),
+    // languageModelToolsParametersSchema.ts: the package.json schema's `languageModelTools` input schemas `$ref` it.
+    ("vscode://schemas/toolsParameters", include_str!("schemas/toolsParameters.json")),
+    // snippets.contribution.ts: configuration-editing's jsonValidation names them for snippets files.
+    ("vscode://schemas/snippets", include_str!("schemas/snippets.json")),
+    ("vscode://schemas/global-snippets", include_str!("schemas/global-snippets.json")),
+    // extensionsFileTemplate.ts `ExtensionsConfigurationSchema`: configuration-editing's jsonValidation names it for .vscode/extensions.json.
+    ("vscode://schemas/extensions", include_str!("schemas/extensions.json")),
+];
+
+/// The `REFERENCED_SCHEMAS` schema at `uri`. Its colors, token types and modifiers and debuggers include the ones
+/// the registry's extensions contribute.
+pub fn referenced_schema(registry: &Registry, uri: &str) -> Option<String> {
+    let content = REFERENCED_SCHEMAS.iter().find(|(id, _)| *id == uri)?.1;
+    let add_contributions = match uri {
+        "vscode://schemas/workbench-colors" => add_colors,
+        "vscode://schemas/token-styling" => add_token_types_and_modifiers,
+        "vscode://schemas/launch" => set_debuggers,
+        _ => return Some(content.to_owned()),
+    };
+    let mut schema: Value = crate::json_value::parse_strict(content).expect("a dumped schema is JSON");
+    let definitions = schema.as_object_mut().and_then(|schema| schema.shift_remove("$defs")).unwrap_or_default();
+    inline_definitions(&mut schema, &definitions);
+    add_contributions(&mut schema, registry);
+    Some(compressed_content(&schema))
+}
+
+/// Undoes `compressed_content`: each `#/$defs/` reference replaced by its definition.
+fn inline_definitions(node: &mut Value, definitions: &Value) {
+    if let Some(name) = node.get("$ref").and_then(Value::as_str).and_then(|reference| reference.strip_prefix("#/$defs/")) {
+        *node = definitions[name].clone();
+    }
+    match node {
+        Value::Object(map) => map.values_mut().for_each(|value| inline_definitions(value, definitions)),
+        Value::Array(items) => items.iter_mut().for_each(|item| inline_definitions(item, definitions)),
+        _ => {}
+    }
+}
+
+/// colorExtensionPoint.ts: a contributed color the dump lacks is registered as colorUtils.ts `registerColor` does.
+fn add_colors(schema: &mut Value, registry: &Registry) {
+    let default_color = schema["properties"]["editor.background"]["oneOf"][1].clone();
+    for color in &registry.colors {
+        let (Some(id), Some(description)) = (color["id"].as_str(), color["description"].as_str()) else { continue };
+        if !matches_id(id, '.') || !color["defaults"].is_object() || !schema["properties"][id].is_null() {
+            continue;
+        }
+        // shortcut: the snippet shows the dark default when it is a hex color, not the active theme's color (the dumped
+        // colors show the reference's Dark Modern ones); upgrade when the schema follows the theme.
+        let hex = color["defaults"]["dark"].as_str().and_then(snippet_hex).unwrap_or_else(|| "#ff0000".to_owned());
+        schema["properties"][id] = crate::json_value::Value::Object(vec![("description".to_owned(), crate::json_value::Value::from((description).clone())), ("oneOf".to_owned(), crate::json_value::Value::Array(vec![crate::json_value::Value::Object(vec![("type".to_owned(), crate::json_value::Value::from(("string").clone())), ("format".to_owned(), crate::json_value::Value::from(("color-hex").clone())), ("defaultSnippets".to_owned(), crate::json_value::Value::Array(vec![crate::json_value::Value::Object(vec![("body".to_owned(), crate::json_value::Value::from((format!("${{1:{hex}}}")).clone()))].into_iter().collect())]))].into_iter().collect()), crate::json_value::Value::from((default_color).clone())]))].into_iter().collect());
+    }
+}
+
+/// color.ts `Color.Format.CSS.formatHexA(color, true)` of a `#rgb`, `#rgba`, `#rrggbb` or `#rrggbbaa` value.
+fn snippet_hex(value: &str) -> Option<String> {
+    let digits = value.strip_prefix('#')?;
+    if !digits.chars().all(|digit| digit.is_ascii_hexdigit()) {
+        return None;
+    }
+    let mut hex = match digits.len() {
+        3 | 4 => digits.chars().flat_map(|digit| [digit, digit]).collect(),
+        6 | 8 => digits.to_owned(),
+        _ => return None,
+    };
+    hex.make_ascii_lowercase();
+    if hex.ends_with("ff") && hex.len() == 8 {
+        hex.truncate(6);
+    }
+    Some(format!("#{hex}"))
+}
+
+/// tokenClassificationExtensionPoint.ts: tokenClassificationRegistry.ts `registerTokenType` sets `<id>` and
+/// `registerTokenModifier` sets `*.<id>` to `getStylingSchemeEntry`.
+fn add_token_types_and_modifiers(schema: &mut Value, registry: &Registry) {
+    let selector_entry = schema["patternProperties"].as_object().and_then(|patterns| patterns.values().next()).cloned().expect("token-styling has a selector pattern");
+    let contributions = registry.semantic_token_types.iter().map(|token_type| (token_type, "")).chain(registry.semantic_token_modifiers.iter().map(|modifier| (modifier, "*.")));
+    for (contribution, prefix) in contributions {
+        let (Some(id), Some(description)) = (contribution["id"].as_str(), contribution["description"].as_str()) else { continue };
+        if !matches_id(id, '-') {
+            continue;
+        }
+        let mut entry = Map::from_iter([("description".to_owned(), crate::json_value::Value::from((description).clone()))]);
+        entry.extend(selector_entry.as_object().expect("an entry is an object").clone());
+        schema["properties"][format!("{prefix}{id}").as_str()] = Value::Object(entry);
+    }
+}
+
+/// colorUtils.ts `colorIdPattern` (`^\w+[.\w+]*$`) with `.`, tokenClassificationRegistry.ts
+/// `typeAndModifierIdPattern` (`^\w+[-_\w+]*$`) with `-`.
+fn matches_id(id: &str, separator: char) -> bool {
+    let is_word = |character: char| character.is_ascii_alphanumeric() || character == '_';
+    id.starts_with(is_word) && id.chars().all(|character| is_word(character) || character == separator || character == '+')
+}
+
+/// debugAdapterManager.ts `updateDebugAdapterSchema` with debugger.ts `getSchemaAttributes` for each debugger.
+// shortcut: a debugger whose `when` is false gets no "disabled" deprecationMessage; upgrade when the schema is
+// rebuilt on context key changes.
+fn set_debuggers(schema: &mut Value, registry: &Registry) {
+    let common = schema["definitions"]["common"].clone();
+    let common_properties: Vec<String> = common["properties"].as_object().map(|properties| properties.keys().cloned().collect()).unwrap_or_default();
+    let mut definitions = Map::from_iter([("common".to_owned(), common)]);
+    let mut one_of = Vec::new();
+    let mut snippets = Vec::new();
+    for debugger in &registry.debuggers {
+        let contribution = &debugger.contribution;
+        for (request, attributes) in contribution["configurationAttributes"].as_object().into_iter().flatten() {
+            let Value::Object(mut attributes) = attributes.clone() else { continue };
+            let required = attributes.get("required").and_then(Value::as_array).cloned().unwrap_or_default();
+            attributes.insert("required".to_owned(), Value::Array([crate::json_value::Value::from(("name").clone()), crate::json_value::Value::from(("type").clone()), crate::json_value::Value::from(("request").clone())].into_iter().chain(required).collect()));
+            attributes.insert("additionalProperties".to_owned(), crate::json_value::Value::from((false).clone()));
+            attributes.insert("type".to_owned(), crate::json_value::Value::from(("object").clone()));
+            let mut properties = attributes.get("properties").and_then(Value::as_object).cloned().unwrap_or_default();
+            let mut type_property = Map::from_iter([
+                ("enum".to_owned(), crate::json_value::Value::Array(vec![crate::json_value::Value::from((debugger.debug_type).clone())])),
+                ("enumDescriptions".to_owned(), crate::json_value::Value::Array(vec![crate::json_value::Value::from((debugger.label()).clone())])),
+                ("description".to_owned(), crate::json_value::Value::from(("Type of configuration.").clone())),
+                ("pattern".to_owned(), crate::json_value::Value::from(("^(?!node2)").clone())),
+            ]);
+            if let Some(deprecated) = contribution["deprecated"].as_str().filter(|deprecated| !deprecated.is_empty()) {
+                type_property.insert("deprecationMessage".to_owned(), crate::json_value::Value::from((deprecated).clone()));
+            }
+            type_property.insert("doNotSuggest".to_owned(), crate::json_value::Value::from((contribution["deprecated"].as_str().is_some_and(|deprecated| !deprecated.is_empty())).clone()));
+            type_property.insert("errorMessage".to_owned(), crate::json_value::Value::from(("The debug type is not recognized. Make sure that you have a corresponding debug extension installed and that it is enabled.").clone()));
+            type_property.insert("patternErrorMessage".to_owned(), crate::json_value::Value::from(("\"node2\" is no longer supported, use \"node\" instead and set the \"protocol\" attribute to \"inspector\".").clone()));
+            properties.insert("type".to_owned(), Value::Object(type_property));
+            properties.insert("request".to_owned(), crate::json_value::Value::Object(vec![("enum".to_owned(), crate::json_value::Value::Array(vec![crate::json_value::Value::from((request).clone())])), ("description".to_owned(), crate::json_value::Value::from(("Request type of configuration. Can be \"launch\" or \"attach\".").clone()))].into_iter().collect()));
+            for name in &common_properties {
+                properties.insert(name.clone(), crate::json_value::Value::Object(vec![("$ref".to_owned(), crate::json_value::Value::from((format!("#/definitions/common/properties/{name}")).clone()))].into_iter().collect()));
+            }
+            for property in properties.values_mut().filter_map(Value::as_object_mut) {
+                // configurationResolverUtils.ts `applyDeprecatedVariableMessage`.
+                property.entry("pattern".to_owned()).or_insert(crate::json_value::Value::from(("^(?!.*\\$\\{(env|config|command)\\.)").clone()));
+                property.entry("patternErrorMessage".to_owned()).or_insert(crate::json_value::Value::from(("'env.', 'config.' and 'command.' are deprecated, use 'env:', 'config:' and 'command:' instead.").clone()));
+            }
+            let definition_id = format!("{}:{request}", debugger.debug_type);
+            let platform_definition_id = format!("{definition_id}:platform");
+            attributes.insert("properties".to_owned(), Value::Object(properties.clone()));
+            definitions.insert(definition_id, Value::Object(attributes.clone()));
+            let platform_properties: Map = properties.iter().filter(|(name, _)| !["type", "request", "name"].contains(&name.as_str())).map(|(name, value)| (name.clone(), value.clone())).collect();
+            definitions.insert(platform_definition_id.clone(), crate::json_value::Value::Object(vec![("type".to_owned(), crate::json_value::Value::from(("object").clone())), ("additionalProperties".to_owned(), crate::json_value::Value::from((false).clone())), ("properties".to_owned(), crate::json_value::Value::from((platform_properties).clone()))].into_iter().collect()));
+            let platform_ref = format!("#/definitions/{platform_definition_id}");
+            properties.insert("windows".to_owned(), crate::json_value::Value::Object(vec![("$ref".to_owned(), crate::json_value::Value::from((platform_ref).clone())), ("description".to_owned(), crate::json_value::Value::from(("Windows specific launch configuration attributes.").clone()))].into_iter().collect()));
+            properties.insert("osx".to_owned(), crate::json_value::Value::Object(vec![("$ref".to_owned(), crate::json_value::Value::from((platform_ref).clone())), ("description".to_owned(), crate::json_value::Value::from(("OS X specific launch configuration attributes.").clone()))].into_iter().collect()));
+            properties.insert("linux".to_owned(), crate::json_value::Value::Object(vec![("$ref".to_owned(), crate::json_value::Value::from((platform_ref).clone())), ("description".to_owned(), crate::json_value::Value::from(("Linux specific launch configuration attributes.").clone()))].into_iter().collect()));
+            attributes.insert("properties".to_owned(), Value::Object(properties));
+            one_of.push(Value::Object(attributes));
+        }
+        snippets.extend(contribution["configurationSnippets"].as_array().into_iter().flatten().cloned());
+    }
+    schema["definitions"] = Value::Object(definitions);
+    let items = &mut schema["properties"]["configurations"]["items"];
+    items["oneOf"] = Value::Array(one_of);
+    items["defaultSnippets"] = Value::Array(snippets);
+}
+/// `getCompressedContent`: the schema as JSON with each subschema that occurs more than once, and is 30 characters or
+/// longer, moved to `$defs` and replaced by a `$ref`. Subschemas are found by `traverseNodes`, and the first one
+/// found, in its stack order, is the one kept.
+pub fn compressed_content(schema: &Value) -> String {
+    let mut groups: Vec<Vec<String>> = Vec::new();
+    let mut group_by_text: HashMap<String, usize> = HashMap::new();
+    let mut group_of: HashMap<String, usize> = HashMap::new();
+    let mut has_dups = false;
+    let mut to_walk = vec![String::new()];
+    while let Some(pointer) = to_walk.pop() {
+        let node = schema.pointer(&pointer).expect("a walked pointer");
+        if !pointer.is_empty() {
+            let text = node.to_string();
+            if text.encode_utf16().count() >= 30 {
+                if let Some(&group) = group_by_text.get(&text) {
+                    groups[group].push(pointer.clone());
+                    group_of.insert(pointer, group);
+                    has_dups = true;
+                    continue;
+                }
+                group_by_text.insert(text, groups.len());
+                group_of.insert(pointer.clone(), groups.len());
+                groups.push(vec![pointer.clone()]);
+            }
+        }
+        collect_subschemas(node, &pointer, &mut to_walk);
+    }
+    if !has_dups {
+        return schema.to_string();
+    }
+    let mut def_node_name = "$defs".to_string();
+    while schema.get(&def_node_name).is_some() {
+        def_node_name.push('_');
+    }
+    let mut writer = Writer { schema, group_of: &group_of, groups: &groups, def_node_name: &def_node_name, ids: HashMap::new(), definitions: Vec::new() };
+    let mut out = String::new();
+    writer.write(&mut out, "", true);
+    let mut def_strings = Vec::new();
+    let mut index = 0;
+    while index < writer.definitions.len() {
+        let mut definition = format!("\"_{index}\":");
+        let pointer = writer.definitions[index].clone();
+        writer.write(&mut definition, &pointer, true);
+        def_strings.push(definition);
+        index += 1;
+    }
+    out.pop();
+    format!("{out},\"{def_node_name}\":{{{}}}}}", def_strings.join(","))
+}
+
+/// `traverseNodes`: the subschemas of `node` pushed in upstream's order, so the walk pops them last first.
+fn collect_subschemas(node: &Value, pointer: &str, to_walk: &mut Vec<String>) {
+    let child = |key: &str| format!("{pointer}/{}", escape(key));
+    for key in ["additionalItems", "additionalProperties", "not", "contains", "propertyNames", "if", "then", "else", "unevaluatedItems", "unevaluatedProperties"] {
+        if node[key].is_object() {
+            to_walk.push(child(key));
+        }
+    }
+    for key in ["definitions", "$defs", "properties", "patternProperties", "dependencies", "dependentSchemas"] {
+        for (name, entry) in node[key].as_object().into_iter().flatten() {
+            if entry.is_object() {
+                to_walk.push(format!("{}/{}", child(key), escape(name)));
+            }
+        }
+    }
+    for key in ["anyOf", "allOf", "oneOf", "prefixItems", "items"] {
+        match &node[key] {
+            Value::Array(entries) => {
+                for (index, entry) in entries.iter().enumerate() {
+                    if entry.is_object() {
+                        to_walk.push(format!("{}/{index}", child(key)));
+                    }
+                }
+            }
+            Value::Object(_) if key == "items" => to_walk.push(child(key)),
+            _ => {}
+        }
+    }
+}
+
+/// A JSON pointer reference token (RFC 6901).
+fn escape(key: &str) -> String {
+    key.replace('~', "~0").replace('/', "~1")
+}
+
+/// The `stringify` of `getCompressedContent`: `JSON.stringify` with a replacer that turns a duplicated subschema into
+/// a `$ref` to its definition, numbering definitions as it meets them.
+struct Writer<'a> {
+    schema: &'a Value,
+    group_of: &'a HashMap<String, usize>,
+    groups: &'a [Vec<String>],
+    def_node_name: &'a str,
+    ids: HashMap<usize, usize>,
+    definitions: Vec<String>,
+}
+
+impl Writer<'_> {
+    fn write(&mut self, out: &mut String, pointer: &str, is_root: bool) {
+        if !is_root && let Some(&group) = self.group_of.get(pointer).filter(|&&group| self.groups[group].len() > 1) {
+            let id = match self.ids.get(&group) {
+                Some(&id) => id,
+                None => {
+                    let id = self.definitions.len();
+                    self.ids.insert(group, id);
+                    self.definitions.push(self.groups[group][0].clone());
+                    id
+                }
+            };
+            out.push_str(&format!("{{\"$ref\":\"#/{}/_{id}\"}}", self.def_node_name));
+            return;
+        }
+        match self.schema.pointer(pointer).expect("a written pointer") {
+            Value::Object(entries) => {
+                out.push('{');
+                for (index, key) in entries.keys().enumerate() {
+                    if index > 0 {
+                        out.push(',');
+                    }
+                    out.push_str(&Value::from(key.as_str()).to_string());
+                    out.push(':');
+                    self.write(out, &format!("{pointer}/{}", escape(key)), false);
+                }
+                out.push('}');
+            }
+            Value::Array(entries) => {
+                out.push('[');
+                for index in 0..entries.len() {
+                    if index > 0 {
+                        out.push(',');
+                    }
+                    self.write(out, &format!("{pointer}/{index}"), false);
+                }
+                out.push(']');
+            }
+            leaf => out.push_str(&leaf.to_string()),
+        }
+    }
+}
+
+pub const RESOURCE_LANGUAGE_SETTINGS_SCHEMA_ID: &str = "vscode://schemas/settings/resourceLanguage";
+const OVERRIDE_PROPERTY_PATTERN: &str = r"^(\[([^\]]+)\])+$";
+
+/// The settings schemas by id, as `registerConfigurationSchemas` and configurationRegistry.ts register them.
+/// `in_workspace` is a multi-root workspace (`WorkbenchState.WORKSPACE`), whose folders take resource settings only.
+// The port has no workspace trust, so `checkAndFilterPropertiesRequiringTrust` keeps every property.
+pub const KEYBINDINGS_SCHEMA_ID: &str = "vscode://schemas/keybindings";
+/// commands.ts `providerIdSchemaUri`, which the keybindings schema references for `providerId` args.
+pub const INLINE_COMPLETION_PROVIDERS_SCHEMA_ID: &str = "vscode://schemas/inlineCompletionProviderIdArgs";
+
+/// keybindingService.ts `KeybindingsJsonSchema.updateSchema`: the reference's schema for its core commands, dumped by
+/// port/tools/generate/dump-settings, with the extensions' commands added to the command names and
+/// codeActionsContribution.ts `getKeybindingSchemaAdditions` built from the provided code action kinds.
+pub fn keybindings_schema(registry: &Registry) -> Value {
+    let mut schema: Value = crate::json_value::parse_strict(include_str!("schemas/keybindings.json")).expect("keybindings.json is JSON");
+    let definitions = &mut schema["definitions"];
+    for (id, title) in &registry.extension_commands {
+        let names = definitions["commandNames"]["enum"].as_array_mut().expect("commandNames has an enum");
+        if id.starts_with('_') || names.iter().any(|name| name == id) {
+            continue;
+        }
+        names.push(crate::json_value::Value::from((id).clone()));
+        if let Some(descriptions) = definitions["commandNames"]["enumDescriptions"].as_array_mut() {
+            descriptions.push(crate::json_value::Value::from((title).clone()));
+        }
+        if let Some(removals) = definitions["commandType"]["anyOf"][1]["enum"].as_array_mut() {
+            removals.push(crate::json_value::Value::from((format!("-{id}")).clone()));
+        }
+    }
+    let kind_commands = [("editor.action.codeAction", ""), ("editor.action.refactor", "refactor"), ("editor.action.sourceAction", "source")];
+    // The dump has no additions: the contribution reports its kinds once code action providers register.
+    let all_of = definitions["commandsSchemas"]["allOf"].as_array_mut().expect("commandsSchemas has allOf");
+    for (command, of_kind) in kind_commands {
+        let kinds: Vec<&String> = registry.code_action_kinds.iter().filter(|kind| of_kind.is_empty() || *kind == of_kind || kind.starts_with(&format!("{of_kind}."))).collect();
+        all_of.push(crate::json_value::Value::Object(vec![("if".to_owned(), crate::json_value::Value::Object(vec![("required".to_owned(), crate::json_value::Value::Array(vec![crate::json_value::Value::from(("command").clone())])), ("properties".to_owned(), crate::json_value::Value::Object(vec![("command".to_owned(), crate::json_value::Value::Object(vec![("const".to_owned(), crate::json_value::Value::from((command).clone()))].into_iter().collect()))].into_iter().collect()))].into_iter().collect())), ("then".to_owned(), crate::json_value::Value::Object(vec![("properties".to_owned(), crate::json_value::Value::Object(vec![("args".to_owned(), crate::json_value::Value::Object(vec![("required".to_owned(), crate::json_value::Value::Array(vec![crate::json_value::Value::from(("kind").clone())])), ("properties".to_owned(), crate::json_value::Value::Object(vec![("kind".to_owned(), crate::json_value::Value::Object(vec![("anyOf".to_owned(), crate::json_value::Value::Array(vec![crate::json_value::Value::Object(vec![("enum".to_owned(), crate::json_value::Value::from((kinds).clone()))].into_iter().collect()), crate::json_value::Value::Object(vec![("type".to_owned(), crate::json_value::Value::from(("string").clone()))].into_iter().collect())]))].into_iter().collect()))].into_iter().collect()))].into_iter().collect()))].into_iter().collect()))].into_iter().collect()))].into_iter().collect()));
+    }
+    schema
+}
+
+pub fn settings_schemas(registry: &Registry, in_workspace: bool) -> Vec<(&'static str, Value)> {
+    let language_override = crate::json_value::Value::Object(vec![("type".to_owned(), crate::json_value::Value::from(("object").clone())), ("description".to_owned(), crate::json_value::Value::from(("Configure editor settings to be overridden for a language.").clone())), ("errorMessage".to_owned(), crate::json_value::Value::from(("This setting does not support per-language configuration.").clone())), ("$ref".to_owned(), crate::json_value::Value::from((RESOURCE_LANGUAGE_SETTINGS_SCHEMA_ID).clone()))].into_iter().collect());
+    let pattern_properties = crate::json_value::Value::Object(vec![(OVERRIDE_PROPERTY_PATTERN.to_owned(), crate::json_value::Value::from((language_override).clone()))].into_iter().collect());
+    let mut all = Map::new();
+    let mut by_scope: HashMap<Scope, Map> = HashMap::new();
+    let mut resource_language = Map::new();
+    let mut layout = Map::new();
+    for key in registry.keys() {
+        let property = registry.property(key).expect("a registered key");
+        if is_override_key(key) {
+            insert_language_override(&mut all, &mut by_scope, key, &language_override, property.default.clone());
+            continue;
+        }
+        let mut schema = (*property.schema).clone();
+        schema["default"] = property.default.clone();
+        if registry.is_layout_overridable(key) {
+            layout.insert(key.clone(), schema.clone());
+        }
+        all.insert(key.clone(), schema.clone());
+        if property.scope == Scope::LanguageOverridable {
+            resource_language.insert(key.clone(), schema.clone());
+            by_scope.entry(Scope::Resource).or_default().insert(key.clone(), schema);
+        } else {
+            by_scope.entry(property.scope).or_default().insert(key.clone(), schema);
+        }
+    }
+    for id in &registry.override_identifiers {
+        let key = format!("[{id}]");
+        if !all.contains_key(&key) {
+            // `updatePropertyDefaultValue` without a configurationDefaults value: the default of type object.
+            insert_language_override(&mut all, &mut by_scope, &key, &language_override, crate::json_value::Value::Object(crate::json_value::Map::new()));
+        }
+    }
+    let properties = |scopes: &[Scope]| {
+        let mut properties = Map::new();
+        for scope in scopes {
+            properties.extend(by_scope.get(scope).cloned().unwrap_or_default());
+        }
+        Value::Object(properties)
+    };
+    let settings_schema = |properties: Value| crate::json_value::Value::Object(vec![("properties".to_owned(), crate::json_value::Value::from((properties).clone())), ("patternProperties".to_owned(), crate::json_value::Value::from((pattern_properties).clone())), ("additionalProperties".to_owned(), crate::json_value::Value::from((true).clone())), ("allowTrailingCommas".to_owned(), crate::json_value::Value::from((true).clone())), ("allowComments".to_owned(), crate::json_value::Value::from((true).clone()))].into_iter().collect());
+    let workspace = settings_schema(properties(&[Scope::MachineOverridable, Scope::Window, Scope::Resource]));
+    let folder = match in_workspace {
+        true => settings_schema(properties(&[Scope::MachineOverridable, Scope::Resource])),
+        false => workspace.clone(),
+    };
+    let default_properties = |properties: &Map| {
+        let mut defaults = Map::new();
+        for (key, schema) in properties {
+            // `Object.assign({ deprecationMessage: undefined }, schema)` moves a deprecation message first.
+            let mut ordered = Map::new();
+            if let Some(message) = schema.get("deprecationMessage") {
+                ordered.insert("deprecationMessage".into(), message.clone());
+            }
+            ordered.extend(schema.as_object().expect("a schema object").clone());
+            defaults.insert(key.clone(), Value::Object(ordered));
+        }
+        Value::Object(defaults)
+    };
+    let defaults_schema = crate::json_value::Value::Object(vec![("properties".to_owned(), crate::json_value::Value::from((default_properties(&all)).clone())), ("patternProperties".to_owned(), crate::json_value::Value::from((default_properties(pattern_properties.as_object().expect("an object"))).clone())), ("additionalProperties".to_owned(), crate::json_value::Value::from((true).clone())), ("allowTrailingCommas".to_owned(), crate::json_value::Value::from((true).clone())), ("allowComments".to_owned(), crate::json_value::Value::from((true).clone()))].into_iter().collect());
+    let overridable = |scopes: &[Scope]| {
+        let mut properties = Map::new();
+        for scope in scopes {
+            for (key, schema) in by_scope.get(scope).into_iter().flatten() {
+                if schema["disallowConfigurationDefault"] != crate::json_value::Value::from((true).clone()) {
+                    properties.insert(key.clone(), schema.clone());
+                }
+            }
+        }
+        Value::Object(properties)
+    };
+    let config_defaults = crate::json_value::Value::Object(vec![("type".to_owned(), crate::json_value::Value::from(("object").clone())), ("description".to_owned(), crate::json_value::Value::from(("Contribute defaults for configurations").clone())), ("properties".to_owned(), crate::json_value::Value::from((overridable(&[Scope::MachineOverridable, Scope::Window, Scope::Resource])).clone())), ("patternProperties".to_owned(), crate::json_value::Value::Object(vec![(OVERRIDE_PROPERTY_PATTERN.to_owned(), crate::json_value::Value::Object(vec![("type".to_owned(), crate::json_value::Value::from(("object").clone())), ("default".to_owned(), crate::json_value::Value::Object(crate::json_value::Map::new())), ("$ref".to_owned(), crate::json_value::Value::from((RESOURCE_LANGUAGE_SETTINGS_SCHEMA_ID).clone()))].into_iter().collect()))].into_iter().collect())), ("additionalProperties".to_owned(), crate::json_value::Value::from((false).clone()))].into_iter().collect());
+    vec![
+        (RESOURCE_LANGUAGE_SETTINGS_SCHEMA_ID, crate::json_value::Value::Object(vec![("properties".to_owned(), crate::json_value::Value::from((resource_language).clone())), ("patternProperties".to_owned(), crate::json_value::Value::Object(crate::json_value::Map::new())), ("additionalProperties".to_owned(), crate::json_value::Value::from((true).clone())), ("allowTrailingCommas".to_owned(), crate::json_value::Value::from((true).clone())), ("allowComments".to_owned(), crate::json_value::Value::from((true).clone()))].into_iter().collect())),
+        ("vscode://schemas/settings/default", defaults_schema),
+        ("vscode://schemas/settings/user", settings_schema(Value::Object(all))),
+        ("vscode://schemas/settings/profile", settings_schema(properties(&[Scope::Machine, Scope::MachineOverridable, Scope::Window, Scope::Resource]))),
+        ("vscode://schemas/settings/machine", settings_schema(properties(&[Scope::ApplicationMachine, Scope::Machine, Scope::MachineOverridable, Scope::Window, Scope::Resource]))),
+        ("vscode://schemas/settings/workspace", workspace),
+        ("vscode://schemas/settings/folder", folder),
+        ("vscode://schemas/settings/layout", crate::json_value::Value::Object(vec![("properties".to_owned(), crate::json_value::Value::from((layout).clone())), ("additionalProperties".to_owned(), crate::json_value::Value::from((true).clone())), ("allowTrailingCommas".to_owned(), crate::json_value::Value::from((true).clone())), ("allowComments".to_owned(), crate::json_value::Value::from((true).clone()))].into_iter().collect())),
+        ("vscode://schemas/settings/configurationDefaults", config_defaults),
+    ]
+}
+
+/// `updateOverridePropertyPatternKey`: a `[lang]` key takes the override schema in every scope but language-overridable.
+fn insert_language_override(all: &mut Map, by_scope: &mut HashMap<Scope, Map>, key: &str, language_override: &Value, default: Value) {
+    let mut schema = language_override.clone();
+    schema["default"] = default;
+    all.insert(key.to_string(), schema.clone());
+    for scope in [Scope::Application, Scope::ApplicationMachine, Scope::Machine, Scope::MachineOverridable, Scope::Window, Scope::Resource] {
+        by_scope.entry(scope).or_default().insert(key.to_string(), schema.clone());
+    }
+}
+
+
+/// Generate just one settings schema, without retaining copies of the registry for other scopes.
+/// The batch API above remains for callers that truly need all schemas at once.
+pub fn settings_schema_for(registry: &Registry, in_workspace: bool, uri: &str) -> Option<Value> {
+    let language_override = crate::json_value::parse_strict(r#"{"type":"object","description":"Configure editor settings to be overridden for a language.","errorMessage":"This setting does not support per-language configuration.","$ref":"vscode://schemas/settings/resourceLanguage"}"#).expect("constant schema");
+    // The resource language schema ID is authoritative (including future changes to its spelling).
+    let mut language_override = language_override;
+    language_override["$ref"] = Value::from(RESOURCE_LANGUAGE_SETTINGS_SCHEMA_ID);
+    let pattern_properties = Value::Object(vec![(OVERRIDE_PROPERTY_PATTERN.to_owned(),language_override.clone())].into_iter().collect());
+    let grouped: &[Scope] = match uri {
+        "vscode://schemas/settings/profile" => &[Scope::Machine,Scope::MachineOverridable,Scope::Window,Scope::Resource],
+        "vscode://schemas/settings/machine" => &[Scope::ApplicationMachine,Scope::Machine,Scope::MachineOverridable,Scope::Window,Scope::Resource],
+        "vscode://schemas/settings/workspace" | "vscode://schemas/settings/configurationDefaults" => &[Scope::MachineOverridable,Scope::Window,Scope::Resource],
+        "vscode://schemas/settings/folder" if in_workspace => &[Scope::MachineOverridable,Scope::Resource],
+        "vscode://schemas/settings/folder" => &[Scope::MachineOverridable,Scope::Window,Scope::Resource],
+        "vscode://schemas/settings/default" | "vscode://schemas/settings/user" | "vscode://schemas/settings/layout" | RESOURCE_LANGUAGE_SETTINGS_SCHEMA_ID => &[],
+        _ => return None,
+    };
+    let layout = uri=="vscode://schemas/settings/layout";
+    let language = uri==RESOURCE_LANGUAGE_SETTINGS_SCHEMA_ID;
+    let defaults = uri=="vscode://schemas/settings/default";
+    let configuration_defaults = uri=="vscode://schemas/settings/configurationDefaults";
+    let mut properties = Map::new();
+    // A grouped schema enumerates scopes in the same order as the original `properties` helper.
+    let passes:Vec<Option<Scope>> = if grouped.is_empty() {vec![None]} else {grouped.iter().copied().map(Some).collect()};
+    for pass in passes {
+        for key in registry.keys() {
+            let property=registry.property(key).expect("registered key");
+            let is_override=is_override_key(key);
+            if layout && (is_override || !registry.is_layout_overridable(key)){continue;}
+            if language && (is_override || property.scope!=Scope::LanguageOverridable){continue;}
+            if let Some(scope)=pass {
+                let actual=if property.scope==Scope::LanguageOverridable {Scope::Resource}else{property.scope};
+                if !is_override && actual!=scope{continue;}
+            }
+            let mut schema=if is_override {language_override.clone()}else{(*property.schema).clone()};
+            schema["default"]=property.default.clone();
+            if configuration_defaults && schema["disallowConfigurationDefault"]==Value::Bool(true){continue;}
+            if defaults {schema=deprecation_first(schema);}
+            properties.insert(key.clone(),schema);
+        }
+        if !layout && !language {
+            for id in &registry.override_identifiers {
+                let key=format!("[{id}]");
+                // An explicit override already got its default above, even when scopes overlap.
+                if properties.contains_key(&key){continue;}
+                let mut schema=language_override.clone(); schema["default"]=Value::Object(Map::new());
+                properties.insert(key,schema);
+            }
+        }
+    }
+    let mut root=Map::new();
+    if configuration_defaults {
+        root.insert("type".into(),Value::from("object"));
+        root.insert("description".into(),Value::from("Contribute defaults for configurations"));
+        root.insert("properties".into(),Value::Object(properties));
+        let mut pattern=Map::new(); pattern.insert("type".into(),Value::from("object")); pattern.insert("default".into(),Value::Object(Map::new())); pattern.insert("$ref".into(),Value::from(RESOURCE_LANGUAGE_SETTINGS_SCHEMA_ID));
+        root.insert("patternProperties".into(),Value::Object(vec![(OVERRIDE_PROPERTY_PATTERN.to_owned(),Value::Object(pattern))].into_iter().collect()));
+        root.insert("additionalProperties".into(),Value::Bool(false));
+        return Some(Value::Object(root));
+    }
+    root.insert("properties".into(),Value::Object(properties));
+    if !layout {
+        let pattern = if language {Value::Object(Map::new())} else if defaults {
+            Value::Object(pattern_properties.as_object().unwrap().iter().map(|(key,value)|(key.clone(),deprecation_first(value.clone()))).collect())
+        } else {pattern_properties};
+        root.insert("patternProperties".into(),pattern);
+    }
+    root.insert("additionalProperties".into(),Value::Bool(true));
+    root.insert("allowTrailingCommas".into(),Value::Bool(true));
+    root.insert("allowComments".into(),Value::Bool(true));
+    Some(Value::Object(root))
+}
+fn deprecation_first(schema:Value)->Value {
+    let mut ordered=Map::new();
+    if let Some(message)=schema.get("deprecationMessage"){ordered.insert("deprecationMessage".into(),message.clone());}
+    ordered.extend(schema.as_object().expect("schema object").clone());
+    Value::Object(ordered)
+}

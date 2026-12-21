@@ -1,0 +1,292 @@
+//! copyPasteController.ts, postEditWidget.ts, edit.ts and the paste half of defaultProviders.ts: which paste edit applies, without a widget or futures.
+use crate::document_editor::{EditReason, Editor};
+use crate::editor_coords::{Position, Selection, end_of};
+
+pub const TEXT_MIME: &str = "text/plain";
+pub const URI_LIST: &str = "text/uri-list";
+pub const TEXT_PROVIDER_ID: &str = "text";
+pub const TEXT_KIND: &str = "text.plain";
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct YieldTo {
+    pub mime_type: Option<String>,
+    pub kind: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PasteCandidate {
+    pub id: String,
+    pub title: String,
+    pub kind: Option<String>,
+    pub yield_to: Vec<YieldTo>,
+    pub insert_text: String,
+    pub snippet: bool,
+    pub additional: Vec<(Position, Position, String)>,
+    pub handled_mime: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum PastePreference {
+    Any,
+    Only(String),
+    Preferences(Vec<String>),
+    Provider(String),
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PasteSession {
+    pub edits: Vec<PasteCandidate>,
+    pub active: usize,
+    pub ranges: Vec<(Position, Position)>,
+    pub version_id: u64,
+    pub selections: Vec<Selection>,
+    pub position: Position,
+}
+
+pub fn kind_contains(kind: &str, other: &str) -> bool {
+    kind.is_empty() || other == kind || other.starts_with(&format!("{kind}."))
+}
+
+pub fn matches_mime(pattern: &str, mime: &str) -> bool {
+    let pattern = pattern.to_lowercase();
+    let mime = mime.to_lowercase();
+    if pattern == "*/*" || pattern == mime {
+        return true;
+    }
+    pattern.strip_suffix("/*").is_some_and(|prefix: &str| mime.split('/').next() == Some(prefix))
+}
+
+pub fn default_text_edit(text: &str) -> PasteCandidate {
+    PasteCandidate {
+        id: TEXT_PROVIDER_ID.to_owned(),
+        title: "Insert Plain Text".to_owned(),
+        kind: Some(TEXT_KIND.to_owned()),
+        yield_to: Vec::new(),
+        insert_text: text.to_owned(),
+        snippet: false,
+        additional: Vec::new(),
+        handled_mime: Some(TEXT_MIME.to_owned()),
+    }
+}
+
+pub fn provider_matches(kinds: &[String], preference: &PastePreference) -> bool {
+    match preference {
+        PastePreference::Any => true,
+        PastePreference::Only(only) => kinds.iter().any(|kind| kind_contains(only, kind)),
+        PastePreference::Preferences(preferences) => kinds.iter().any(|kind| preferences.iter().any(|preferred| kind_contains(preferred, kind))),
+        PastePreference::Provider(_) => false,
+    }
+}
+
+pub fn filter_by_preference(edits: Vec<PasteCandidate>, preference: Option<&PastePreference>) -> Vec<PasteCandidate> {
+    let Some(preference) = preference else { return edits };
+    edits.into_iter().filter(|edit| match preference {
+        PastePreference::Any => true,
+        PastePreference::Only(only) => edit.kind.as_deref().is_some_and(|kind: &str| kind_contains(only, kind)),
+        PastePreference::Preferences(preferences) => edit.kind.as_deref().is_some_and(|kind: &str| preferences.iter().any(|preferred| kind_contains(preferred, kind))),
+        PastePreference::Provider(id) => id == TEXT_PROVIDER_ID && edit.id == TEXT_PROVIDER_ID,
+    }).collect()
+}
+
+fn yields_to(edit: &PasteCandidate, other: &PasteCandidate) -> bool {
+    edit.yield_to.iter().any(|target| match (&target.mime_type, &target.kind) {
+        (Some(mime), _) => other.handled_mime.as_deref() == Some(mime.as_str()),
+        (None, Some(kind)) => other.kind.as_deref().is_some_and(|other_kind: &str| kind_contains(kind, other_kind)),
+        (None, None) => false,
+    })
+}
+
+fn visit(index: usize, before: &[Vec<usize>], visited: &mut [bool], stack: &mut Vec<usize>, order: &mut Vec<usize>) {
+    if visited[index] || stack.contains(&index) {
+        return;
+    }
+    stack.push(index);
+    for &other in &before[index] {
+        visit(other, before, visited, stack, order);
+    }
+    stack.pop();
+    visited[index] = true;
+    order.push(index);
+}
+
+pub fn sort_by_yield_to(edits: Vec<PasteCandidate>) -> Vec<PasteCandidate> {
+    let count = edits.len();
+    let before: Vec<Vec<usize>> = (0..count).map(|index| (0..count).filter(|&other| other != index && yields_to(&edits[index], &edits[other])).collect()).collect();
+    if before.iter().all(Vec::is_empty) {
+        return edits;
+    }
+    let mut order = Vec::new();
+    let mut visited = vec![false; count];
+    let mut stack = Vec::new();
+    for index in 0..count {
+        visit(index, &before, &mut visited, &mut stack, &mut order);
+    }
+    order.into_iter().map(|index| edits[index].clone()).collect()
+}
+
+pub fn escape_snippet(text: &str) -> String {
+    let mut out = String::new();
+    for character in text.chars() {
+        if character == '$' || character == '}' || character == '\\' {
+            out.push('\\');
+        }
+        out.push(character);
+    }
+    out
+}
+
+pub fn combined_text(edit: &PasteCandidate) -> Option<String> {
+    if edit.insert_text.is_empty() {
+        return None;
+    }
+    match edit.snippet {
+        true => Some(edit.insert_text.clone()),
+        false => Some(format!("{}$0", escape_snippet(&edit.insert_text))),
+    }
+}
+
+pub fn plain_insert(edit: &PasteCandidate) -> String {
+    if edit.snippet { edit.insert_text.clone() } else { edit.insert_text.clone() }
+}
+
+pub fn initial_index(edits: &[PasteCandidate], preferences: &[String]) -> usize {
+    for kind in preferences {
+        if let Some(index) = edits.iter().position(|edit| edit.kind.as_deref().is_some_and(|edit_kind: &str| kind_contains(kind, edit_kind))) {
+            return index;
+        }
+    }
+    0
+}
+
+fn document_length(lines: &[String]) -> usize {
+    lines.iter().map(|line| line.chars().count() + 1).sum::<usize>().saturating_sub(1)
+}
+
+fn offset_of(lines: &[String], position: Position) -> usize {
+    lines[..position.line].iter().map(|line| line.chars().count() + 1).sum::<usize>() + position.column
+}
+
+fn position_of(lines: &[String], mut offset: usize) -> Position {
+    for (line, text) in lines.iter().enumerate() {
+        let length = text.chars().count();
+        if offset <= length {
+            return Position::new(line, offset);
+        }
+        offset -= length + 1;
+    }
+    let last = lines.len().saturating_sub(1);
+    Position::new(last, lines.get(last).map(|line| line.chars().count()).unwrap_or(0))
+}
+
+fn apply_candidate(editor: &mut Editor, edit: &PasteCandidate, ranges: &[(Position, Position)]) -> bool {
+    let mut batch = Vec::new();
+    for (start, end) in ranges {
+        batch.push((*start, *end, plain_insert(edit), false));
+    }
+    batch.extend(edit.additional.iter().map(|(start, end, text)| (*start, *end, text.clone(), true)));
+    let end = ranges.first().map(|(start, _)| end_of(*start, &plain_insert(edit)));
+    editor.execute_edits(batch, end.map(|end| vec![Selection::caret(end)]), EditReason::ApplyEdits).is_some()
+}
+
+impl PasteSession {
+    pub fn begin(mut edits: Vec<PasteCandidate>, ranges: Vec<(Position, Position)>, preferences: &[String]) -> Option<Self> {
+        if edits.is_empty() {
+            return None;
+        }
+        edits = sort_by_yield_to(edits);
+        let active = initial_index(&edits, preferences);
+        Some(PasteSession { edits, active, ranges, version_id: 0, selections: Vec::new(), position: Position::new(0, 0) })
+    }
+
+    pub fn active_edit(&self) -> &PasteCandidate {
+        &self.edits[self.active]
+    }
+
+    pub fn apply_active(&mut self, editor: &mut Editor) -> bool {
+        let length_before = document_length(editor.document().lines());
+        let edit = self.edits[self.active].clone();
+        let ranges = self.ranges.clone();
+        if !apply_candidate(editor, &edit, &ranges) && plain_insert(&edit).is_empty() && edit.additional.is_empty() {
+            return false;
+        }
+        if plain_insert(&edit).is_empty() && edit.additional.is_empty() {
+            return false;
+        }
+        let lines = editor.document().lines().to_vec();
+        let grown = document_length(&lines) as isize - length_before as isize;
+        let end = ranges.first().map(|range| range.1).unwrap_or(Position::new(0, 0));
+        self.position = position_of(&lines, (offset_of(&lines, end) as isize + grown).max(0) as usize);
+        self.version_id = editor.version();
+        self.selections = editor.selections().to_vec();
+        true
+    }
+
+    pub fn cycle(&mut self, editor: &mut Editor, delta: isize) -> bool {
+        if self.edits.len() < 2 {
+            return false;
+        }
+        let next = (self.active as isize + delta).rem_euclid(self.edits.len() as isize) as usize;
+        if next == self.active {
+            return false;
+        }
+        editor.undo();
+        self.active = next;
+        self.apply_active(editor)
+    }
+
+    pub fn paste_as(&mut self, editor: &mut Editor, preference: &PastePreference) -> bool {
+        let kept = filter_by_preference(self.edits.clone(), Some(preference));
+        if kept.is_empty() {
+            return false;
+        }
+        let id = kept[0].id.clone();
+        let Some(index) = self.edits.iter().position(|edit| edit.id == id && edit.title == kept[0].title) else { return false };
+        self.active = index;
+        self.apply_active(editor)
+    }
+
+    pub fn valid(&self, editor: &Editor) -> bool {
+        editor.version() == self.version_id && editor.selections() == self.selections
+    }
+}
+
+pub fn only_default_text(edits: &[PasteCandidate]) -> bool {
+    edits.is_empty() || (edits.len() == 1 && edits[0].id == TEXT_PROVIDER_ID)
+}
+
+pub fn relative_path(path: &str, folders: &[String]) -> Option<String> {
+    let folder = folders.iter().filter(|folder| path.starts_with(folder.as_str())).max_by_key(|folder| folder.len())?;
+    let rest = path.strip_prefix(folder.as_str()).unwrap_or(path);
+    Some(rest.trim_start_matches(['/', '\\']).to_owned())
+}
+
+pub fn default_drop_edits(paths: &[String], folders: &[String]) -> Vec<PasteCandidate> {
+    let plural = paths.len() > 1;
+    let mut edits = Vec::new();
+    let relative: Option<Vec<String>> = paths.iter().map(|path| relative_path(path, folders)).collect();
+    if let Some(relative) = relative {
+        let title = if plural { "Insert Relative Paths" } else { "Insert Relative Path" };
+        edits.push(path_edit(title, "uri.path.relative", relative.join(" ")));
+    }
+    let absolute = paths.join(" ");
+    let title = if plural { "Insert Paths" } else { "Insert Path" };
+    edits.push(path_edit(title, "uri.path.absolute", absolute));
+    edits
+}
+
+fn path_edit(title: &str, kind: &str, text: String) -> PasteCandidate {
+    PasteCandidate {
+        id: format!("drop:{kind}"),
+        title: title.to_owned(),
+        kind: Some(kind.to_owned()),
+        yield_to: Vec::new(),
+        insert_text: text,
+        snippet: false,
+        additional: Vec::new(),
+        handled_mime: Some(URI_LIST.to_owned()),
+    }
+}
+
+pub fn provider_mime_matches(patterns: &[String], items: &[String]) -> bool {
+    patterns.is_empty() || patterns.iter().any(|pattern| items.iter().any(|mime| matches_mime(pattern, mime)))
+}

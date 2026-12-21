@@ -1,0 +1,34 @@
+
+    use super::*;
+    use crate::json_value::parse_strict;
+
+    
+    fn most_specific_rule_wins_and_children_inherit() {
+        let theme = Theme::new(&[
+            parse_strict(r##"{ "settings": { "foreground": "#F8F8F2", "background": "#272822" } }"##).unwrap(),
+            parse_strict(r##"{ "scope": "string", "settings": { "foreground": "#E6DB74" } }"##).unwrap(),
+            parse_strict(r##"{ "scope": "meta.tag string", "settings": { "foreground": "#aaaaaa", "fontStyle": "italic" } }"##).unwrap(),
+            parse_strict(r##"{ "scope": ["string.quoted"], "settings": { "fontStyle": "bold" } }"##).unwrap(),
+        ]);
+        let color = |path: &Rc<ScopeStack>| theme.color_map()[theme.style(path).foreground].clone();
+        let plain = ScopeStack::from_names(&["source.js", "string.quoted.double"]);
+        assert_eq!(color(&plain), "#E6DB74");
+        assert_eq!(theme.style(&plain).font_style, BOLD);
+        let in_tag = ScopeStack::from_names(&["source.js", "meta.tag", "string.unquoted"]);
+        assert_eq!(color(&in_tag), "#AAAAAA");
+        // The deeper `string.quoted` node wins over the parent-scoped rule, as in vscode-textmate.
+        assert_eq!(color(&ScopeStack::from_names(&["source.js", "meta.tag", "string.quoted.double"])), "#E6DB74");
+        assert_eq!(color(&ScopeStack::from_names(&["source.js"])), "#F8F8F2");
+    }
+
+    
+    fn style_cache_drops_dropped_stacks_and_keeps_styles_right() {
+        let theme = Theme::new(&[parse_strict(r##"{ "settings": { "foreground": "#F8F8F2" } }"##).unwrap(), parse_strict(r##"{ "scope": "string", "settings": { "foreground": "#E6DB74" } }"##).unwrap()]);
+        let color = |path: &Rc<ScopeStack>| theme.color_map()[theme.style(path).foreground].clone();
+        for index in 0..10_000 {
+            let names = if index % 2 == 0 { ["source.js", "string"] } else { ["source.js", "comment"] };
+            assert_eq!(color(&ScopeStack::from_names(&names)), if index % 2 == 0 { "#E6DB74" } else { "#F8F8F2" });
+        }
+        assert!(theme.style_cache.borrow().len() <= 4096, "{}", theme.style_cache.borrow().len());
+    }
+pub fn run(){most_specific_rule_wins_and_children_inherit();style_cache_drops_dropped_stacks_and_keeps_styles_right();}

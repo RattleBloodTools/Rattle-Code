@@ -1,0 +1,350 @@
+//! Proposed API allow and deny from exthost/src/proposed_api.rs. The name table is the VS Code 1.151.0 proposal list.
+
+use std::collections::{HashMap, HashSet};
+
+use crate::json::ParseOptions;
+use crate::json_value::Value;
+
+const ALLOWED_ANY_API_PROPOSAL: [&str; 1] = ["ms-vscode.vscode-team-tools"];
+
+const ALL_API_PROPOSALS: [&str; 192] = [
+    "activeComment",
+    "agentEditorComments",
+    "agentsWindowConfiguration",
+    "aiRelatedInformation",
+    "aiSettingsSearch",
+    "aiTextSearchProvider",
+    "authIssuers",
+    "authLearnMore",
+    "authProviderSpecific",
+    "authSession",
+    "authSessionAccountIcon",
+    "authSessionAudience",
+    "authSessionExpiration",
+    "authenticationChallenges",
+    "autoClosingPairBeforeText",
+    "browser",
+    "canonicalUriProvider",
+    "chatArtifactIntegrations",
+    "chatContextProvider",
+    "chatDebug",
+    "chatHooks",
+    "chatInputNotification",
+    "chatOutputRenderer",
+    "chatParticipantAdditions",
+    "chatParticipantPrivate",
+    "chatPromptFiles",
+    "chatProvider",
+    "chatReferenceBinaryData",
+    "chatReferenceDiagnostic",
+    "chatSessionCustomizationProvider",
+    "chatSessionsProvider",
+    "chatStatusItem",
+    "chatTab",
+    "codeActionAI",
+    "codeActionRanges",
+    "codiconDecoration",
+    "commentReactor",
+    "commentReveal",
+    "commentThreadApplicability",
+    "commentingRangeHint",
+    "commentsDraftState",
+    "contribAccessibilityHelpContent",
+    "contribChatEditorInlineGutterMenu",
+    "contribChatResources",
+    "contribCommentEditorActionsMenu",
+    "contribCommentPeekContext",
+    "contribCommentThreadAdditionalMenu",
+    "contribCommentsViewThreadMenus",
+    "contribDebugCreateConfiguration",
+    "contribDiffEditorGutterToolBarMenus",
+    "contribEditSessions",
+    "contribEditorContentMenu",
+    "contribLabelFormatterWorkspaceTooltip",
+    "contribLanguageModelToolSets",
+    "contribMenuBarHome",
+    "contribMergeEditorMenus",
+    "contribMultiDiffEditorMenus",
+    "contribNotebookStaticPreloads",
+    "contribRemoteHelp",
+    "contribShareMenu",
+    "contribSourceControlArtifactGroupMenu",
+    "contribSourceControlArtifactMenu",
+    "contribSourceControlHistoryItemMenu",
+    "contribSourceControlHistoryTitleMenu",
+    "contribSourceControlInputBoxMenu",
+    "contribSourceControlTitleMenu",
+    "contribStatusBarItems",
+    "contribTitleBar",
+    "contribViewContainerTitle",
+    "contribViewsRemote",
+    "contribViewsWelcome",
+    "css",
+    "customEditorDiffs",
+    "customEditorMove",
+    "customEditorOutline",
+    "customTextEditorNavigation",
+    "dataChannels",
+    "debugVisualization",
+    "defaultChatParticipant",
+    "devDeviceId",
+    "diffCommand",
+    "diffContentOptions",
+    "documentDiff",
+    "documentFiltersExclusive",
+    "documentSyntaxHighlighting",
+    "editSessionIdentityProvider",
+    "editorHoverVerbosityLevel",
+    "editorInsets",
+    "embeddings",
+    "envIsConnectionMetered",
+    "environmentPower",
+    "extensionAffinity",
+    "extensionLock",
+    "extensionRuntime",
+    "extensionsAny",
+    "externalUriOpener",
+    "fileSearchProvider",
+    "fileSearchProvider2",
+    "findFiles2",
+    "findTextInFiles",
+    "findTextInFiles2",
+    "fsChunks",
+    "inlineCompletionsAdditions",
+    "interactive",
+    "interactiveWindow",
+    "ipc",
+    "languageModelCapabilities",
+    "languageModelPricing",
+    "languageModelProxy",
+    "languageModelRateLimit",
+    "languageModelSystem",
+    "languageModelThinkingPart",
+    "languageModelToolResultAudience",
+    "languageModelToolSupportsModel",
+    "languageStatusText",
+    "linkPresentation",
+    "mappedEditsProvider",
+    "markdownAlertSyntax",
+    "mcpServerDefinitions",
+    "mcpToolDefinitions",
+    "multiDocumentHighlightProvider",
+    "nativeWindowHandle",
+    "newSymbolNamesProvider",
+    "notebookCellExecution",
+    "notebookControllerAffinityHidden",
+    "notebookDeprecated",
+    "notebookExecution",
+    "notebookKernelSource",
+    "notebookLiveShare",
+    "notebookMessaging",
+    "notebookMime",
+    "notebookReplDocument",
+    "notebookVariableProvider",
+    "notificationTelemetry",
+    "portsAttributes",
+    "profileContentHandlers",
+    "quickDiffProvider",
+    "quickPickItemTooltip",
+    "quickPickSortByLabel",
+    "remoteAgentHost",
+    "remoteCodingAgents",
+    "resolvers",
+    "scmActionButton",
+    "scmArtifactProvider",
+    "scmHistoryProvider",
+    "scmMultiDiffEditor",
+    "scmProviderOptions",
+    "scmSelectedProvider",
+    "scmTextDocument",
+    "scmValidation",
+    "shareProvider",
+    "speech",
+    "statusBarItemTooltip",
+    "structuralDiff",
+    "tabInputMultiDiff",
+    "tabInputTextMerge",
+    "taskExecutionTerminal",
+    "taskPresentationGroup",
+    "taskProblemMatcherStatus",
+    "taskRunOptions",
+    "telemetry",
+    "terminalCompletionProvider",
+    "terminalDataWriteEvent",
+    "terminalDimensions",
+    "terminalExecuteCommandEvent",
+    "terminalQuickFixProvider",
+    "terminalRemoteResolver",
+    "terminalSelection",
+    "terminalShellEnv",
+    "terminalTitle",
+    "testObserver",
+    "testRelatedCode",
+    "textDocumentChangeReason",
+    "textDocumentReadonly",
+    "textEditorDiffInformation",
+    "textSearchComplete2",
+    "textSearchProvider",
+    "textSearchProvider2",
+    "tokenInformation",
+    "toolInvocationApproveCombination",
+    "toolProgress",
+    "treeItemMarkdownLabel",
+    "treeViewActiveItem",
+    "treeViewMarkdownMessage",
+    "treeViewReveal",
+    "tunnelFactory",
+    "tunnels",
+    "valueSelectionInQuickPick",
+    "workbenchMode",
+    "workspaceEditUndoStops",
+    "workspaceFolderLocations",
+    "workspaceTrust",
+];
+
+pub fn all_api_proposals() -> &'static [&'static str] {
+    &ALL_API_PROPOSALS
+}
+
+pub struct Environment {
+    pub is_built: bool,
+    pub is_extension_development: bool,
+    pub quality: Option<String>,
+    pub enabled_proposed_api: Option<Vec<String>>,
+}
+
+pub struct ProposedApi {
+    env_enables_proposed_api_for_all: bool,
+    env_enabled_extensions: HashSet<String>,
+    product_enabled_extensions: HashMap<String, Vec<String>>,
+    is_extension_development: bool,
+}
+
+pub fn enabled_proposed_api(args: &[String]) -> Option<Vec<String>> {
+    let mut ids = Vec::new();
+    let mut present = false;
+    for (index, arg) in args.iter().enumerate() {
+        if let Some(id) = arg.strip_prefix("--enable-proposed-api=") {
+            present = true;
+            ids.push(id.to_string());
+        } else if arg == "--enable-proposed-api" {
+            present = true;
+            if let Some(next) = args.get(index + 1) {
+                if !next.starts_with("--") {
+                    ids.push(next.clone());
+                }
+            }
+        }
+    }
+    if present { Some(ids) } else { None }
+}
+
+pub fn argv_json_arguments(content: &str) -> Vec<String> {
+    let mut errors = Vec::new();
+    let argv = crate::json::parse(content, &mut errors, ParseOptions::default()).unwrap_or(Value::Null);
+    match argv.get("enable-proposed-api") {
+        Some(Value::Array(ids)) => {
+            let mut arguments = Vec::new();
+            for id in ids {
+                if let Some(id) = id.as_str() {
+                    if !id.is_empty() {
+                        arguments.push("--enable-proposed-api".to_owned());
+                        arguments.push(id.to_owned());
+                    }
+                }
+            }
+            arguments
+        }
+        _ => Vec::new(),
+    }
+}
+
+impl ProposedApi {
+    pub fn unbuilt() -> ProposedApi {
+        ProposedApi::new(&Environment { is_built: false, is_extension_development: false, quality: None, enabled_proposed_api: None }, &Value::Null)
+    }
+
+    pub fn new(environment: &Environment, product_enabled_api_proposals: &Value) -> ProposedApi {
+        let env_enabled_extensions: HashSet<String> = environment.enabled_proposed_api.iter().flatten().map(|id| id.to_lowercase()).collect();
+        let stable = environment.quality.as_deref() == Some("stable");
+        let env_enables_proposed_api_for_all = !environment.is_built || (environment.is_extension_development && !stable) || (env_enabled_extensions.is_empty() && environment.enabled_proposed_api.is_some());
+        let mut product_enabled_extensions = HashMap::new();
+        if let Some(entries) = product_enabled_api_proposals.as_object() {
+            for (id, names) in entries.iter() {
+                let key = id.to_lowercase();
+                let mut proposals = Vec::new();
+                if let Some(names) = names.as_array() {
+                    for name in names {
+                        if let Some(name) = name.as_str() {
+                            if ALL_API_PROPOSALS.contains(&name) {
+                                proposals.push(name.to_string());
+                            }
+                        }
+                    }
+                }
+                product_enabled_extensions.insert(key, proposals);
+            }
+        }
+        ProposedApi { env_enables_proposed_api_for_all, env_enabled_extensions, product_enabled_extensions, is_extension_development: environment.is_extension_development }
+    }
+
+    pub fn update(&self, description: &mut Value) -> Vec<String> {
+        let mut errors = Vec::new();
+        let id = description["identifier"]["value"].as_str().unwrap_or_default().to_string();
+        let key = id.to_lowercase();
+        let declared: Vec<String> = description["enabledApiProposals"].as_array().map(|items| items.iter().filter_map(|item| item.as_str().map(str::to_owned)).collect()).unwrap_or_default();
+        let mut proposals = Vec::new();
+        for name in declared {
+            let known = {
+                let proposal = name.as_str();
+                ALL_API_PROPOSALS.contains(&proposal)
+            };
+            if known {
+                proposals.push(name);
+            } else {
+                errors.push(format!("Extension '{key}' wants API proposal '{name}' but that proposal DOES NOT EXIST. Likely, the proposal has been finalized (check 'vscode.d.ts') or was abandoned."));
+            }
+        }
+        if description.get("enabledApiProposals").is_some() {
+            description["enabledApiProposals"] = Value::from(proposals.clone());
+        }
+        let key_ref = key.as_str();
+        if ALLOWED_ANY_API_PROPOSAL.contains(&key_ref) {
+            return errors;
+        }
+        if let Some(product_proposals) = self.product_enabled_extensions.get(&key) {
+            let mut enabled = product_proposals.clone();
+            let delta: Vec<String> = proposals.iter().filter(|name| !product_proposals.iter().any(|kept| kept == *name)).cloned().collect();
+            if !delta.is_empty() {
+                errors.push(format!("Extension '{key}' appears in product.json but enables LESS API proposals than the extension wants.\npackage.json (LOSES): {}\nproduct.json (WINS): {}\nDELTA: {}", join_lines(&proposals), join_lines(product_proposals), join_lines(&delta)));
+                if self.is_extension_development {
+                    let extra = delta.join(", ");
+                    errors.push(format!("Proceeding with EXTRA proposals ({extra}) because extension is in development mode. Still, this EXTENSION WILL BE BROKEN unless product.json is updated."));
+                    enabled.extend(delta);
+                }
+            }
+            description["enabledApiProposals"] = Value::from(enabled);
+            return errors;
+        }
+        if self.env_enables_proposed_api_for_all || self.env_enabled_extensions.contains(&key) {
+            return errors;
+        }
+        if description["isBuiltin"] != true && !proposals.is_empty() {
+            errors.push(format!("Extension '{id} CANNOT USE these API proposals '{}'. You MUST start in extension development mode or use the --enable-proposed-api command line flag", proposals.join(", ")));
+            description["enabledApiProposals"] = Value::Array(Vec::new());
+        }
+        errors
+    }
+}
+
+fn join_lines(names: &[String]) -> String {
+    let mut out = String::new();
+    for (index, name) in names.iter().enumerate() {
+        if index > 0 {
+            out.push('\n');
+        }
+        out.push_str(name);
+    }
+    out
+}
+

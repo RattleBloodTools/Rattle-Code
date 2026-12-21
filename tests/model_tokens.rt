@@ -1,0 +1,10 @@
+use super::*;
+fn token(line:usize,start:u32,end:u32)->SemanticToken{ SemanticToken{line,start,end,style:TokenStyle::default()} }
+fn change(l:usize,c:usize,el:usize,ec:usize,t:&str)->ContentChange{ContentChange{start_line:l,start_column:c,end_line:el,end_column:ec,range_offset:0,range_length:0,text:t.to_owned()}}
+pub fn run(){
+ let mut tokens=vec![token(0,2,5),token(1,0,3)];
+ apply_content_change(&mut tokens,&change(1,1,1,1,"abc")); assert_eq!(tokens,vec![token(0,5,8),token(1,0,3)]);
+ apply_content_change(&mut tokens,&change(1,1,1,4,"")); assert_eq!(tokens,vec![token(0,2,5),token(1,0,3)]);
+ apply_content_change(&mut tokens,&change(1,1,1,1,"x\n")); assert_eq!(tokens,vec![token(1,2,5),token(2,0,3)]);
+ let mut model=ModelSemanticTokens::default(); model.set(tokens.clone(),true); model.pending_changes=Some(Vec::new()); let edit=change(1,1,1,1,"z"); model.accept_edit(&edit); assert_eq!(model.pending_changes,Some(vec![edit])); assert!(model.complete);
+}

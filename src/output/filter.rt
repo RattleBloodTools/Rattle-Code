@@ -1,0 +1,233 @@
+//! The Output view's filters (outputServices.ts `OutputViewFilters`) and the log entries they apply to
+//! (outputChannelModel.ts `parseLogEntryAt`, outputView.ts `FilterController`).
+
+use std::ops::Range;
+
+
+
+
+use crate::editor_coords::Position;
+
+/// Parse a fixed-format log header with its level and optional category.
+pub(super) fn header(text:&str)->Option<(i64,Level,Option<String>,usize)>{
+    let stamp=text.get(..23)?;let timestamp=timestamp_utc(stamp)?;
+    let tail=text.get(23..)?;let ws=tail.chars().next()?.len_utf8();if !tail.chars().next()?.is_whitespace(){return None;}
+    let level=tail.get(ws..)?.strip_prefix('[')?;let close=level.find(']')?;
+    let kind=match &level[..close]{"trace"=>Level::Trace,"debug"=>Level::Debug,"info"=>Level::Info,"warning"=>Level::Warning,"error"=>Level::Error,_=>return None};
+    let end=23+ws+1+close+1;let after=&text[end..];let c=after.chars().next()?;if !c.is_whitespace(){return None;}
+    let category=after[c.len_utf8()..].strip_prefix('[').and_then(|t|t.find(']').map(|n|t[..n].to_owned()));
+    Some((timestamp,kind,category,end))
+}
+/// Fixed UTC policy for generated logs and parsed log headers; local-zone conversion not ported.
+pub fn timestamp_utc(s:&str)->Option<i64>{
+    let b=s.as_bytes();if b.len()!=23||![4,7,10,13,16,19].iter().zip([b'-',b'-',b' ',b':',b':',b'.']).all(|(i,c)|b[*i]==c){return None;}
+    let number=|a:usize,z:usize|->Option<i64>{let t=s.get(a..z)?;if !t.bytes().all(|c|c.is_ascii_digit()){return None;}t.parse().ok()};
+    let y=number(0,4)?;let m=number(5,7)?;let d=number(8,10)?;let h=number(11,13)?;let min=number(14,16)?;let sec=number(17,19)?;let ms=number(20,23)?;
+    let leap=y%4==0&&(y%100!=0||y%400==0);let days=[31,if leap{29}else{28},31,30,31,30,31,31,30,31,30,31];
+    if m<1||m>12||d<1||d>days[m as usize-1]||h>23||min>59||sec>59{return None;}
+    let y=y-if m<=2{1}else{0};let era=y.div_euclid(400);let yoe=y-era*400;let mp=m+if m>2{-3}else{9};let doy=(153*mp+2)/5+d-1;let doe=yoe*365+yoe/4-yoe/100+doy;
+    let days=era*146097+doe-719468;Some((((days*24+h)*60+min)*60+sec)*1000+ms)
+}
+
+
+/// `LogLevel` of an entry, by its `[level]` header.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Level {
+    Trace,
+    Debug,
+    Info,
+    Warning,
+    Error,
+}
+
+/// `ILogEntry`: 0-based model lines, the header line first.
+#[derive(Clone, Debug, PartialEq)]
+pub struct LogEntry {
+    pub lines: Range<usize>,
+    /// `new Date(header).getTime()`: the header's local time in milliseconds since the epoch.
+    pub timestamp: i64,
+    pub level: Level,
+    pub category: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct Filters {
+    pub text: String,
+    pub include: Vec<String>,
+    pub exclude: Vec<String>,
+    pub trace: bool,
+    pub debug: bool,
+    pub info: bool,
+    pub warning: bool,
+    pub error: bool,
+    /// `,channel:category,` of each hidden category.
+    pub categories: String,
+}
+
+impl Default for Filters {
+    fn default() -> Self {
+        Filters { text: String::new(), include: Vec::new(), exclude: Vec::new(), trace: true, debug: true, info: true, warning: true, error: true, categories: ",".into() }
+    }
+}
+
+impl Filters {
+    /// `set text`: comma separated patterns; `!` excludes. A quoted pattern keeps its quotes and its commas.
+    pub fn set_text(&mut self, text: &str) {
+        self.text = text.to_owned();
+        self.include.clear();
+        self.exclude.clear();
+        for pattern in split_by_comma_respecting_quotes(text) {
+            let trimmed = pattern.trim();
+            match trimmed.strip_prefix('!') {
+                Some(negative) if !negative.trim().is_empty() => self.exclude.push(negative.trim().to_owned()),
+                Some(_) => {}
+                None if !trimmed.is_empty() => self.include.push(trimmed.to_owned()),
+                None => {}
+            }
+        }
+    }
+
+    pub fn level_shown(&self, level: Level) -> bool {
+        match level {
+            Level::Trace => self.trace,
+            Level::Debug => self.debug,
+            Level::Info => self.info,
+            Level::Warning => self.warning,
+            Level::Error => self.error,
+        }
+    }
+
+    pub fn level_mut(&mut self, level: Level) -> &mut bool {
+        match level {
+            Level::Trace => &mut self.trace,
+            Level::Debug => &mut self.debug,
+            Level::Info => &mut self.info,
+            Level::Warning => &mut self.warning,
+            Level::Error => &mut self.error,
+        }
+    }
+
+    pub fn toggle_category(&mut self, category: &str) {
+        match self.has_category(category) {
+            true => self.categories = self.categories.replace(&format!(",{category},"), ","),
+            false => self.categories = format!("{}{category},", self.categories),
+        }
+    }
+
+    pub fn has_category(&self, category: &str) -> bool {
+        category != "," && self.categories.contains(&format!(",{category},"))
+    }
+
+    /// `OutputViewPane.checkMoreFilters`: the filter button shows as checked.
+    pub fn more_filters(&self, channel: Option<&str>) -> bool {
+        let hidden_category = channel.is_some_and(|channel| self.categories.contains(&format!(",{channel}:")));
+        !self.trace || !self.debug || !self.info || !self.warning || !self.error || hidden_category
+    }
+
+    /// `FilterController.compute`: the model lines the filters hide, ascending, and the include pattern matches in
+    /// the shown ones; with log entries an entry hides whole, else each line on its own.
+    pub fn compute(&self, lines: &[String], entries: &[LogEntry], channel: &str) -> (Vec<Range<usize>>, Vec<Range<Position>>) {
+        let mut hidden = Vec::new();
+        let mut matches = Vec::new();
+        let patterns = !self.include.is_empty() || !self.exclude.is_empty();
+        let include=&self.include;
+        let exclude=&self.exclude;
+        // `shouldShowLine`: no exclude pattern matches, and an include pattern does when there are any.
+        let should_show = |range: Range<usize>, matches: &mut Vec<Range<Position>>| {
+            let texts = &lines[range.clone()];
+            if exclude.iter().any(|pattern| texts.iter().any(|text| !plain_matches(pattern,text).is_empty())) {
+                return false;
+            }
+            let mut shown = include.is_empty();
+            for pattern in include {
+                for (line, text) in range.clone().zip(texts) {
+                    let column = |byte: usize| text[..byte].chars().count();
+                    for found in plain_matches(pattern,text) {
+                        shown = true;
+                        matches.push(Position::new(line, column(found.start))..Position::new(line, column(found.end)));
+                    }
+                }
+            }
+            shown
+        };
+        if !entries.is_empty() {
+            for entry in entries {
+                let category_hidden = entry.category.as_ref().is_some_and(|category| self.has_category(&format!("{channel}:{category}")));
+                if !self.level_shown(entry.level) || category_hidden || (patterns && !should_show(entry.lines.clone(), &mut matches)) {
+                    hidden.push(entry.lines.clone());
+                }
+            }
+            return (hidden, matches);
+        }
+        if !patterns {
+            return (hidden, matches);
+        }
+        for line in 0..lines.len() {
+            if !should_show(line..line + 1, &mut matches) {
+                hidden.push(line..line + 1);
+            }
+        }
+        (hidden, matches)
+    }
+}
+
+/// `shouldShowLine` patterns match as plain text, ignoring case (`findMatches(pattern, range, false, false)`).
+fn plain_matches(pattern:&str,text:&str)->Vec<Range<usize>> {
+    // Preserve original UTF-8 byte offsets while using simple Unicode folding.
+    let folded=|c:char|c.to_lowercase().next().unwrap_or(c);
+    let needle:Vec<char>=pattern.chars().map(folded).collect();let chars:Vec<(usize,char)>=text.char_indices().collect();let mut result=Vec::new();let mut i=0;
+    if needle.is_empty(){return result;}
+    while i+needle.len()<=chars.len(){if chars[i..i+needle.len()].iter().zip(&needle).all(|((_,c),n)|folded(*c)==*n){let end=chars.get(i+needle.len()).map_or(text.len(),|(b,_)|*b);result.push(chars[i].0..end);i+=needle.len();}else{i+=1;}}
+    result
+}
+
+fn split_by_comma_respecting_quotes(text: &str) -> Vec<String> {
+    let mut patterns = Vec::new();
+    let mut current = String::new();
+    let mut in_quotes = false;
+    for char in text.chars() {
+        match char {
+            '"' => {
+                in_quotes = !in_quotes;
+                current.push(char);
+            }
+            ',' if !in_quotes => {
+                if !current.is_empty() {
+                    patterns.push(std::mem::take(&mut current));
+                }
+            }
+            _ => current.push(char),
+        }
+    }
+    if !current.is_empty() {
+        patterns.push(current);
+    }
+    patterns
+}
+
+/// `parseLogEntries` over a whole text: an entry runs from its header line to the line before the next header; the
+/// text's last empty line belongs to none. A text whose first line is no header has no entries.
+/// `new Date('2023-10-15 14:30:45.123').getTime()`: a date and time without a zone is local time.
+pub fn parse_log_entries(lines: &[String]) -> Vec<LogEntry> {
+    let header = |line:usize|header(&lines[line]);
+    let mut entries = Vec::new();
+    if lines.is_empty() || header(0).is_none() {
+        return entries;
+    }
+    let last = lines.len() - 1;
+    let mut line = 0;
+    while line < lines.len() {
+        let Some(captures) = header(line) else {
+            line += 1;
+            continue;
+        };
+        let (timestamp,level,category,_)=captures;
+        let mut end = line;
+        while end < last && header(end + 1).is_none() && !(end + 1 == last && lines[last].is_empty()) {
+            end += 1;
+        }
+        entries.push(LogEntry { lines: line..end + 1, timestamp, level, category });
+        line = end + 1;
+    }
+    entries
+}

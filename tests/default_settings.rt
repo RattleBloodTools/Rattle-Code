@@ -1,0 +1,151 @@
+use crate::json_value::Value;
+use crate::config_registry::Registry;
+use crate::config_service::Target;
+
+
+use super::{fix_setting_links, raw_default_settings, registered_groups};
+
+fn registry() -> Registry {
+    let mut registry = Registry::default();
+    let contribution = Value::Object(vec![("contributes".to_string(),Value::Object(vec![("configuration".to_string(),Value::Object(vec![("title".to_string(),Value::String("Sample".to_string())),("properties".to_string(),Value::Object(vec![("sample.b".to_string(),Value::Object(vec![("type".to_string(),Value::String("string".to_string())),("default".to_string(),Value::String("x".to_string())),("description".to_string(),Value::String("Second.\nSee `#sample.a#`.".to_string())),("scope".to_string(),Value::String("resource".to_string()))].into_iter().collect())),("sample.a".to_string(),Value::Object(vec![("type".to_string(),Value::String("string".to_string())),("enum".to_string(),Value::Array(vec![Value::String("one".to_string()),Value::String("two".to_string())])),("enumDescriptions".to_string(),Value::Array(vec![Value::String("First one".to_string()),Value::String("".to_string())])),("default".to_string(),Value::String("one".to_string())),("markdownDescription".to_string(),Value::String("First.".to_string())),("scope".to_string(),Value::String("application".to_string()))].into_iter().collect())),("sample.c".to_string(),Value::Object(vec![("type".to_string(),Value::String("object".to_string())),("default".to_string(),Value::Object(vec![("size".to_string(),Value::from(2.0))].into_iter().collect())),("description".to_string(),Value::String("Third.".to_string())),("deprecationMessage".to_string(),Value::String("Gone.".to_string()))].into_iter().collect()))].into_iter().collect()))].into_iter().collect()))].into_iter().collect()))].into_iter().collect());
+    registry.register_configuration("pub.sample", &contribution);
+    registry.finish();
+    registry
+}
+
+
+fn the_raw_default_settings_list_each_setting_with_its_comments_sorted_by_key() {
+    let expected = [
+        "{",
+        "\t// Sample",
+        "\t// First.",
+        "\t//  - one: First one",
+        "\t//  - two",
+        "\t\"sample.a\": \"one\",",
+        "",
+        "\t// Second.",
+        "\t// See `sample.a`.",
+        "\t\"sample.b\": \"x\",",
+        "",
+        "\t// Gone.",
+        "\t// Third.",
+        "\t\"sample.c\": {",
+        "\t\t\"size\": 2",
+        "\t},",
+        "",
+        "}",
+    ];
+    assert_eq!(raw_default_settings(&registry()), expected.join("\n"));
+}
+
+/// preferencesModels.test.ts `DefaultSettings`, through the extension point: it titles an untitled node with the
+/// extension's name (configurationExtensionPoint.ts `handleConfiguration`), so "merges untitled group into titled
+/// group if id matches" has no extension counterpart.
+
+fn default_settings_group_cases() {
+    let groups_of = |contributions: &[(&str, crate::json_value::Value)]| {
+        let mut registry = Registry::default();
+        for (extension, nodes) in contributions {
+            registry.register_configuration(extension, &Value::Object(vec![("contributes".to_string(),Value::Object(vec![("configuration".to_string(),nodes.clone().into())].into_iter().collect()))].into_iter().collect()));
+        }
+        registry.finish();
+        registered_groups(&registry, Target::UserLocal)
+    };
+    let node = |id: &str, title: Option<&str>, key: &str| {
+        let mut node = Value::Object(vec![("id".to_string(),id.clone().into()),("properties".to_string(),Value::Object(vec![(key.to_string(),Value::Object(vec![("type".to_string(),Value::String("string".to_string())),("default".to_string(),Value::String("value".to_string()))].into_iter().collect()))].into_iter().collect()))].into_iter().collect());
+        if let Some(title) = title {
+            node["title"] = title.clone().into();
+        }
+        node
+    };
+    let summary = |groups: Vec<super::SettingsGroup>| -> Vec<(String, String, Vec<String>)> {
+        groups.into_iter().map(|group| (group.id, group.title, group.settings.into_iter().map(|setting| setting.key).collect())).collect()
+    };
+    let strings = |items: &[&str]| items.iter().map(|item| item.to_string()).collect::<Vec<_>>();
+
+    let deprecated = Value::Object(vec![("id".to_string(),Value::String("deprecatedSettings".to_string())),("title".to_string(),Value::String("Deprecated Settings".to_string())),("properties".to_string(),Value::Object(vec![("test.deprecatedSetting".to_string(),Value::Object(vec![("type".to_string(),Value::String("boolean".to_string())),("default".to_string(),Value::from(false)),("deprecationMessage".to_string(),Value::String("Use the replacement setting.".to_string())),("deprecationMessageSeverity".to_string(),Value::String("info".to_string())),("deprecationMessageShowInSettings".to_string(),Value::from(true))].into_iter().collect()))].into_iter().collect()))].into_iter().collect());
+    let setting = &groups_of(&[("test.extension", Value::Array(vec![deprecated.clone().into()]))])[0].settings[0];
+    assert_eq!((setting.deprecation_is_info, setting.deprecation_show_in_settings), (true, true), "preserves deprecation message presentation");
+
+    let groups = groups_of(&[("test.extension", Value::Array(vec![node("config1", Some("Group 1"), "test.setting1"), node("config2", Some("Group 2"), "test.setting2")]))]);
+    assert_eq!(summary(groups), [("config1".into(), "Group 1".into(), strings(&["test.setting1"])), ("config2".into(), "Group 2".into(), strings(&["test.setting2"]))], "by title");
+
+    let groups = groups_of(&[("test.extension", Value::Array(vec![node("group1", None, "test.setting1"),node("group1", None, "test.setting2")]))]);
+    assert_eq!(summary(groups), [("group1".into(), "test.extension".into(), strings(&["test.setting1", "test.setting2"]))], "by id without a title");
+
+    let groups = groups_of(&[("test.extension", Value::Array(vec![node("group1", Some("Title 1"), "test.setting1"), node("group1", Some("Title 2"), "test.setting2")]))]);
+    assert_eq!(groups.iter().map(|group| group.title.as_str()).collect::<Vec<_>>(), ["Title 1", "Title 2"], "same id, different titles");
+
+    for title in [Some("Title 1"), None] {
+        let groups = groups_of(&[("test.extension1", Value::Array(vec![node("group1", title, "test.setting1")])), ("test.extension2", Value::Array(vec![node("group1", title, "test.setting2")]))]);
+        let extensions: Vec<_> = groups.iter().map(|group| group.extension_id.as_deref()).collect();
+        assert_eq!(extensions, [Some("test.extension1"), Some("test.extension2")], "same id and title {title:?}, different extensions");
+    }
+
+    let groups = groups_of(&[("test.extension", Value::Array(vec![node("test.extension", Some("Group 1"), "test.setting1"), node("test.extension", Some("Group 2"), "test.setting2")]))]);
+    assert_eq!(groups.iter().map(|group| group.title.as_str()).collect::<Vec<_>>(), ["Group 1", "Group 2"], "extension id as group id");
+
+    let mut first = node("group1", Some("Group 1"), "test.setting1");
+    first["order"] = Value::from(2);
+    let mut second = node("group2", Some("Group 2"), "test.setting2");
+    second["order"] = Value::from(1);
+    let groups = groups_of(&[("test.extension", Value::Array(vec![first.clone().into(),second.clone().into()]))]);
+    assert_eq!(groups.iter().map(|group| group.title.as_str()).collect::<Vec<_>>(), ["Group 2", "Group 1"], "sorts groups by order");
+}
+
+
+fn folder_targets_keep_only_resource_scoped_settings() {
+    let groups = registered_groups(&registry(), Target::WorkspaceFolder);
+    let keys: Vec<_> = groups.iter().flat_map(|group| group.settings.iter().map(|setting| setting.key.as_str())).collect();
+    assert_eq!(keys, ["sample.b"]);
+}
+
+
+fn language_defaults_come_first_with_each_override_on_its_own_line() {
+    let mut registry = Registry::default();
+    let contribution = Value::Object(vec![("contributes".to_string(),Value::Object(vec![("configuration".to_string(),Value::Object(vec![("title".to_string(),Value::String("Sample".to_string())),("properties".to_string(),Value::Object(vec![("sample.a".to_string(),Value::Object(vec![("type".to_string(),Value::String("string".to_string())),("default".to_string(),Value::String("x".to_string())),("description".to_string(),Value::String("A.".to_string()))].into_iter().collect()))].into_iter().collect()))].into_iter().collect())),("configurationDefaults".to_string(),Value::Object(vec![("[lang]".to_string(),Value::Object(vec![("editor.tabSize".to_string(),Value::from(2.0)),("editor.quickSuggestions".to_string(),Value::Object(vec![("strings".to_string(),Value::String("on".to_string()))].into_iter().collect()))].into_iter().collect()))].into_iter().collect()))].into_iter().collect()))].into_iter().collect());
+    registry.register_configuration("pub.sample", &contribution);
+    registry.register_configuration_defaults("pub.sample", &contribution);
+    registry.finish();
+    let expected = [
+        "{",
+        "\t// Default Language Configuration Overrides",
+        "\t// Configure settings to be overridden for lang.",
+        "\t\"[lang]\":  {",
+        "\t\t\"editor.tabSize\": 2,",
+        "\t\t\"editor.quickSuggestions\": {",
+        "\t\t\t\t\"strings\": \"on\"",
+        "\t\t}",
+        "\t},",
+        "",
+        "\t// Sample",
+        "\t// A.",
+        "\t\"sample.a\": \"x\",",
+        "",
+        "}",
+    ];
+    assert_eq!(raw_default_settings(&registry), expected.join("\n"));
+}
+
+
+fn setting_links_lose_their_hashes_only_when_closed() {
+    assert_eq!(fix_setting_links("a `#b.c#` and `#d`"), "a `b.c` and `#d`");
+}
+
+
+fn localized_core_settings_keep_enum_order_and_untranslated_options() {
+    let registry = Registry::core();
+    let key = "editor.lineNumbers";
+    let property = registry.property(key).unwrap();
+    let parse = || super::parse_setting(key, property, Target::UserLocal).unwrap();
+    let original = parse().enum_descriptions.unwrap();
+    let _pack = crate::nls::test_pack::set(Value::Object(vec![("vs/editor/common/config/editorOptions".to_string(),Value::Object(vec![("lineNumbers".to_string(),Value::String("Numery wierszy".to_string())),("lineNumbers.on".to_string(),Value::String("Wyświetl numery".to_string()))].into_iter().collect()))].into_iter().collect()));
+    let setting = parse();
+    assert_eq!(setting.description, ["Numery wierszy"]);
+    let options = setting.enum_descriptions.unwrap();
+    assert_eq!(options[1], "Wyświetl numery");
+    assert_eq!(options[0], original[0]);
+    assert_eq!(options[2..], original[2..]);
+}
+
+pub fn run(){the_raw_default_settings_list_each_setting_with_its_comments_sorted_by_key();default_settings_group_cases();folder_targets_keep_only_resource_scoped_settings();language_defaults_come_first_with_each_override_on_its_own_line();setting_links_lose_their_hashes_only_when_closed();localized_core_settings_keep_enum_order_and_untranslated_options();}

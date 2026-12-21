@@ -1,0 +1,15 @@
+
+    use super::*;
+    use std::time::Duration;
+
+    pub fn formats_like_javascript_dates() {
+        // new Date(1795523940000): 2026-11-24T12:39:00.000Z
+        let time = SystemTime::UNIX_EPOCH + Duration::from_secs(1_795_523_940);
+        assert_eq!(logs_folder_name(time), "20261124T123900");
+        assert_eq!(utc_string(time), "Tue, 24 Nov 2026 12:39:00 GMT");
+        assert_eq!(utc_string(SystemTime::UNIX_EPOCH + Duration::from_secs(951_782_400)), "Tue, 29 Feb 2000 00:00:00 GMT");
+    }
+
+pub fn run() {
+    formats_like_javascript_dates();
+}

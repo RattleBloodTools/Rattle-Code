@@ -1,0 +1,196 @@
+use super::*;
+fn encode(dto: &SemanticTokensDto) -> Vec<u8> {
+    let mut values = Vec::new();
+    match dto {
+        SemanticTokensDto::Full { id, data } => {
+            values.extend([*id, 1, data.len() as u32]);
+            values.extend(data);
+        }
+        SemanticTokensDto::Delta { id, deltas } => {
+            values.extend([*id, 2, deltas.len() as u32]);
+            for delta in deltas {
+                let data = delta.data.as_deref().unwrap_or_default();
+                values.extend([delta.start, delta.delete_count, data.len() as u32]);
+                values.extend(data);
+            }
+        }
+    }
+    values.iter().flat_map(|value| value.to_le_bytes()).collect()
+}
+
+fn assert_round_trip(dto: SemanticTokensDto) {
+    assert_eq!(decode_semantic_tokens_dto(&encode(&dto)), Some(dto));
+}
+
+const PACKED: u32 = (1 << 24) + (2 << 16) + (3 << 8) + 4;
+
+
+fn dto_full_encoding() {
+    assert_round_trip(SemanticTokensDto::Full { id: 12, data: vec![PACKED] });
+}
+
+
+fn dto_delta_encoding() {
+    assert_round_trip(SemanticTokensDto::Delta {
+        id: 12,
+        deltas: vec![
+            SemanticTokensEdit { start: 0, delete_count: 4, data: None },
+            SemanticTokensEdit { start: 15, delete_count: 0, data: Some(vec![PACKED]) },
+            SemanticTokensEdit { start: 27, delete_count: 5, data: Some(vec![PACKED, 1, 2, 3, 4, 5, 6, 7, 8, 9]) },
+        ],
+    });
+}
+
+
+fn dto_partial_array_buffer() {
+    let shared = [PACKED, 1, 2, 3, 4, 5, PACKED];
+    assert_round_trip(SemanticTokensDto::Delta {
+        id: 12,
+        deltas: vec![SemanticTokensEdit { start: 0, delete_count: 4, data: Some(shared[..1].to_vec()) }, SemanticTokensEdit { start: 15, delete_count: 0, data: Some(shared[1..].to_vec()) }],
+    });
+}
+
+/// issue #94521: unusual backing array buffer.
+
+fn dto_misaligned_buffer() {
+    let dto = SemanticTokensDto::Full { id: 5, data: vec![1, 2, 3, 4, 5] };
+    let encoded = encode(&dto);
+    for (prefix, suffix) in [(1, 1), (1, 4), (4, 1), (4, 4)] {
+        let mut wrapped = vec![0u8; prefix];
+        wrapped.extend(&encoded);
+        wrapped.extend(vec![0u8; suffix]);
+        assert_eq!(decode_semantic_tokens_dto(&wrapped[prefix..prefix + encoded.len()]), Some(dto.clone()), "{prefix} {suffix}");
+    }
+}
+
+
+fn dto_truncated_reply() {
+    let encoded = encode(&SemanticTokensDto::Full { id: 5, data: vec![1, 2, 3] });
+    assert_eq!(decode_semantic_tokens_dto(&encoded[..encoded.len() - 4]), None);
+    assert_eq!(decode_semantic_tokens_dto(&encoded[..encoded.len() - 1]), None);
+}
+
+
+fn edits_apply_back_to_front() {
+    let previous = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9];
+    let edits = [SemanticTokensEdit { start: 2, delete_count: 3, data: Some(vec![20, 21]) }, SemanticTokensEdit { start: 8, delete_count: 0, data: Some(vec![80]) }];
+    assert_eq!(apply_semantic_tokens_edits(&previous, &edits), Ok(vec![0, 1, 20, 21, 5, 6, 7, 80, 8, 9]));
+    assert_eq!(apply_semantic_tokens_edits(&previous, &[]), Ok(previous.to_vec()));
+}
+
+/// documentSemanticTokens.test.ts 'issue #149412: VS Code hangs when bad semantic token data is received'.
+
+fn edit_start_past_the_previous_data_is_rejected() {
+    let previous = [4294967293, 0, 7, 16, 0, 1, 4, 3, 11, 1];
+    let edits = [SemanticTokensEdit { start: 4294967276, delete_count: 0, data: Some(vec![2, 0, 3, 11, 0]) }];
+    assert_eq!(apply_semantic_tokens_edits(&previous, &edits), Err(InvalidSemanticTokensEdit::Start { edit_index: 0, start: 4294967276, previous_length: 10 }));
+}
+
+/// documentSemanticTokens.test.ts 'issue #322571: semantic token edits cannot delete more data than the previous result contains'.
+
+fn edit_deleting_more_than_the_previous_data_is_rejected() {
+    let edits = [SemanticTokensEdit { start: 0, delete_count: 6, data: None }];
+    assert_eq!(apply_semantic_tokens_edits(&[0, 0, 1, 0, 0], &edits), Err(InvalidSemanticTokensEdit::DeleteCount { previous_length: 5, delta_length: -6 }));
+}
+
+/// The semanticTokensProviderStyling.test.ts theme: type `stN` has foreground `N`, 0 being none.
+fn numbered_style(token_type: &str, _modifiers: &[&str], _language: &str) -> TokenStyle {
+    let number: u32 = token_type[2..].parse().unwrap();
+    TokenStyle { foreground: (number != 0).then(|| number.to_string()), ..Default::default() }
+}
+
+fn legend(types: usize, modifiers: usize) -> SemanticTokensLegend {
+    SemanticTokensLegend { token_types: (0..types).map(|i| format!("st{i}")).collect(), token_modifiers: (0..modifiers).map(|i| format!("stm{i}")).collect() }
+}
+
+/// `(line, start, end, foreground)` of every range.
+fn flatten(lines: &[Vec<StyledRange>]) -> Vec<(usize, u32, u32, String)> {
+    let mut result = Vec::new();
+    for (line, ranges) in lines.iter().enumerate() {
+        for range in ranges {
+            result.push((line, range.start, range.end, range.style.foreground.clone().unwrap()));
+        }
+    }
+    result
+}
+
+fn ranges(expected: &[(usize, u32, u32, u32)]) -> Vec<(usize, u32, u32, String)> {
+    expected.iter().map(|&(line, start, end, foreground)| (line, start, end, foreground.to_string())).collect()
+}
+
+
+fn issue_134973_invalid_semantic_tokens_should_be_handled_better() {
+    let mut styling = SemanticTokensProviderStyling::new(legend(11, 0));
+    
+    let data = [
+        0, 13, 16, 1, 0,
+        1, 2, 6, 2, 0,
+        0, 7, 6, 3, 0,
+        0, 15, 8, 4, 0,
+        0, 17, 1, 5, 0,
+        0, 7, 5, 6, 0,
+        1, 12, 8, 7, 0,
+        0, 19, 5, 8, 0,
+        0, 7, 1, 9, 0,
+        0, 4294967294, 5, 10, 0,
+    ];
+    let lines = to_multiline_tokens(&data, &mut styling, "java", 3, &numbered_style);
+    let expected = [(0, 13, 29, 1), (1, 2, 8, 2), (1, 9, 15, 3), (1, 24, 32, 4), (1, 41, 42, 5), (1, 48, 53, 6), (2, 12, 20, 7), (2, 31, 36, 8), (2, 38, 39, 9)];
+    assert_eq!(flatten(&lines), ranges(&expected));
+}
+
+
+fn issue_148651_negative_token_values_do_not_hang() {
+    let mut styling = SemanticTokensProviderStyling::new(legend(10, 3));
+    
+    let data = [
+        0, 0, 3, 0, 0,
+        0, 4, 2, 2, 0,
+        0, 2, 3, 8, 0,
+        0, 3, 1, 9, 0,
+        0, 1, 1, 10, 0,
+        0, 1, 4, 8, 0,
+        0, 4, 4294967292, 2, 0,
+        0, 4294967292, 4294967294, 8, 0,
+        0, 4294967294, 1, 9, 0,
+        0, 1, 1, 10, 0,
+        0, 1, 3, 8, 0,
+        0, 3, 4294967291, 8, 0,
+        0, 4294967291, 1, 9, 0,
+        0, 1, 1, 10, 0,
+        0, 1, 4, 8, 0,
+    ];
+    let lines = to_multiline_tokens(&data, &mut styling, "dockerfile", 1, &numbered_style);
+    assert_eq!(flatten(&lines), ranges(&[(0, 4, 6, 2), (0, 6, 9, 8), (0, 9, 10, 9), (0, 11, 15, 8)]));
+}
+
+
+fn issue_149130_overlapping_token_after_wrapped_delta() {
+    let mut styling = SemanticTokensProviderStyling::new(legend(6, 3));
+    let data = [0, 11, 1, 1, 0, 0, 4, 1, 1, 0, 0, 4294967289, 1, 1, 0];
+    let lines = to_multiline_tokens(&data, &mut styling, "q", 1, &numbered_style);
+    assert_eq!(flatten(&lines), ranges(&[(0, 11, 12, 1), (0, 15, 16, 1)]));
+}
+
+
+fn get_metadata_passes_legend_modifiers() {
+    let mut styling = SemanticTokensProviderStyling::new(SemanticTokensLegend { token_types: vec!["variable".into()], token_modifiers: vec!["static".into(), "readonly".into(), "async".into()] });
+    let style_of = |_: &str, modifiers: &[&str], language: &str| TokenStyle { foreground: Some(format!("{}:{language}", modifiers.join(","))), ..Default::default() };
+    assert_eq!(styling.get_metadata(0, 0b1101, "rust", &style_of).unwrap().foreground.as_deref(), Some("static,async:rust"));
+    assert_eq!(styling.get_metadata(1, 0, "rust", &style_of), None);
+}
+
+pub fn run(){
+dto_full_encoding();
+dto_delta_encoding();
+dto_partial_array_buffer();
+dto_misaligned_buffer();
+dto_truncated_reply();
+edits_apply_back_to_front();
+edit_start_past_the_previous_data_is_rejected();
+edit_deleting_more_than_the_previous_data_is_rejected();
+issue_134973_invalid_semantic_tokens_should_be_handled_better();
+issue_148651_negative_token_values_do_not_hang();
+issue_149130_overlapping_token_after_wrapped_delta();
+get_metadata_passes_legend_modifiers();
+}

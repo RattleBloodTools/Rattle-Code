@@ -1,0 +1,110 @@
+//! package.json interpretation from exthost/src/scan.rs. Folder walks and package.nls.json reads stay with the caller.
+
+use crate::json_value::{Map, Value};
+
+pub const REMOVED_BUILTINS: [&str; 5] = ["copilot", "github-authentication", "microsoft-authentication", "prompt-basics", "tunnel-forwarding"];
+const TEST_BUILTINS: [&str; 4] = ["vscode-api-tests", "vscode-colorize-tests", "vscode-colorize-perf-tests", "vscode-test-resolver"];
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct ScannedExtension {
+    pub id: String,
+    pub location: String,
+    pub version: String,
+    pub engines_vscode: String,
+    pub activation_events: Vec<String>,
+    pub main: Option<String>,
+    pub contributes_keys: Vec<String>,
+    pub description: Value,
+}
+
+impl ScannedExtension {
+    pub fn has_code(&self) -> bool {
+        self.description.get("main").is_some()
+    }
+}
+
+pub fn is_scanned_builtin_folder(name: &str) -> bool {
+    !REMOVED_BUILTINS.contains(&name) && !TEST_BUILTINS.contains(&name)
+}
+
+pub fn extension_identifier(id: &str) -> Value {
+    let mut map = Map::new();
+    map.insert("value".into(), Value::from(id));
+    map.insert("_lower".into(), Value::from(id.to_lowercase()));
+    Value::Object(map)
+}
+
+pub fn file_uri(path: &str) -> Value {
+    let mut map = Map::new();
+    map.insert("$mid".into(), Value::from(1u64));
+    map.insert("scheme".into(), Value::from("file"));
+    map.insert("authority".into(), Value::from(""));
+    map.insert("path".into(), Value::from(path));
+    map.insert("query".into(), Value::from(""));
+    map.insert("fragment".into(), Value::from(""));
+    Value::Object(map)
+}
+
+pub fn replace_nls_placeholders(value: &mut Value, messages: &Map) {
+    match value {
+        Value::String(text) => {
+            if let Some(key) = text.strip_prefix('%').and_then(|rest| rest.strip_suffix('%')) {
+                let message = match messages.get(key) {
+                    Some(Value::String(message)) => Some(message.clone()),
+                    Some(Value::Object(entry)) => entry.get("message").and_then(Value::as_str).map(str::to_owned),
+                    _ => None,
+                };
+                if let Some(message) = message {
+                    *text = message;
+                }
+            }
+        }
+        Value::Array(items) => {
+            for item in items {
+                replace_nls_placeholders(item, messages);
+            }
+        }
+        Value::Object(fields) => {
+            for (_, field) in fields.iter_mut() {
+                replace_nls_placeholders(field, messages);
+            }
+        }
+        _ => {}
+    }
+}
+
+pub fn scan_package(folder: &str, manifest: &Value, messages: Option<&Map>, is_builtin: bool) -> Result<ScannedExtension, String> {
+    let mut manifest = manifest.clone();
+    if manifest.as_object().is_none() {
+        return Err(format!("{folder} package.json is not an object"));
+    }
+    let publisher = manifest.get("publisher").and_then(Value::as_str).unwrap_or("undefined_publisher").to_string();
+    let name = manifest.get("name").and_then(Value::as_str).ok_or_else(|| format!("{folder} has no name"))?.to_string();
+    let id = format!("{publisher}.{name}");
+    if let Some(messages) = messages {
+        replace_nls_placeholders(&mut manifest, messages);
+    }
+    if let Some(proposals) = manifest.get("enabledApiProposals").and_then(Value::as_array).cloned() {
+        let names: Vec<Value> = proposals.iter().filter_map(Value::as_str).map(|proposal| Value::from(proposal.split('@').next().unwrap_or(proposal))).collect();
+        manifest["originalEnabledApiProposals"] = Value::Array(proposals);
+        manifest["enabledApiProposals"] = Value::Array(names);
+    }
+    manifest["id"] = Value::from(id.as_str());
+    manifest["identifier"] = extension_identifier(&id);
+    manifest["isBuiltin"] = Value::from(is_builtin);
+    manifest["isUserBuiltin"] = Value::from(false);
+    manifest["isUnderDevelopment"] = Value::from(false);
+    manifest["extensionLocation"] = file_uri(folder);
+    manifest["targetPlatform"] = Value::from("undefined");
+    manifest["preRelease"] = Value::from(false);
+    let version = manifest.get("version").and_then(Value::as_str).unwrap_or("").to_string();
+    let engines_vscode = manifest.get("engines").and_then(|engines| engines.get("vscode")).and_then(Value::as_str).unwrap_or("").to_string();
+    let activation_events = manifest
+        .get("activationEvents")
+        .and_then(Value::as_array)
+        .map(|items| items.iter().filter_map(|item| item.as_str().map(str::to_owned)).collect())
+        .unwrap_or_default();
+    let main = manifest.get("main").and_then(Value::as_str).map(str::to_owned);
+    let contributes_keys = manifest.get("contributes").and_then(Value::as_object).map(|object| object.keys().cloned().collect()).unwrap_or_default();
+    Ok(ScannedExtension { id, location: folder.to_string(), version, engines_vscode, activation_events, main, contributes_keys, description: manifest })
+}

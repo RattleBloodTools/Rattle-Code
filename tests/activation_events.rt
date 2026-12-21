@@ -1,0 +1,43 @@
+
+    use super::*;
+    use crate::json_value::parse_strict;
+
+    
+    fn contributions_add_their_activation_events_after_the_declared_ones() {
+        let description = parse_strict(r#"{
+            "main": "./out/extension",
+            "activationEvents": ["onLanguage:markdown", "onUri"],
+            "contributes": {
+                "commands": [{ "command": "markdown.showPreview", "title": "Open Preview" }, { "title": "no command" }],
+                "languages": [{ "id": "markdown", "configuration": "./language-configuration.json" }, { "id": "plain" }],
+                "views": { "explorer": [{ "id": "npm", "name": "NPM Scripts" }] },
+                "taskDefinitions": [{ "type": "npm" }],
+                "customEditors": [{ "viewType": "imagePreview.previewEditor" }],
+                "terminal": { "profiles": [{ "id": "p", "title": "P" }] },
+                "chatParticipants": [{ "id": "left.out" }]}}"#).unwrap();
+        assert_eq!(
+            read_activation_events("Vscode.Markdown", &description),
+            [
+                "onLanguage:markdown",
+                "onUri:vscode.markdown",
+                "onCommand:markdown.showPreview",
+                "onLanguage:markdown",
+                "onView:npm",
+                "onTaskType:npm",
+                "onCustomEditor:imagePreview.previewEditor",
+                "onTerminalProfile:p",
+            ]
+        );
+    }
+
+    
+    fn an_extension_without_code_has_no_activation_events() {
+        let description = parse_strict(r#"{ "activationEvents": ["*"], "contributes": { "commands": [{ "command": "a" }] } }"#).unwrap();
+        assert!(read_activation_events("a.b", &description).is_empty());
+        assert_eq!(read_activation_events("a.b", &parse_strict(r#"{ "browser": "./web", "contributes": { "commands": { "command": "a" } } }"#).unwrap()), ["onCommand:a"]);
+    }
+
+pub fn run() {
+    contributions_add_their_activation_events_after_the_declared_ones();
+    an_extension_without_code_has_no_activation_events();
+}

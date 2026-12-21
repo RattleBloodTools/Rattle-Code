@@ -1,0 +1,40 @@
+//! The indentation a text model starts with: the configured `editor.*` values and `guessIndentation`
+//! (editor/common/model/indentationGuesser.ts). configurationEditing.ts indents new properties with it.
+//! app/src/editor.rs holds a second `guess_indentation` port over its own line type; merge them when the text
+//! model moves out of the app crate.
+
+use std::path::Path;
+
+use crate::config_configuration::{Configuration, Overrides};
+
+/// The `editor.*` values of `getCreationOptions(language, resource)` that decide a model's indentation.
+#[derive(PartialEq)]
+pub struct CreationOptions {
+    pub tab_size: usize,
+    /// `editor.indentSize`; `None` for "tabSize", where it follows the tab size.
+    pub indent_size: Option<usize>,
+    pub insert_spaces: bool,
+    pub detect_indentation: bool,
+}
+
+/// `getCreationOptions` for a file and its language, validated as EditorOptions does: `tabSize` clamped to
+/// 1..=100, a wrong type falls back to the default.
+pub fn creation_options(configuration: &Configuration, resource: &Path, language_id: &str) -> CreationOptions {
+    let overrides = Overrides { resource: Some(resource), override_identifier: Some(language_id) };
+    let editor = configuration.get_value(Some("editor"), &overrides).expect("editor.* settings are registered");
+    CreationOptions {
+        tab_size: editor["tabSize"].as_f64().map_or(4, |size| size.clamp(1., 100.) as usize),
+        indent_size: editor["indentSize"].as_f64().map(|size| size.clamp(1., 100.) as usize),
+        insert_spaces: editor["insertSpaces"].as_bool().unwrap_or(true),
+        detect_indentation: editor["detectIndentation"].as_bool().unwrap_or(true),
+    }
+}
+
+/// The indentation of a model of `lines`: guessed from the configured values when `editor.detectIndentation` is on.
+pub fn model_indentation(lines: &[&str], options: &CreationOptions) -> (usize, bool) {
+    match options.detect_indentation {
+        true => guess_indentation(lines, options.tab_size, options.insert_spaces),
+        false => (options.tab_size, options.insert_spaces),
+    }
+}
+pub use crate::indentation_guess::guess_indentation;

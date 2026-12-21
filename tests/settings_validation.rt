@@ -1,0 +1,411 @@
+// Port of services/preferences/test/common/preferencesValidation.test.ts.
+
+use crate::json_value::Value;
+
+use super::{invalid_type_error, validate};
+
+struct Tester(Value);
+
+impl Tester {
+    fn accepts(&self, input: Value) {
+        assert_eq!(validate(&self.0, &input), "", "{} should accept {input}", self.0);
+    }
+
+    fn rejects(&self, input: Value) -> String {
+        let error = validate(&self.0, &input);
+        assert_ne!(error, "", "{} should reject {input}", self.0);
+        error
+    }
+
+    fn rejects_with(&self, input: Value, message: &str) {
+        let error = self.rejects(input);
+        assert!(error.contains(message), "expected {message:?} in {error:?}");
+    }
+
+    fn validates_numeric(&self) {
+        for input in ["3", "3.", ".0", "3.0", " 3.0", " 3.0  "] {
+            self.accepts(input.clone().into());
+        }
+        self.rejects(Value::String("3f".to_string()));
+        self.accepts(Value::from(3));
+        self.rejects(Value::String("test".to_string()));
+    }
+
+    fn validates_non_nullable_numeric(&self) {
+        self.validates_numeric();
+        self.accepts(Value::from(0));
+        self.rejects(Value::String("".to_string()));
+        self.rejects(Value::Null);
+    }
+}
+
+fn tester(schema: Value) -> Tester {
+    Tester(schema)
+}
+
+
+fn exclusive_max_and_max_work_together_properly() {
+    let just_max = tester(Value::Object(vec![("maximum".to_string(),Value::from(5)),("type".to_string(),Value::String("number".to_string()))].into_iter().collect()));
+    just_max.validates_non_nullable_numeric();
+    just_max.rejects(Value::String("5.1".to_string()));
+    just_max.accepts(Value::String("5.0".to_string()));
+
+    let just_exclusive_max = tester(Value::Object(vec![("exclusiveMaximum".to_string(),Value::from(5)),("type".to_string(),Value::String("number".to_string()))].into_iter().collect()));
+    just_exclusive_max.validates_non_nullable_numeric();
+    just_exclusive_max.rejects(Value::String("5.1".to_string()));
+    just_exclusive_max.rejects(Value::String("5.0".to_string()));
+    just_exclusive_max.accepts(Value::String("4.999".to_string()));
+
+    let both = tester(Value::Object(vec![("exclusiveMaximum".to_string(),Value::from(5)),("maximum".to_string(),Value::from(4)),("type".to_string(),Value::String("number".to_string()))].into_iter().collect()));
+    both.validates_non_nullable_numeric();
+    both.rejects(Value::String("5.1".to_string()));
+    both.rejects(Value::String("5.0".to_string()));
+    both.rejects(Value::String("4.999".to_string()));
+    both.accepts(Value::String("4".to_string()));
+
+    let both = tester(Value::Object(vec![("exclusiveMaximum".to_string(),Value::from(5)),("maximum".to_string(),Value::from(6)),("type".to_string(),Value::String("number".to_string()))].into_iter().collect()));
+    both.validates_non_nullable_numeric();
+    both.rejects(Value::String("5.1".to_string()));
+    both.rejects(Value::String("5.0".to_string()));
+    both.accepts(Value::String("4.999".to_string()));
+}
+
+
+fn exclusive_min_and_min_work_together_properly() {
+    let just_min = tester(Value::Object(vec![("minimum".to_string(),Value::from(-5)),("type".to_string(),Value::String("number".to_string()))].into_iter().collect()));
+    just_min.validates_non_nullable_numeric();
+    just_min.rejects(Value::String("-5.1".to_string()));
+    just_min.accepts(Value::String("-5.0".to_string()));
+
+    let just_exclusive_min = tester(Value::Object(vec![("exclusiveMinimum".to_string(),Value::from(-5)),("type".to_string(),Value::String("number".to_string()))].into_iter().collect()));
+    just_exclusive_min.validates_non_nullable_numeric();
+    just_exclusive_min.rejects(Value::String("-5.1".to_string()));
+    just_exclusive_min.rejects(Value::String("-5.0".to_string()));
+    just_exclusive_min.accepts(Value::String("-4.999".to_string()));
+
+    let both = tester(Value::Object(vec![("exclusiveMinimum".to_string(),Value::from(-5)),("minimum".to_string(),Value::from(-4)),("type".to_string(),Value::String("number".to_string()))].into_iter().collect()));
+    both.validates_non_nullable_numeric();
+    both.rejects(Value::String("-5.1".to_string()));
+    both.rejects(Value::String("-5.0".to_string()));
+    both.rejects(Value::String("-4.999".to_string()));
+    both.accepts(Value::String("-4".to_string()));
+
+    let both = tester(Value::Object(vec![("exclusiveMinimum".to_string(),Value::from(-5)),("minimum".to_string(),Value::from(-6)),("type".to_string(),Value::String("number".to_string()))].into_iter().collect()));
+    both.validates_non_nullable_numeric();
+    both.rejects(Value::String("-5.1".to_string()));
+    both.rejects(Value::String("-5.0".to_string()));
+    both.accepts(Value::String("-4.999".to_string()));
+}
+
+
+fn multiple_of_works_for_both_integers_and_fractions() {
+    let only_evens = tester(Value::Object(vec![("multipleOf".to_string(),Value::from(2)),("type".to_string(),Value::String("number".to_string()))].into_iter().collect()));
+    for input in ["2.0", "2", "-4", "0", "100"] {
+        only_evens.accepts(input.clone().into());
+    }
+    only_evens.rejects(Value::String("100.1".to_string()));
+    only_evens.rejects(Value::String("".to_string()));
+    only_evens.rejects(Value::String("we".to_string()));
+
+    let hacky_integers = tester(Value::Object(vec![("multipleOf".to_string(),Value::from(1)),("type".to_string(),Value::String("number".to_string()))].into_iter().collect()));
+    hacky_integers.accepts(Value::String("2.0".to_string()));
+    hacky_integers.rejects(Value::String(".5".to_string()));
+
+    let half_integers = tester(Value::Object(vec![("multipleOf".to_string(),Value::from(0.5)),("type".to_string(),Value::String("number".to_string()))].into_iter().collect()));
+    half_integers.accepts(Value::String("0.5".to_string()));
+    half_integers.accepts(Value::String("1.5".to_string()));
+    half_integers.rejects(Value::String("1.51".to_string()));
+}
+
+
+fn integer_type_correctly_adds_a_validation() {
+    let integers = tester(Value::Object(vec![("multipleOf".to_string(),Value::from(1)),("type".to_string(),Value::String("integer".to_string()))].into_iter().collect()));
+    integers.accepts(Value::String("02".to_string()));
+    integers.accepts(Value::String("2".to_string()));
+    integers.accepts(Value::String("20".to_string()));
+    integers.rejects(Value::String(".5".to_string()));
+    integers.rejects(Value::String("2j".to_string()));
+    integers.rejects(Value::String("".to_string()));
+}
+
+
+fn null_is_allowed_only_when_expected() {
+    let nullable_integers = tester(Value::Object(vec![("type".to_string(),Value::Array(vec![Value::String("integer".to_string()),Value::String("null".to_string())]))].into_iter().collect()));
+    nullable_integers.accepts(Value::String("2".to_string()));
+    nullable_integers.rejects(Value::String(".5".to_string()));
+    nullable_integers.accepts(Value::String("2.0".to_string()));
+    nullable_integers.rejects(Value::String("2j".to_string()));
+    nullable_integers.accepts(Value::String("".to_string()));
+
+    let non_nullable_integers = tester(Value::Object(vec![("type".to_string(),Value::Array(vec![Value::String("integer".to_string())]))].into_iter().collect()));
+    non_nullable_integers.accepts(Value::String("2".to_string()));
+    non_nullable_integers.rejects(Value::String(".5".to_string()));
+    non_nullable_integers.accepts(Value::String("2.0".to_string()));
+    non_nullable_integers.rejects(Value::String("2j".to_string()));
+    non_nullable_integers.rejects(Value::String("".to_string()));
+
+    let nullable_numbers = tester(Value::Object(vec![("type".to_string(),Value::Array(vec![Value::String("number".to_string()),Value::String("null".to_string())]))].into_iter().collect()));
+    nullable_numbers.accepts(Value::String("2".to_string()));
+    nullable_numbers.accepts(Value::String(".5".to_string()));
+    nullable_numbers.accepts(Value::String("2.0".to_string()));
+    nullable_numbers.rejects(Value::String("2j".to_string()));
+    nullable_numbers.accepts(Value::String("".to_string()));
+
+    let non_nullable_numbers = tester(Value::Object(vec![("type".to_string(),Value::Array(vec![Value::String("number".to_string())]))].into_iter().collect()));
+    non_nullable_numbers.accepts(Value::String("2".to_string()));
+    non_nullable_numbers.accepts(Value::String(".5".to_string()));
+    non_nullable_numbers.accepts(Value::String("2.0".to_string()));
+    non_nullable_numbers.rejects(Value::String("2j".to_string()));
+    non_nullable_numbers.rejects(Value::String("".to_string()));
+}
+
+
+fn string_max_min_length_work() {
+    let min = tester(Value::Object(vec![("minLength".to_string(),Value::from(4)),("type".to_string(),Value::String("string".to_string()))].into_iter().collect()));
+    min.rejects(Value::String("123".to_string()));
+    min.accepts(Value::String("1234".to_string()));
+    min.accepts(Value::String("12345".to_string()));
+
+    let max = tester(Value::Object(vec![("maxLength".to_string(),Value::from(6)),("type".to_string(),Value::String("string".to_string()))].into_iter().collect()));
+    max.accepts(Value::String("12345".to_string()));
+    max.accepts(Value::String("123456".to_string()));
+    max.rejects(Value::String("1234567".to_string()));
+
+    let min_max = tester(Value::Object(vec![("minLength".to_string(),Value::from(4)),("maxLength".to_string(),Value::from(6)),("type".to_string(),Value::String("string".to_string()))].into_iter().collect()));
+    min_max.rejects(Value::String("123".to_string()));
+    min_max.accepts(Value::String("1234".to_string()));
+    min_max.accepts(Value::String("12345".to_string()));
+    min_max.accepts(Value::String("123456".to_string()));
+    min_max.rejects(Value::String("1234567".to_string()));
+}
+
+
+fn objects_work() {
+    let object = tester(Value::Object(vec![("type".to_string(),Value::String("object".to_string())),("properties".to_string(),Value::Object(vec![("a".to_string(),Value::Object(vec![("type".to_string(),Value::String("string".to_string())),("maxLength".to_string(),Value::from(2))].into_iter().collect()))].into_iter().collect())),("additionalProperties".to_string(),Value::from(false))].into_iter().collect()));
+    object.rejects(Value::Object(vec![("a".to_string(),Value::String("string".to_string()))].into_iter().collect()));
+    object.accepts(Value::Object(vec![("a".to_string(),Value::String("st".to_string()))].into_iter().collect()));
+    object.rejects(Value::Object(vec![("a".to_string(),Value::Null)].into_iter().collect()));
+    object.rejects(Value::Object(vec![("a".to_string(),Value::from(7))].into_iter().collect()));
+    object.accepts(Value::Object(vec![].into_iter().collect()));
+    object.rejects(Value::String("test".to_string()));
+    object.rejects(Value::from(7));
+    object.rejects(Value::Array(vec![Value::from(1),Value::from(2),Value::from(3)]));
+
+    let pattern = tester(Value::Object(vec![("type".to_string(),Value::String("object".to_string())),("patternProperties".to_string(),Value::Object(vec![("^a[a-z]$".to_string(),Value::Object(vec![("type".to_string(),Value::String("string".to_string())),("minLength".to_string(),Value::from(2))].into_iter().collect()))].into_iter().collect())),("additionalProperties".to_string(),Value::from(false))].into_iter().collect()));
+    pattern.accepts(Value::Object(vec![("ab".to_string(),Value::String("string".to_string()))].into_iter().collect()));
+    pattern.accepts(Value::Object(vec![("ab".to_string(),Value::String("string".to_string())),("ac".to_string(),Value::String("hmm".to_string()))].into_iter().collect()));
+    pattern.rejects(Value::Object(vec![("ab".to_string(),Value::String("string".to_string())),("ac".to_string(),Value::String("h".to_string()))].into_iter().collect()));
+    pattern.rejects(Value::Object(vec![("ab".to_string(),Value::String("string".to_string())),("ac".to_string(),Value::from(99999))].into_iter().collect()));
+    pattern.rejects(Value::Object(vec![("abc".to_string(),Value::String("string".to_string()))].into_iter().collect()));
+    pattern.rejects(Value::Object(vec![("a0".to_string(),Value::String("string".to_string()))].into_iter().collect()));
+    pattern.rejects(Value::Object(vec![("ab".to_string(),Value::String("string".to_string())),("bc".to_string(),Value::String("hmm".to_string()))].into_iter().collect()));
+    pattern.rejects(Value::Object(vec![("be".to_string(),Value::String("string".to_string()))].into_iter().collect()));
+    pattern.rejects(Value::Object(vec![("be".to_string(),Value::String("a".to_string()))].into_iter().collect()));
+    pattern.accepts(Value::Object(vec![].into_iter().collect()));
+
+    let pattern = tester(Value::Object(vec![("type".to_string(),Value::String("object".to_string())),("patternProperties".to_string(),Value::Object(vec![("^#".to_string(),Value::Object(vec![("type".to_string(),Value::String("string".to_string())),("minLength".to_string(),Value::from(3))].into_iter().collect()))].into_iter().collect())),("additionalProperties".to_string(),Value::Object(vec![("type".to_string(),Value::String("string".to_string())),("maxLength".to_string(),Value::from(3))].into_iter().collect()))].into_iter().collect()));
+    pattern.accepts(Value::Object(vec![("#ab".to_string(),Value::String("string".to_string()))].into_iter().collect()));
+    pattern.accepts(Value::Object(vec![("ab".to_string(),Value::String("str".to_string()))].into_iter().collect()));
+    pattern.rejects(Value::Object(vec![("#ab".to_string(),Value::String("s".to_string()))].into_iter().collect()));
+    pattern.rejects(Value::Object(vec![("ab".to_string(),Value::from(99999))].into_iter().collect()));
+    pattern.rejects(Value::Object(vec![("#ab".to_string(),Value::from(99999))].into_iter().collect()));
+    pattern.accepts(Value::Object(vec![].into_iter().collect()));
+
+    let pattern = tester(Value::Object(vec![("type".to_string(),Value::String("object".to_string())),("properties".to_string(),Value::Object(vec![("hello".to_string(),Value::Object(vec![("type".to_string(),Value::String("string".to_string()))].into_iter().collect()))].into_iter().collect())),("additionalProperties".to_string(),Value::Object(vec![("type".to_string(),Value::String("boolean".to_string()))].into_iter().collect()))].into_iter().collect()));
+    pattern.accepts(Value::Object(vec![("hello".to_string(),Value::String("world".to_string()))].into_iter().collect()));
+    pattern.accepts(Value::Object(vec![("hello".to_string(),Value::String("world".to_string())),("bye".to_string(),Value::from(false))].into_iter().collect()));
+    pattern.rejects(Value::Object(vec![("hello".to_string(),Value::String("world".to_string())),("bye".to_string(),Value::String("false".to_string()))].into_iter().collect()));
+    pattern.rejects(Value::Object(vec![("hello".to_string(),Value::String("world".to_string())),("bye".to_string(),Value::from(1))].into_iter().collect()));
+    pattern.rejects(Value::Object(vec![("hello".to_string(),Value::String("world".to_string())),("bye".to_string(),Value::String("world".to_string()))].into_iter().collect()));
+    pattern.accepts(Value::Object(vec![("hello".to_string(),Value::String("test".to_string()))].into_iter().collect()));
+    pattern.accepts(Value::Object(vec![].into_iter().collect()));
+}
+
+
+fn numerical_objects_work() {
+    let object = tester(Value::Object(vec![("type".to_string(),Value::String("object".to_string())),("properties".to_string(),Value::Object(vec![("b".to_string(),Value::Object(vec![("type".to_string(),Value::String("number".to_string()))].into_iter().collect()))].into_iter().collect()))].into_iter().collect()));
+    object.accepts(Value::Object(vec![("b".to_string(),Value::from(2.5))].into_iter().collect()));
+    object.accepts(Value::Object(vec![("b".to_string(),Value::from(-2.5))].into_iter().collect()));
+    object.accepts(Value::Object(vec![("b".to_string(),Value::from(0))].into_iter().collect()));
+    object.accepts(Value::Object(vec![("b".to_string(),Value::String("0.12".to_string()))].into_iter().collect()));
+    object.rejects(Value::Object(vec![("b".to_string(),Value::String("abc".to_string()))].into_iter().collect()));
+    object.rejects(Value::Object(vec![("b".to_string(),Value::Array(vec![]))].into_iter().collect()));
+    object.rejects(Value::Object(vec![("b".to_string(),Value::from(false))].into_iter().collect()));
+    object.rejects(Value::Object(vec![("b".to_string(),Value::Null)].into_iter().collect()));
+
+    let object = tester(Value::Object(vec![("type".to_string(),Value::String("object".to_string())),("properties".to_string(),Value::Object(vec![("b".to_string(),Value::Object(vec![("type".to_string(),Value::String("integer".to_string())),("minimum".to_string(),Value::from(2)),("maximum".to_string(),Value::from(5.5))].into_iter().collect()))].into_iter().collect()))].into_iter().collect()));
+    object.accepts(Value::Object(vec![("b".to_string(),Value::from(2))].into_iter().collect()));
+    object.accepts(Value::Object(vec![("b".to_string(),Value::from(3))].into_iter().collect()));
+    object.accepts(Value::Object(vec![("b".to_string(),Value::String("3.0".to_string()))].into_iter().collect()));
+    object.accepts(Value::Object(vec![("b".to_string(),Value::from(5))].into_iter().collect()));
+    object.rejects(Value::Object(vec![("b".to_string(),Value::from(1))].into_iter().collect()));
+    object.rejects(Value::Object(vec![("b".to_string(),Value::from(6))].into_iter().collect()));
+    object.rejects(Value::Object(vec![("b".to_string(),Value::from(5.5))].into_iter().collect()));
+}
+
+
+fn patterns_work() {
+    let urls = tester(Value::Object(vec![("pattern".to_string(),Value::String("^(hello)*$".to_string())),("type".to_string(),Value::String("string".to_string()))].into_iter().collect()));
+    urls.accepts(Value::String("".to_string()));
+    urls.rejects(Value::String("hel".to_string()));
+    urls.accepts(Value::String("hello".to_string()));
+    urls.rejects(Value::String("hellohel".to_string()));
+    urls.accepts(Value::String("hellohello".to_string()));
+
+    let urls = tester(Value::Object(vec![("pattern".to_string(),Value::String("^(hello)*$".to_string())),("type".to_string(),Value::String("string".to_string())),("patternErrorMessage".to_string(),Value::String("err: must be friendly".to_string()))].into_iter().collect()));
+    urls.accepts(Value::String("".to_string()));
+    urls.rejects_with(Value::String("hel".to_string()), "err: must be friendly");
+    urls.accepts(Value::String("hello".to_string()));
+    urls.rejects_with(Value::String("hellohel".to_string()), "err: must be friendly");
+    urls.accepts(Value::String("hellohello".to_string()));
+
+}
+
+
+fn custom_error_messages_are_shown() {
+    let with_message = tester(Value::Object(vec![("minLength".to_string(),Value::from(1)),("maxLength".to_string(),Value::from(0)),("type".to_string(),Value::String("string".to_string())),("errorMessage".to_string(),Value::String("always error!".to_string()))].into_iter().collect()));
+    with_message.rejects_with(Value::String("".to_string()), "always error!");
+    with_message.rejects_with(Value::String(" ".to_string()), "always error!");
+    with_message.rejects_with(Value::String("1".to_string()), "always error!");
+}
+
+
+fn simple_array() {
+    let array = tester(Value::Object(vec![("type".to_string(),Value::String("array".to_string())),("items".to_string(),Value::Object(vec![("type".to_string(),Value::String("string".to_string()))].into_iter().collect()))].into_iter().collect()));
+    array.accepts(Value::Array(vec![]));
+    array.accepts(Value::Array(vec![Value::String("foo".to_string())]));
+    array.accepts(Value::Array(vec![Value::String("foo".to_string()),Value::String("bar".to_string())]));
+    array.rejects(Value::from(76));
+    array.rejects(Value::Array(vec![Value::from(6),Value::String("3".to_string()),Value::from(7)]));
+}
+
+
+fn min_max_items_array() {
+    let array = tester(Value::Object(vec![("type".to_string(),Value::String("array".to_string())),("items".to_string(),Value::Object(vec![("type".to_string(),Value::String("string".to_string()))].into_iter().collect())),("minItems".to_string(),Value::from(1)),("maxItems".to_string(),Value::from(2))].into_iter().collect()));
+    array.rejects_with(Value::Array(vec![]), "Array must have at least 1 items");
+    array.accepts(Value::Array(vec![Value::String("a".to_string())]));
+    array.accepts(Value::Array(vec![Value::String("a".to_string()),Value::String("a".to_string())]));
+    array.rejects_with(Value::Array(vec![Value::String("a".to_string()),Value::String("a".to_string()),Value::String("a".to_string())]), "Array must have at most 2 items");
+}
+
+
+fn array_of_enums() {
+    let array = tester(Value::Object(vec![("type".to_string(),Value::String("array".to_string())),("items".to_string(),Value::Object(vec![("type".to_string(),Value::String("string".to_string())),("enum".to_string(),Value::Array(vec![Value::String("a".to_string()),Value::String("b".to_string())]))].into_iter().collect()))].into_iter().collect()));
+    array.accepts(Value::Array(vec![Value::String("a".to_string())]));
+    array.accepts(Value::Array(vec![Value::String("a".to_string()),Value::String("b".to_string())]));
+    array.rejects_with(Value::Array(vec![Value::String("c".to_string())]), "Value 'c' is not one of");
+    array.rejects_with(Value::Array(vec![Value::String("a".to_string()),Value::String("c".to_string())]), "Value 'c' is not one of");
+    array.rejects_with(Value::Array(vec![Value::String("c".to_string()),Value::String("d".to_string())]), "Value 'c' is not one of");
+    array.rejects_with(Value::Array(vec![Value::String("c".to_string()),Value::String("d".to_string())]), "Value 'd' is not one of");
+}
+
+
+fn array_of_numbers() {
+    let array = tester(Value::Object(vec![("type".to_string(),Value::String("array".to_string())),("items".to_string(),Value::Object(vec![("type".to_string(),Value::String("number".to_string()))].into_iter().collect()))].into_iter().collect()));
+    array.accepts(Value::Array(vec![]));
+    array.accepts(Value::Array(vec![Value::from(2)]));
+    array.accepts(Value::Array(vec![Value::from(2),Value::from(3)]));
+    array.accepts(Value::Array(vec![Value::String("2".to_string()),Value::String("3".to_string())]));
+    array.accepts(Value::Array(vec![Value::from(6.6),Value::String("3".to_string()),Value::from(7)]));
+    array.rejects(Value::from(76));
+    array.rejects(Value::from(7.6));
+    array.rejects(Value::Array(vec![Value::from(6),Value::String("a".to_string()),Value::from(7)]));
+
+    let array = tester(Value::Object(vec![("type".to_string(),Value::String("array".to_string())),("items".to_string(),Value::Object(vec![("type".to_string(),Value::String("integer".to_string())),("minimum".to_string(),Value::from(-2)),("maximum".to_string(),Value::from(3))].into_iter().collect())),("maxItems".to_string(),Value::from(4))].into_iter().collect()));
+    array.accepts(Value::Array(vec![]));
+    array.accepts(Value::Array(vec![Value::from(-2),Value::from(3)]));
+    array.accepts(Value::Array(vec![Value::from(2),Value::from(3)]));
+    array.accepts(Value::Array(vec![Value::String("2".to_string()),Value::String("3".to_string())]));
+    array.accepts(Value::Array(vec![Value::String("-2".to_string()),Value::String("0".to_string()),Value::String("3".to_string())]));
+    array.accepts(Value::Array(vec![Value::String("-2".to_string()),Value::from(0.0),Value::String("3".to_string())]));
+    array.rejects(Value::from(2));
+    array.rejects(Value::from(76));
+    array.rejects(Value::Array(vec![Value::from(6),Value::String("3".to_string()),Value::from(7)]));
+    array.rejects(Value::Array(vec![Value::from(2),Value::String("a".to_string()),Value::from(3)]));
+    array.rejects(Value::Array(vec![Value::from(-2),Value::from(4)]));
+    array.rejects(Value::Array(vec![Value::from(-1.2),Value::from(2.1)]));
+    array.rejects(Value::Array(vec![Value::from(-3),Value::from(3)]));
+    array.rejects(Value::Array(vec![Value::from(-3),Value::from(4)]));
+    array.rejects(Value::Array(vec![Value::from(2),Value::from(2),Value::from(2),Value::from(2),Value::from(2)]));
+}
+
+
+fn min_max_and_enum() {
+    let array = tester(Value::Object(vec![("type".to_string(),Value::String("array".to_string())),("items".to_string(),Value::Object(vec![("type".to_string(),Value::String("string".to_string())),("enum".to_string(),Value::Array(vec![Value::String("a".to_string()),Value::String("b".to_string())]))].into_iter().collect())),("minItems".to_string(),Value::from(1)),("maxItems".to_string(),Value::from(2))].into_iter().collect()));
+    array.rejects_with(Value::Array(vec![Value::String("a".to_string()),Value::String("b".to_string()),Value::String("c".to_string())]), "Array must have at most 2 items");
+    array.rejects_with(Value::Array(vec![Value::String("a".to_string()),Value::String("b".to_string()),Value::String("c".to_string())]), "Value 'c' is not one of");
+}
+
+
+fn array_pattern() {
+    let array = tester(Value::Object(vec![("type".to_string(),Value::String("array".to_string())),("items".to_string(),Value::Object(vec![("type".to_string(),Value::String("string".to_string())),("pattern".to_string(),Value::String("^(hello)*$".to_string()))].into_iter().collect()))].into_iter().collect()));
+    array.accepts(Value::Array(vec![Value::String("hello".to_string())]));
+    array.rejects_with(Value::Array(vec![Value::String("a".to_string())]), "Value 'a' must match regex");
+}
+
+
+
+
+fn array_pattern_with_error_message() {
+    let array = tester(Value::Object(vec![("type".to_string(),Value::String("array".to_string())),("items".to_string(),Value::Object(vec![("type".to_string(),Value::String("string".to_string())),("pattern".to_string(),Value::String("^(hello)*$".to_string())),("patternErrorMessage".to_string(),Value::String("err: must be friendly".to_string()))].into_iter().collect()))].into_iter().collect()));
+    array.rejects_with(Value::Array(vec![Value::String("a".to_string())]), "err: must be friendly");
+}
+
+
+fn unique_items() {
+    let array = tester(Value::Object(vec![("type".to_string(),Value::String("array".to_string())),("items".to_string(),Value::Object(vec![("type".to_string(),Value::String("string".to_string()))].into_iter().collect())),("uniqueItems".to_string(),Value::from(true))].into_iter().collect()));
+    array.rejects_with(Value::Array(vec![Value::String("a".to_string()),Value::String("a".to_string())]), "Array has duplicate items");
+}
+
+
+fn get_invalid_type_error() {
+    let cases = [
+        (Value::from(1), Value::String("number".to_string()), true),
+        (Value::from(1.5), Value::String("number".to_string()), true),
+        (Value::Array(vec![Value::from(1)]), Value::String("number".to_string()), false),
+        (Value::String("1".to_string()), Value::String("number".to_string()), false),
+        (Value::Object(vec![("a".to_string(),Value::from(1))].into_iter().collect()), Value::String("number".to_string()), false),
+        (Value::Null, Value::String("number".to_string()), false),
+        (Value::String("a".to_string()), Value::String("string".to_string()), true),
+        (Value::String("1".to_string()), Value::String("string".to_string()), true),
+        (Value::Array(vec![]), Value::String("string".to_string()), false),
+        (Value::Object(vec![].into_iter().collect()), Value::String("string".to_string()), false),
+        (Value::Array(vec![Value::from(1)]), Value::String("array".to_string()), true),
+        (Value::Array(vec![]), Value::String("array".to_string()), true),
+        (Value::Array(vec![Value::Object(vec![].into_iter().collect()),Value::Array(vec![Value::Array(vec![])])]), Value::String("array".to_string()), true),
+        (Value::Object(vec![("a".to_string(),Value::Array(vec![Value::String("a".to_string())]))].into_iter().collect()), Value::String("array".to_string()), false),
+        (Value::String("hello".to_string()), Value::String("array".to_string()), false),
+        (Value::from(true), Value::String("boolean".to_string()), true),
+        (Value::String("hello".to_string()), Value::String("boolean".to_string()), false),
+        (Value::Null, Value::String("boolean".to_string()), false),
+        (Value::Array(vec![Value::from(true)]), Value::String("boolean".to_string()), false),
+        (Value::Null, Value::String("null".to_string()), true),
+        (Value::from(false), Value::String("null".to_string()), false),
+        (Value::Array(vec![Value::Null]), Value::String("null".to_string()), false),
+        (Value::String("null".to_string()), Value::String("null".to_string()), false),
+    ];
+    for (value, type_, valid) in cases {
+        assert_eq!(invalid_type_error(&value, &type_).is_none(), valid, "value {value}, type {type_}");
+    }
+}
+
+
+fn uri_checks_work() {
+    let uri = tester(Value::Object(vec![("type".to_string(),Value::String("string".to_string())),("format".to_string(),Value::String("uri".to_string()))].into_iter().collect()));
+    for input in ["example.com", "example.com/example", "example/example.html", "www.example.com", "", " ", "example"] {
+        uri.rejects(input.clone().into());
+    }
+    for input in ["https:", "https://", "https://example.com", "https://www.example.com"] {
+        uri.accepts(input.clone().into());
+    }
+}
+
+
+fn translated_limits_and_reordered_patterns_preserve_the_value() {
+    let _pack = crate::nls::test_pack::set(Value::Object(vec![("vs/workbench/services/preferences/common/preferencesValidation".to_string(),Value::Object(vec![("validations.min".to_string(),Value::String("Minimum to {0}.".to_string())),("validations.stringArrayItemPattern".to_string(),Value::String("Wzorzec {1} odrzuca {0}.".to_string()))].into_iter().collect()))].into_iter().collect()));
+    assert_eq!(validate(&Value::Object(vec![("type".to_string(),Value::String("number".to_string())),("minimum".to_string(),Value::from(4))].into_iter().collect()), &Value::from(3)), "Minimum to 4.");
+    let schema = Value::Object(vec![("type".to_string(),Value::String("array".to_string())),("items".to_string(),Value::Object(vec![("type".to_string(),Value::String("string".to_string())),("pattern".to_string(),Value::String("^abc".to_string()))].into_iter().collect()))].into_iter().collect());
+    assert_eq!(validate(&schema, &Value::Array(vec![Value::String("{1}".to_string())])), "Wzorzec '^abc' odrzuca '{1}'.");
+}
+
+pub fn run(){exclusive_max_and_max_work_together_properly();exclusive_min_and_min_work_together_properly();multiple_of_works_for_both_integers_and_fractions();integer_type_correctly_adds_a_validation();null_is_allowed_only_when_expected();string_max_min_length_work();objects_work();numerical_objects_work();patterns_work();custom_error_messages_are_shown();simple_array();min_max_items_array();array_of_enums();array_of_numbers();min_max_and_enum();array_pattern();array_pattern_with_error_message();unique_items();get_invalid_type_error();uri_checks_work();translated_limits_and_reordered_patterns_preserve_the_value();}

@@ -1,0 +1,15 @@
+use super::*;
+fn row(s:&str,width:usize)->Row{let mut r=s.chars().map(|c|Cell{c,..Cell::default()}).collect::<Vec<_>>();r.resize(width,Cell::default());r}
+fn term(s:&str,cursor:usize)->Term{Term{first_line:0,rows:vec![row(s,80)],wrapped_after:vec![false],cursor_y:0,cursor_x:cursor}}
+pub fn run(){
+ let mut m=PromptInputModel::default();let mut t=term("$ ",2);assert!(m.command_start(&t,BufferPoint{line:0,column:2}));
+ t=term("$ echo hello",12);assert!(m.sync(&t));assert_eq!(m.value(),"echo hello");assert_eq!(m.prefix(),"echo hello");
+ t.cursor_x=6;m.sync(&t);assert_eq!(m.prefix(),"echo");assert_eq!(m.suffix()," hello");
+ m.command_executed();assert_eq!(m.state(),PromptInputState::Execute);assert_eq!(m.cursor_index(),None);m.command_finished();assert_eq!(m.value(),"");
+ t=term("$ ls ",5);m.command_start(&t,BufferPoint{line:0,column:2});m.sync(&t);assert_eq!(m.value(),"ls ");
+ t=term("$ ls abc",5);for i in 5..8{t.rows[0][i].flags=Flags::DIM;}m.sync(&t);assert_eq!(m.ghost_text_index(),Some(3));assert_eq!(m.get_combined_string(false),"ls |[abc]");m.command_executed();assert_eq!(m.value(),"ls ");
+ let mut m=PromptInputModel::default();let mut t=term("$ ",2);m.command_start(&t,BufferPoint{line:0,column:2});t.rows=vec![row("$ echo-",7),row("hello",80)];t.wrapped_after=vec![true,false];t.cursor_y=1;t.cursor_x=5;m.sync(&t);assert_eq!(m.value(),"echo-hello");
+ let mut t=term("$ a",3);let mut m=PromptInputModel::default();m.command_start(&t,BufferPoint{line:0,column:2});t.rows[0][2].c='界';t.rows[0][2].flags=Flags::WIDE_CHAR;t.rows[0][3].flags=Flags::WIDE_CHAR_SPACER;t.cursor_x=4;m.sync(&t);assert_eq!(m.value(),"界");assert_eq!(m.cursor_index(),Some(1));
+ m.user_input("\u{3}");assert!(m.command_executed());
+ assert_eq!(substring("a界b",1,2),"界");
+}

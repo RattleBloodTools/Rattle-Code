@@ -1,0 +1,406 @@
+use std::io::Write;
+
+
+
+use super::*;
+
+fn temp_file(name: &str, text: &str) -> PathBuf {
+    let file = std::env::temp_dir().join(format!("output-test-{}-{name}", std::process::id()));
+    std::fs::write(&file, text).unwrap();
+    file
+}
+
+fn append(file: &Path, text: &str) {
+    std::fs::OpenOptions::new().append(true).open(file).unwrap().write_all(text.as_bytes()).unwrap();
+}
+
+/// extHostOutput.ts `ExtHostOutputChannel`: clear and replace send the byte offset written so far as `till`.
+
+fn a_channel_reads_its_file_from_the_reset_offset() {
+    let file = temp_file("reset", "one\n");
+    let mut channel = OutputChannel::new("c".into(), "C".into(), file.clone(), false);
+    assert_eq!(channel.read_all(), "one\n");
+    append(&file, "two\n");
+    assert_eq!(channel.read_appended(), Content::Append("two\n".into()));
+    assert_eq!(channel.read_appended(), Content::Append(String::new()));
+    // clear(): till is the 8 bytes written.
+    channel.reset(Some(8));
+    assert_eq!(channel.read_all(), "");
+    // replace("three"): the value is written, then the text starts after the old 8 bytes.
+    append(&file, "three");
+    channel.reset(Some(8));
+    assert_eq!(channel.read_all(), "three");
+    // resetToEnd without till.
+    channel.reset(None);
+    append(&file, "four");
+    assert_eq!(channel.read_appended(), Content::Append("four".into()));
+    std::fs::write(&file, "x").unwrap();
+    assert_eq!(channel.read_appended(), Content::Reset("x".into()), "a shorter file restarts at 0");
+    std::fs::remove_file(file).unwrap();
+}
+
+
+fn a_missing_file_reads_as_empty() {
+    let mut channel = OutputChannel::new("c".into(), "C".into(), PathBuf::from("/no/such/output.log"), false);
+    assert_eq!(channel.read_all(), "");
+}
+
+/// mainThreadOutputService.ts `$register` ids and outputServices.ts active channel on register and dispose.
+
+fn extension_channels_are_numbered_per_extension() {
+    let mut output = Output::default();
+    let first = output.register_extension_channel("hello", PathBuf::from("/1-hello.log"), None, "pub.ext");
+    let second = output.register_extension_channel("hello", PathBuf::from("/2-hello.log"), Some("json".into()), "pub.ext");
+    let other = output.register_extension_channel("x", PathBuf::from("/3-x.log"), None, "pub.other");
+    assert_eq!(first, "extension-output-pub.ext-#1-hello");
+    assert_eq!(second, "extension-output-pub.ext-#2-hello");
+    assert_eq!(other, "extension-output-pub.other-#1-x");
+    assert_eq!(output.active.as_deref(), Some(first.as_str()));
+    assert_eq!(output.channel(&second).unwrap().language(), "json");
+    assert_eq!(output.channel(&first).unwrap().language(), OUTPUT_LANGUAGE);
+    output.remove_channel(&first);
+    assert_eq!(output.active.as_deref(), Some(second.as_str()));
+    output.remove_channel(&other);
+    output.remove_channel(&second);
+    assert_eq!(output.active, None);
+}
+
+/// logs.contribution.ts `LogOutputChannels`: hidden loggers have no channel until they become visible.
+
+fn visible_loggers_are_log_channels() {
+    let mut output = Output::default();
+    let git = logger_from_json(&Value::Object(vec![("id".to_string(),Value::String("vscode.git.Git.log".to_string())),("name".to_string(),Value::String("Git".to_string())),("resource".to_string(),Value::Object(vec![("scheme".to_string(),Value::String("file".to_string())),("path".to_string(),Value::String("/logs/vscode.git/Git.log".to_string()))].into_iter().collect())),("extensionId".to_string(),Value::String("vscode.git".to_string()))].into_iter().collect()));
+    let hidden = logger_from_json(&Value::Object(vec![("id".to_string(),Value::String("x".to_string())),("resource".to_string(),Value::Object(vec![("scheme".to_string(),Value::String("file".to_string())),("path".to_string(),Value::String("/logs/x.log".to_string()))].into_iter().collect())),("hidden".to_string(),Value::from(true))].into_iter().collect()));
+    output.register_logger(git);
+    output.register_logger(hidden);
+    let labels: Vec<_> = output.channels.iter().map(|channel| (channel.id.as_str(), channel.label.as_str(), channel.language())).collect();
+    assert_eq!(labels, [("vscode.git.Git.log", "Git", LOG_LANGUAGE)]);
+    output.set_logger_visibility(Path::new("/logs/x.log"), true);
+    assert_eq!(output.channel("x").unwrap().label, "x", "a logger without a name is labeled by its id");
+    output.deregister_logger(Path::new("/logs/vscode.git/Git.log"));
+    assert!(output.channel("vscode.git.Git.log").is_none());
+    assert_eq!(output.active.as_deref(), Some("x"));
+}
+
+fn lines(text: &str) -> Vec<String> {
+    text.split('\n').map(str::to_owned).collect()
+}
+
+/// outputChannelModel.ts `parseLogEntryAt`: an entry takes the lines up to the next header, not the last empty line.
+
+fn log_entries_span_their_continuation_lines() {
+    use filter::{Level, LogEntry, parse_log_entries};
+    let text = lines("2025-01-02 03:04:05.678 [info] started\n  at a\n2025-01-02 03:04:05.679 [error] [git] failed\n");
+    let entries = parse_log_entries(&text);
+    assert_eq!(
+        entries,
+        [LogEntry { lines: 0..2, timestamp: entries[0].timestamp, level: Level::Info, category: None }, LogEntry { lines: 2..3, timestamp: entries[0].timestamp + 1, level: Level::Error, category: Some("git".into()) }]
+    );
+    assert_eq!(parse_log_entries(&lines("plain\n2025-01-02 03:04:05.678 [info] x")), []);
+}
+
+/// outputServices.ts `OutputViewFilters`: commas split, quotes keep commas, `!` excludes; matching ignores case.
+
+fn filters_hide_entries_and_lines() {
+    use filter::{Filters, Level, parse_log_entries};
+    let mut filters = Filters::default();
+    filters.set_text(" Foo, !bar ,\"a,b\", !");
+    assert_eq!(filters.include, ["Foo", "\"a,b\""]);
+    assert_eq!(filters.exclude, ["bar"]);
+
+    filters.set_text("foo,!BAR");
+    let plain = lines("FOO one\nfoo bar\nnothing");
+    let position = crate::editor_coords::Position::new;
+    assert_eq!(filters.compute(&plain, &[], "c"), (vec![1..2, 2..3], vec![position(0, 0)..position(0, 3)]));
+
+    let log = lines("2025-01-02 03:04:05.678 [info] foo\n  bar\n2025-01-02 03:04:05.679 [trace] [git] foo\n");
+    let entries = parse_log_entries(&log);
+    assert_eq!(filters.compute(&log, &entries, "c"), (vec![0..2], vec![position(2, 38)..position(2, 41)]));
+    filters.set_text("");
+    *filters.level_mut(Level::Trace) = false;
+    assert_eq!(filters.compute(&log, &entries, "c").0, [2..3]);
+    assert!(filters.more_filters(Some("c")));
+    *filters.level_mut(Level::Trace) = true;
+    filters.toggle_category("c:git");
+    assert!(filters.has_category("c:git"));
+    assert!(filters.more_filters(Some("c")) && !filters.more_filters(Some("d")));
+    assert_eq!(filters.compute(&log, &entries, "c").0, [2..3]);
+    filters.toggle_category("c:git");
+    assert_eq!(filters.categories, ",");
+}
+
+use super::filter::{Level, LogEntry, parse_log_entries};
+
+
+fn entry_at(text: &str, line: usize) -> Option<(LogEntry, String)> {
+    let lines: Vec<String> = text.split('\n').map(str::to_owned).collect();
+    let entry = parse_log_entries(&lines).into_iter().find(|entry| entry.lines.start == line)?;
+    let range_text = lines[entry.lines.clone()].join("\n");
+    Some((entry, range_text))
+}
+
+
+fn should_parse_log_entry_with_all_components() {
+    let text = "2023-10-15 14:30:45.123 [info] [Git] Initializing repository";
+    let (entry, range_text) = entry_at(text, 0).unwrap();
+    assert_eq!(entry.level, Level::Info);
+    assert_eq!(entry.category.as_deref(), Some("Git"));
+    assert_eq!(range_text, text);
+}
+
+
+fn should_parse_timestamp_correctly() {
+    // `new Date(text).getTime()` reads the text as local time.
+    let local = |text: &str| filter::timestamp_utc(text).unwrap();
+    for timestamp in ["2023-01-01 00:00:00.000", "2023-12-31 23:59:59.999", "2023-06-15 12:30:45.500"] {
+        let (entry, _) = entry_at(&format!("{timestamp} [info] Test message"), 0).unwrap();
+        assert_eq!(entry.timestamp, local(timestamp), "Failed for timestamp: {timestamp}");
+    }
+    let (entry, _) = entry_at("2023-01-01 00:00:00.001 [info] a", 0).unwrap();
+    assert_eq!(entry.timestamp - local("2023-01-01 00:00:00.000"), 1);
+}
+
+
+fn should_parse_multi_line_log_entry() {
+    let text = ["2023-10-15 14:30:45.123 [error] [Extension] Failed with error:", "Error: Could not load extension", "    at Object.load (/path/to/file:10:5)"].join("\n");
+    let (entry, range_text) = entry_at(&text, 0).unwrap();
+    assert_eq!(entry.level, Level::Error);
+    assert_eq!(entry.category.as_deref(), Some("Extension"));
+    assert_eq!(range_text, text);
+}
+
+
+fn should_parse_log_entry_without_category() {
+    let text = "2023-10-15 14:30:45.123 [warning] System is running low on memory";
+    let (entry, range_text) = entry_at(text, 0).unwrap();
+    assert_eq!(entry.level, Level::Warning);
+    assert_eq!(entry.category, None);
+    assert_eq!(range_text, text);
+}
+
+
+fn should_return_null_for_invalid_log_entry() {
+    assert_eq!(entry_at("Not a valid log entry", 0), None);
+}
+
+
+fn should_parse_all_supported_log_levels() {
+    let levels = [("info", Level::Info), ("trace", Level::Trace), ("debug", Level::Debug), ("warning", Level::Warning), ("error", Level::Error)];
+    for (level_text, expected) in levels {
+        let (entry, _) = entry_at(&format!("2023-10-15 14:30:45.123 [{level_text}] Test message"), 0).unwrap();
+        assert_eq!(entry.level, expected, "Failed for log level: {level_text}");
+    }
+}
+
+
+fn should_handle_last_line_of_file() {
+    let text = ["2023-10-15 14:30:45.123 [info] First message", "2023-10-15 14:30:45.124 [info] Last message", ""].join("\n");
+    let (first, range_text) = entry_at(&text, 0).unwrap();
+    assert_eq!((first.level, first.category), (Level::Info, None));
+    assert_eq!(range_text, "2023-10-15 14:30:45.123 [info] First message");
+    let (last, range_text) = entry_at(&text, 1).unwrap();
+    assert_eq!((last.level, last.category), (Level::Info, None));
+    assert_eq!(range_text, "2023-10-15 14:30:45.124 [info] Last message");
+    assert_eq!(entry_at(&text, 2), None);
+}
+
+
+fn should_parse_multi_line_log_entry_with_empty_lines() {
+    let text = [
+        "2025-01-27 09:53:00.450 [info] Found with version <20.18.1>",
+        "Now using node v20.18.1 (npm v10.8.2)",
+        "",
+        "> husky - npm run -s precommit",
+        "> husky - node v20.18.1",
+        "",
+        "Reading git index versions...",
+    ]
+    .join("\n");
+    let (entry, range_text) = entry_at(&text, 0).unwrap();
+    assert_eq!((entry.level, entry.category), (Level::Info, None));
+    assert_eq!(range_text, text);
+}
+
+
+fn disposing_the_active_channel_preserves_another_open_channel() {
+    let mut output = Output::default();
+    for id in ["output-disposal-test-0", "output-disposal-test-1"] {
+        output.register_channel(OutputChannel::new(id.into(), id.into(), PathBuf::from(format!("/logs/{id}.log")), false));
+    }
+    output.active = Some("output-disposal-test-1".into());
+    output.remove_channel("output-disposal-test-1");
+    assert_eq!(output.active.as_deref(), Some("output-disposal-test-0"));
+    assert_eq!(output.channel("output-disposal-test-0").map(|channel| channel.id.as_str()), Some("output-disposal-test-0"));
+    assert!(output.channel("output-disposal-test-1").is_none());
+}
+
+
+fn utc_epoch_reference(){assert_eq!(filter::timestamp_utc("1970-01-01 00:00:00.000"),Some(0));assert_eq!(filter::timestamp_utc("2000-02-29 00:00:00.000"),Some(951782400000));assert_eq!(filter::timestamp_utc("2023-02-29 00:00:00.000"),None);}
+
+
+    use super::compound::*;
+
+    
+    fn entries_of_two_logs_are_tagged_and_ordered_by_time() {
+        let window = "2025-01-02 03:04:05.100 [info] window started\n2025-01-02 03:04:05.300 [error] window failed\n  at line\n";
+        let git = "header text\n2025-01-02 03:04:05.200 [info] [git] git started\n";
+        assert_eq!(
+            combine([(window, "Window"), (git, "Git")].into_iter()),
+            "2025-01-02 03:04:05.100 [info] [Window] window started\n2025-01-02 03:04:05.200 [info] [Git] [git] git started\n2025-01-02 03:04:05.300 [error] [Window] window failed\n  at line\n"
+        );
+    }
+
+    
+    fn a_compound_channel_is_registered_once_by_its_sorted_ids() {
+        let mut output = Output::default();
+        output.register_channel(OutputChannel::new("rendererLog".into(), "Window".into(), "/logs/renderer.log".into(), true));
+        output.register_channel(OutputChannel::new("exthost".into(), "Extension Host".into(), "/logs/exthost.log".into(), true));
+        let id = output.register_compound_channel(&["rendererLog".into(), "exthost".into()]);
+        assert_eq!(id, "exthost-rendererlog");
+        let channel = output.channel(&id).unwrap();
+        assert_eq!((channel.label.as_str(), channel.user, channel.log), ("Extension Host, Window", true, true));
+        assert_eq!(channel.sources.iter().map(|source| source.name.as_str()).collect::<Vec<_>>(), ["Extension Host", "Window"]);
+        assert_eq!(output.register_compound_channel(&["exthost".into(), "rendererLog".into()]), id);
+        assert_eq!(output.channels.len(), 3);
+    }
+
+
+    use super::log_levels::*;
+use crate::json_edit::FormattingOptions;
+
+    
+    fn reads_and_writes_argv_log_levels() {
+        let dir = std::env::temp_dir().join(format!("argv-log-levels-{}", std::process::id()));
+        let file = dir.join("argv.json");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(&file, "{\n\t// comment\n\t\"log-level\": [\"debug\", \"Pub.Ext=trace\", \"x=off\", \"bad\"]\n}\n").unwrap();
+        let levels = read_argv(&file);
+        assert_eq!(levels, DefaultLogLevels { default: Some(2), extensions: vec![("pub.ext".into(), 1)] });
+        assert_eq!(levels.level(Some("PUB.EXT")), 1);
+        assert_eq!(levels.level(Some("other.ext")), 2);
+
+        let tabs = |_: &str| FormattingOptions { tab_size: 4, insert_spaces: false, eol: "\n".into() };
+        write_argv(&file, &DefaultLogLevels { default: Some(4), extensions: vec![("pub.ext".into(), 0)] }, tabs).unwrap();
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), "{\n\t// comment\n\t\"log-level\": [\n\t\t\"warn\",\n\t\t\"pub.ext=off\"\n\t]\n}\n");
+        write_argv(&file, &DefaultLogLevels::default(), tabs).unwrap();
+        assert_eq!(read_argv(&file), DefaultLogLevels::default());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+pub fn run(){logger_tests::run();a_channel_reads_its_file_from_the_reset_offset();a_missing_file_reads_as_empty();extension_channels_are_numbered_per_extension();visible_loggers_are_log_channels();log_entries_span_their_continuation_lines();filters_hide_entries_and_lines();should_parse_log_entry_with_all_components();should_parse_timestamp_correctly();should_parse_multi_line_log_entry();should_parse_log_entry_without_category();should_return_null_for_invalid_log_entry();should_parse_all_supported_log_levels();should_handle_last_line_of_file();should_parse_multi_line_log_entry_with_empty_lines();disposing_the_active_channel_preserves_another_open_channel();utc_epoch_reference();entries_of_two_logs_are_tagged_and_ordered_by_time();a_compound_channel_is_registered_once_by_its_sorted_ids();reads_and_writes_argv_log_levels();}
+
+mod logger_tests {use super::super::logger::*;use crate::json_value::Value;
+//! log.test.ts `createUnexpectedErrorHandler`, and the `toErrorMessage`, `format` and spdlog rotation it relies on.
+
+use std::time::{Duration, Instant};
+
+
+
+
+
+fn error(message: &str) -> Value {
+    Value::Object([("$isError".to_owned(),Value::Bool(true)),("name".to_owned(),Value::from("Error")),("message".to_owned(),Value::from(message)),("stack".to_owned(),Value::from(format!("Error: {message}\n    at test.js:1:1")))].into_iter().collect())
+}
+
+
+fn logs_the_stack_of_native_errors() {
+    let mut handler = UnexpectedErrorHandler::default();
+    let error = error("Unexpected error");
+    assert_eq!(handler.handle(&error, Instant::now()).as_deref(), error["stack"].as_str());
+}
+
+
+fn preserves_formatting_for_stackless_errors_and_non_native_values() {
+    let mut missing_stack = error("Missing stack");
+    missing_stack["stack"] = Value::Null;
+    let mut empty_stack = error("Empty stack");
+    empty_stack["stack"] = Value::String("".to_string());
+    let errors = [
+        missing_stack,
+        empty_stack,
+        Value::String("Error text".to_string()),
+        Value::Object(vec![("message".to_string(),Value::String("Serialized error".to_string())),("stack".to_string(),Value::String("Error: Serialized error\n    at generated.js:1:2".to_string()))].into_iter().collect()),
+        Value::Object(vec![("detail".to_string(),Value::Object(vec![("exception".to_string(),Value::Object(vec![("message".to_string(),Value::String("Nested error".to_string())),("stack".to_string(),Value::String("Error: Nested error\n    at generated.js:3:4".to_string()))].into_iter().collect()))].into_iter().collect()))].into_iter().collect()),
+        Value::Array(vec![error("First error"),error("Second error")]),
+        Value::Null,
+    ];
+    let expected = [
+        "Missing stack",
+        "Empty stack",
+        "Error text",
+        "Serialized error: Error: Serialized error\n    at generated.js:1:2",
+        "Nested error: Error: Nested error\n    at generated.js:3:4",
+        "First error: Error: First error\n    at test.js:1:1 (2 errors in total)",
+        "An unknown error occurred. Please consult the log for more details.",
+    ];
+    for (error, expected) in errors.iter().zip(expected) {
+        assert_eq!(to_error_message(error, true), expected);
+        // A fresh handler each time: the default message of the last one would repeat the one before.
+        assert_eq!(UnexpectedErrorHandler::default().handle(error, Instant::now()).as_deref(), Some(expected));
+    }
+}
+
+
+fn suppresses_duplicates_through_1000ms_without_extending_the_interval() {
+    let mut handler = UnexpectedErrorHandler::default();
+    let error = error("Repeated error");
+    let start = Instant::now();
+    assert!(handler.handle(&error, start).is_some());
+    assert!(handler.handle(&error, start + Duration::from_millis(1000)).is_none());
+    assert!(handler.handle(&error, start + Duration::from_millis(1001)).is_some());
+}
+
+
+fn compares_the_complete_formatted_stack_and_keeps_suppression_per_handler() {
+    let now = Instant::now();
+    let first = error("Same message");
+    let mut second = error("Same message");
+    second["stack"] = Value::String("Error: Same message\n    at other.js:2:2".to_string());
+    let mut handler = UnexpectedErrorHandler::default();
+    assert!(handler.handle(&first, now).is_some());
+    assert!(handler.handle(&second, now).is_some());
+    assert!(UnexpectedErrorHandler::default().handle(&first, now).is_some());
+}
+
+
+fn system_errors_and_format_arguments() {
+    // Only an error with a stack goes through `detectSystemErrorMessage`.
+    let system = Value::Object(vec![("message".to_string(),Value::String("ENOENT: no such file".to_string())),("code".to_string(),Value::String("ENOENT".to_string())),("errno".to_string(),Value::from(-2)),("syscall".to_string(),Value::String("open".to_string())),("stack".to_string(),Value::String("Error: ENOENT".to_string()))].into_iter().collect());
+    assert_eq!(to_error_message(&system, false), "A system error occurred (ENOENT: no such file)");
+    assert_eq!(to_error_message(&Value::Object(vec![("message".to_string(),Value::String("ENOENT".to_string())),("code".to_string(),Value::String("ENOENT".to_string())),("errno".to_string(),Value::from(-2)),("syscall".to_string(),Value::String("open".to_string()))].into_iter().collect()), false), "ENOENT");
+    assert_eq!(format(&[Value::String("a".to_string()), Value::from(1), Value::Object(vec![("b".to_string(),Value::Array(vec![Value::from(true)]))].into_iter().collect()), error("x")], false), "a 1 {\"b\":[true]} x");
+}
+
+
+fn console_entries_become_log_lines_like_remote_console_util() {
+    let entry = |severity: &str, args: Value| Value::Object([("type".to_owned(),Value::from("__$console")),("severity".to_owned(),Value::from(severity)),("arguments".to_owned(),Value::from(args.to_string()))].into_iter().collect());
+    assert_eq!(console_log_line(&entry("error", Value::Array(vec![Value::String("boom".to_string()),Value::from(1),Value::Object(vec![("__$stack".to_string(),Value::String("at x".to_string()))].into_iter().collect())])), false), Some((5, "[Extension Host] boom 1".into())));
+    assert_eq!(console_log_line(&entry("log", Value::Array(vec![Value::String("note".to_string())])), false), None);
+    assert_eq!(console_log_line(&entry("log", Value::Array(vec![Value::String("note".to_string())])), true), Some((3, "note".into())));
+    assert_eq!(console_log_line(&entry("warn", Value::Array(vec![Value::String("careful".to_string())])), true), Some((4, "careful".into())));
+    assert_eq!(console_log_line(&entry("error", Value::Array(vec![Value::Object(vec![("not".to_string(),Value::String("a string".to_string()))].into_iter().collect())])), true), None);
+    assert_eq!(console_log_line(&Value::Object(vec![("severity".to_string(),Value::String("error".to_string())),("arguments".to_string(),Value::String("{".to_string()))].into_iter().collect()), false), Some((5, "[Extension Host] Unable to log remote console arguments {".into())));
+}
+
+
+fn rotating_files_move_up_one_number_and_drop_the_seventh() {
+    let dir = std::env::temp_dir().join(format!("code-gpui-log-rotate-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let file = dir.join("renderer.log");
+    for index in 0..=6 {
+        std::fs::write(rotated_name(&file, index), format!("file {index}")).unwrap();
+    }
+    std::fs::write(&file, vec![b'x'; (LOG_BYTES / ROTATING_FILES) as usize]).unwrap();
+    LogFile { path: file.clone(), rotating: true, formatted: true }.append(3, "after the rotation");
+    assert!(std::fs::read_to_string(&file).unwrap().ends_with(" [info] after the rotation\n"));
+    assert_eq!(std::fs::metadata(rotated_name(&file, 1)).unwrap().len(), LOG_BYTES / ROTATING_FILES);
+    assert_eq!(std::fs::read_to_string(rotated_name(&file, 2)).unwrap(), "file 1");
+    assert_eq!(std::fs::read_to_string(rotated_name(&file, 6)).unwrap(), "file 5");
+    assert!(!rotated_name(&file, 7).exists());
+    assert_eq!(rotated_name(&file, 3), dir.join("renderer.3.log"));
+}
+
+pub fn run(){logs_the_stack_of_native_errors();preserves_formatting_for_stackless_errors_and_non_native_values();suppresses_duplicates_through_1000ms_without_extending_the_interval();compares_the_complete_formatted_stack_and_keeps_suppression_per_handler();system_errors_and_format_arguments();console_entries_become_log_lines_like_remote_console_util();rotating_files_move_up_one_number_and_drop_the_seventh();}
+
+}

@@ -1,0 +1,75 @@
+//! Save commands adapted from RSCode, with an explicit token-state predicate and grouped local undo.
+use crate::document_editor::{Editor,EditReason,ContentChanged};
+use crate::editor_coords::Position;
+use crate::indentation_commands::trim_trailing_whitespace_edits;
+/// The `files.*` settings of the model's language and resource that turn each participant on.
+pub struct SaveParticipants {
+    pub trim_trailing_whitespace: bool,
+    pub trim_in_regex_and_strings: bool,
+    pub insert_final_newline: bool,
+    pub trim_final_newlines: bool,
+    /// An auto save (`SaveReason.AUTO`) spares the lines of the cursors of the code editor showing the model.
+    pub spared_cursors: Vec<Position>,
+}
+
+impl Editor {
+    /// `doSave` closes the undo group first; each participant's change follows in turn.
+    pub fn run_save_participants(&mut self, participants: &SaveParticipants, keep: impl Fn(usize,usize)->bool) -> Vec<ContentChanged> {
+        let before=self.alternative_version();
+        self.push_undo_stop();
+        let mut changes = Vec::new();
+        if participants.trim_trailing_whitespace {
+            changes.extend(self.trim_trailing_whitespace_on_save(participants.trim_in_regex_and_strings, &participants.spared_cursors,&keep));
+        }
+        if participants.insert_final_newline {
+            changes.extend(self.insert_final_newline_on_save());
+        }
+        if participants.trim_final_newlines {
+            changes.extend(self.trim_final_newlines_on_save(&participants.spared_cursors));
+        }
+        self.group_history_after(before);
+        changes
+    }
+
+    /// `TrimWhitespaceParticipant`: only an auto save keeps the whitespace before a cursor.
+    fn trim_trailing_whitespace_on_save(&mut self, trim_in_regex_and_strings: bool, spared_cursors: &[Position],keep:impl Fn(usize,usize)->bool) -> Option<ContentChanged> {
+        let document=self.document();let lines=&document.lines;
+        let keep=|line,offset|!trim_in_regex_and_strings&&keep(line,offset);
+        let edits = trim_trailing_whitespace_edits(lines, spared_cursors, keep).into_iter().map(|(start, end, text)| (start, end, text, false)).collect();
+        self.execute_edits(edits, Some(self.selections.clone()), EditReason::Unknown("trimTrailingWhitespace"))
+    }
+
+    /// `FinalNewLineParticipant`: the EOL after a last line with other than whitespace.
+    fn insert_final_newline_on_save(&mut self) -> Option<ContentChanged> {
+        let last = self.document().lines.len() - 1;
+        let document = self.document();
+        let text = &document.lines[last];
+        if text.trim_matches([' ', '\t']).is_empty() {
+            return None;
+        }
+        let end = Position::new(last, text.chars().count());
+        let edits = vec![(end, end, self.document().eol.to_string(), false)];
+        self.execute_edits(edits, Some(self.selections.clone()), EditReason::Unknown("insertFinalNewLine"))
+    }
+
+    /// `TrimFinalNewLinesParticipant`: the empty lines after the last line with text go, but for the line break
+    /// that ends it; an auto save keeps the lines up to the last spared cursor.
+    fn trim_final_newlines_on_save(&mut self, spared_cursors: &[Position]) -> Option<ContentChanged> {
+        let document = self.document();
+        let lines = &document.lines;
+        if lines.len() == 1 {
+            return None;
+        }
+        let last_with_text = lines.iter().rposition(|line| !line.is_empty()).map_or(0, |line| line + 1);
+        let cannot_touch = spared_cursors.iter().map(|cursor| cursor.line + 1).max().unwrap_or(0);
+        let delete_from = last_with_text.max(cannot_touch);
+        let last = lines.len() - 1;
+        let end = Position::new(last, lines[last].chars().count());
+        if delete_from > last || Position::new(delete_from, 0) == end {
+            return None;
+        }
+        let edits = vec![(Position::new(delete_from, 0), end, String::new(), false)];
+        self.execute_edits(edits, Some(self.selections.clone()), EditReason::Unknown("trimFinalNewlines"))
+    }
+}
+

@@ -1,0 +1,18 @@
+use super::*;
+fn part(visible:bool,size:f32,maximized:bool)->PartLayout{PartLayout{visible,size,maximized,view_container:None}}
+pub fn run(){
+ let grid=Grid::new(1280.,800.,PartSizes{side_bar:280.,panel:250.,auxiliary_bar:300.},Arrangement::default(),|_|true);
+ let mut state=PartsLayoutState{side_bar:part(true,280.,false),panel:part(true,250.,false),panel_position:Position::Bottom,auxiliary_bar:part(true,300.,true)};
+ let applied=apply_parts_layout(Some(&grid),&state,Some(Part::SideBar),|_,_|true).unwrap();
+ assert_eq!([Part::SideBar,Part::Editor,Part::Panel,Part::AuxiliaryBar].map(|p|applied.grid.is_visible(p)),[false,false,false,true]);
+ assert_eq!(applied.focus_fallback,Some(Part::AuxiliaryBar));
+ assert_eq!(applied.workspace_values.get("workbench.editor.hidden"),Some(&Value::from(true)));
+ assert!(apply_parts_layout(None,&state,None,|_,_|true).is_none());
+ state.auxiliary_bar.maximized=false;
+ let restored=apply_parts_layout(Some(&applied.grid),&state,Some(Part::AuxiliaryBar),|_,_|true).unwrap();
+ assert_eq!([Part::SideBar,Part::Editor,Part::Panel,Part::AuxiliaryBar].map(|p|restored.grid.is_visible(p)),[true,true,true,true]);
+ assert_eq!(restored.focus_fallback,None);
+ state.panel.maximized=true;let p=apply_parts_layout(Some(&grid),&state,Some(Part::Editor),|_,_|true).unwrap();assert!(!p.grid.is_visible(Part::Editor));assert_eq!(p.focus_fallback,Some(Part::Panel));
+ for key in [Part::SideBar,Part::Panel,Part::AuxiliaryBar]{assert!(PartsLayoutState::part_from_json(&state.part_json(key),key).is_some());}
+ let snap=capture(&p.grid,None,true,state.panel.size,[None,None,None]);assert_eq!(snap.panel.size,250.);assert!(snap.panel.maximized);
+}

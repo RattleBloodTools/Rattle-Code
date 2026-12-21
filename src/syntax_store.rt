@@ -1,0 +1,100 @@
+//! Adapted from RSCode app/src/syntax.rs: TrackingTokenizationStateStore, acceptChange,
+//! DefaultBackgroundTokenizer and token queries for the TextMate backend only.
+//! No Tree-sitter or window scheduling. Errors propagate and leave the line invalid.
+use std::rc::Rc;
+use std::time::{Duration,Instant};
+use crate::invalid_lines::InvalidLines;
+use crate::textmate_grammar::{Grammar,State,StateStack,Token,StandardTokenType};
+use crate::textmate_theme::Theme;
+
+const MAX_TOKENIZATION_LINE_LENGTH:usize=20_000;
+pub struct TokenStore {
+    grammar:Rc<Grammar>,
+    tokens:Vec<Vec<Token>>,
+    end_states:Vec<Option<State>>,
+    invalid:InvalidLines,
+    background_scheduled:bool,
+}
+impl TokenStore {
+    pub fn new(grammar:Rc<Grammar>,line_count:usize)->Self {
+        let mut store=Self{grammar,tokens:Vec::new(),end_states:Vec::new(),invalid:InvalidLines::default(),background_scheduled:false};
+        store.reset(line_count);store
+    }
+    pub fn reset(&mut self,line_count:usize){
+        self.tokens=(0..line_count).map(|_|Vec::new()).collect();
+        self.end_states=vec![None;line_count];self.invalid=InvalidLines::default();
+        if line_count>0{self.invalid.add_range(0..line_count);}self.background_scheduled=false;
+    }
+    pub fn first_untrusted_line(&self)->Option<usize>{self.invalid.min()}
+    pub fn has_accurate_tokens_for_line(&self,index:usize)->bool{index<self.tokens.len()&&self.invalid.min().is_none_or(|first|index<first)}
+    pub fn is_cheap_to_tokenize(&self,lines:&[String],index:usize)->bool{
+        let first=self.invalid.min().unwrap_or(usize::MAX);
+        index<lines.len()&&(index<first||(index==first&&lines[index].encode_utf16().count()<2048))
+    }
+    /// Changes preserve the former end state of the last replaced line so the
+    /// first unchanged state terminates the incremental scan, as in RSCode.
+    pub fn accept_edit(&mut self,start:usize,removed:&str,inserted:&str)->Result<(),String>{
+        let end=start.checked_add(removed.matches('\n').count()).ok_or_else(||"line overflow".to_string())?;
+        if end>=self.tokens.len(){return Err("edit outside token store".into());}
+        let new_line_count=inserted.matches('\n').count()+1;
+        self.tokens.splice(start..=end,(0..new_line_count).map(|_|Vec::new()));
+        self.end_states.splice(start..end,(1..new_line_count).map(|_|None));
+        self.invalid.add_range_and_resize(start..end+1,new_line_count);
+        Ok(())
+    }
+    fn check_lines(&self,lines:&[String])->Result<(),String>{if lines.len()!=self.tokens.len(){Err("document/token store line count mismatch; reset or accept edit".into())}else{Ok(())}}
+    fn set_end_state(&mut self,line:usize,state:State){
+        self.invalid.delete(line);
+        let changed=self.end_states[line].as_ref().is_none_or(|old|!StateStack::equals(old,&state));
+        self.end_states[line]=Some(state);
+        if changed&&line+1<self.end_states.len(){self.invalid.add_range(line+1..line+2);}
+    }
+    fn tokenize_line(&mut self,lines:&[String],line:usize)->Result<(),String>{
+        let previous=if line==0{None}else{Some(self.end_states[line-1].as_ref().ok_or_else(||"preceding state absent".to_string())?)};
+        let text=&lines[line];
+        let (tokens,state)=if text.encode_utf16().count()>MAX_TOKENIZATION_LINE_LENGTH {
+            (Vec::new(),previous.cloned().unwrap_or_else(||self.grammar.initial_state()))
+        }else{self.grammar.tokenize_line(text,previous)?};
+        self.tokens[line]=tokens;self.set_end_state(line,state);Ok(())
+    }
+    /// The caller owns the document and must call accept_edit on every modification.
+    pub fn tokenize_to(&mut self,lines:&[String],index:usize)->Result<usize,String>{
+        self.check_lines(lines)?;
+        if index>=lines.len(){return Err("line outside document".into());}
+        let mut count=0;
+        while let Some(line)=self.invalid.min().filter(|&line|line<=index){self.tokenize_line(lines,line)?;count+=1;}
+        Ok(count)
+    }
+    pub fn begin_background_tokenization(&mut self)->bool{
+        if self.background_scheduled||self.invalid.is_empty(){return false;}self.background_scheduled=true;true
+    }
+    pub fn cancel_background_tokenization(&mut self){self.background_scheduled=false;}
+    pub fn tokenize_for(&mut self,lines:&[String],budget:Duration,max_lines:usize)->Result<usize,String>{
+        self.check_lines(lines)?;let start=Instant::now();let mut count=0;
+        while let Some(line)=self.invalid.min(){
+            if count>=max_lines{break;}
+            if let Err(e)=self.tokenize_line(lines,line){self.background_scheduled=false;return Err(e);}
+            count+=1;if start.elapsed()>budget{break;}
+        }
+        if self.invalid.is_empty(){self.background_scheduled=false;}Ok(count)
+    }
+    pub fn line_tokens(&mut self,lines:&[String],index:usize)->Result<&[Token],String>{self.tokenize_to(lines,index)?;Ok(&self.tokens[index])}
+    pub fn token_type_at(&mut self,lines:&[String],index:usize,offset:usize)->Result<StandardTokenType,String>{
+        let tokens=self.line_tokens(lines,index)?;
+        Ok(tokens.iter().find(|token|token.end>offset).or(tokens.last()).map_or(StandardTokenType::Other,|t|t.token_type))
+    }
+    pub fn language_at(&mut self,lines:&[String],index:usize,offset:usize)->Result<Option<Rc<String>>,String>{
+        let tokens=self.line_tokens(lines,index)?;Ok(tokens.iter().find(|t|t.end>offset).or(tokens.last()).and_then(|t|t.scopes.language.clone()))
+    }
+    pub fn token_type_if_inserting(&mut self,lines:&[String],index:usize,offset:usize,ch:char)->Result<StandardTokenType,String>{
+        self.tokenize_to(lines,index)?;let mut text=lines[index].clone();if !text.is_char_boundary(offset){return Err("invalid UTF-8 offset".into());}text.insert(offset,ch);
+        let previous=index.checked_sub(1).and_then(|i|self.end_states[i].as_ref());
+        let (tokens,_)=self.grammar.tokenize_line(&text,previous)?;
+        Ok(tokens.iter().find(|t|t.end>offset).or(tokens.last()).map_or(StandardTokenType::Other,|t|t.token_type))
+    }
+    pub fn minimap_runs(&mut self,theme:&Theme,colors:&[[u8;3]],lines:&[String],index:usize)->Result<Vec<(usize,[u8;3])>,String>{
+        let tokens=self.line_tokens(lines,index)?;let len=lines[index].len();let default=colors.get(1).copied().unwrap_or([0;3]);
+        if tokens.is_empty(){return Ok(vec![(len,default)]);}
+        Ok(tokens.iter().map(|t|(t.end.min(len),colors.get(theme.style(&t.scopes).foreground).copied().unwrap_or(default))).collect())
+    }
+}

@@ -1,0 +1,58 @@
+
+
+use super::*;
+
+fn item(handle: &str, parent: Option<&str>, state: u64) -> Value {
+    crate::json_value::Value::Object(vec![("handle".to_owned(), crate::json_value::Value::from((handle).clone())), ("parentHandle".to_owned(), crate::json_value::Value::from((parent).clone())), ("label".to_owned(), crate::json_value::Value::Object(vec![("label".to_owned(), crate::json_value::Value::from((handle).clone()))].into_iter().collect())), ("collapsibleState".to_owned(), crate::json_value::Value::from((state).clone()))].into_iter().collect())
+}
+
+fn rows_show_fetched_children_of_expanded_items_only() {
+    let mut tree = CustomTree::default();
+    tree.set_children(None, vec![item("a", None, 1), item("b", None, 2), item("c", None, 0)]);
+    assert_eq!(tree.missing_children(), vec!["b".to_string()]);
+    tree.set_children(Some("b"), vec![item("b/1", Some("b"), 0)]);
+    tree.set_children(Some("a"), vec![item("a/1", Some("a"), 0)]);
+    let rows: Vec<_> = tree.rows().into_iter().map(|(item, depth)| (item.handle.clone(), depth)).collect();
+    assert_eq!(rows, vec![("a".into(), 0), ("b".into(), 0), ("b/1".into(), 1), ("c".into(), 0)]);
+}
+
+fn refresh_updates_known_items_and_refetches_the_parent_of_a_changed_handle() {
+    let mut tree = CustomTree::default();
+    tree.set_children(None, vec![item("a", None, 1)]);
+    tree.set_children(Some("a"), vec![item("a/1", Some("a"), 0)]);
+    let mut renamed = item("a/2", Some("a"), 0);
+    renamed["label"] = crate::json_value::Value::Object(vec![("label".to_owned(), crate::json_value::Value::from(("~~two~~").clone()))].into_iter().collect());
+    let changes = crate::json_value::Value::Object(vec![("a".to_owned(), crate::json_value::Value::Object(vec![("handle".to_owned(), crate::json_value::Value::from(("a").clone())), ("label".to_owned(), crate::json_value::Value::Object(vec![("label".to_owned(), crate::json_value::Value::from(("A").clone()))].into_iter().collect())), ("collapsibleState".to_owned(), crate::json_value::Value::from((1).clone()))].into_iter().collect())), ("a/1".to_owned(), crate::json_value::Value::from((renamed).clone())), ("x".to_owned(), crate::json_value::Value::from((item("x", None, 0)).clone()))].into_iter().collect());
+    assert_eq!(tree.refresh(changes.as_object().unwrap()), vec![Some("a".to_string())]);
+    assert_eq!(tree.items["a"].label(), "A");
+    assert_eq!((tree.items["a/2"].label(), tree.items["a/2"].strikethrough()), ("two".to_string(), true));
+    assert!(!tree.items.contains_key("x"));
+}
+
+fn checkbox(handle: &str, parent: Option<&str>, checked: bool) -> Value {
+    let mut item = item(handle, parent, if parent.is_none() { 1 } else { 0 });
+    item["checkbox"] = crate::json_value::Value::Object(vec![("isChecked".to_owned(), crate::json_value::Value::from((checked).clone()))].into_iter().collect());
+    item
+}
+
+fn a_checkbox_cascades_to_its_children_and_its_parent_follows_them() {
+    let mut tree = CustomTree::default();
+    tree.set_children(None, vec![checkbox("a", None, false)]);
+    tree.set_children(Some("a"), vec![checkbox("a/1", Some("a"), false), checkbox("a/2", Some("a"), true), item("a/3", Some("a"), 0)]);
+    assert_eq!(tree.set_checked("a/1", true), vec!["a/1".to_string(), "a".to_string()]);
+    assert_eq!(tree.set_checked("a", false), vec!["a".to_string(), "a/1".to_string(), "a/2".to_string()]);
+    assert_eq!(tree.set_children(Some("a"), vec![checkbox("a/1", Some("a"), false)]), Vec::<String>::new());
+    tree.set_checked("a", true);
+    assert_eq!(tree.set_children(Some("a"), vec![checkbox("a/1", Some("a"), false)]), vec!["a/1".to_string()], "findCheckboxesUpdated");
+    assert_eq!(tree.items["a/1"].checked(), Some(true));
+
+    tree.manually_manage_checkboxes = true;
+    assert_eq!(tree.set_checked("a/1", false), vec!["a/1".to_string()]);
+    assert_eq!(tree.items["a"].checked(), Some(true));
+}
+
+pub fn run() {
+    rows_show_fetched_children_of_expanded_items_only();
+    refresh_updates_known_items_and_refetches_the_parent_of_a_changed_handle();
+    a_checkbox_cascades_to_its_children_and_its_parent_follows_them();
+}

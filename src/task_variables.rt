@@ -1,0 +1,385 @@
+// Adapted from RSCode: native/crates/app/src/variables.rs
+//! configurationResolver's variable resolution (variableResolver.ts): `${...}` in tasks, terminal settings and sequences.
+
+use std::collections::HashMap;
+use std::path::{Component, Path, PathBuf};
+
+use crate::json_value::Value;
+
+use crate::nls::localize_args;
+
+/// Ports the `IVariableResolveContext` data plus the environment and user home that
+/// `AbstractVariableResolverService` awaits. `folder` is the `folderUri` passed to `resolveAsync`.
+#[derive(Clone, Debug, Default)]
+pub struct VariableContext {
+    pub folders: Vec<(String, PathBuf)>,
+    pub folder: Option<PathBuf>,
+    pub file: Option<PathBuf>,
+    pub line_number: Option<u32>,
+    pub column_number: Option<u32>,
+    pub selected_text: Option<String>,
+    pub exec_path: Option<PathBuf>,
+    pub cwd: PathBuf,
+    pub env: HashMap<String, String>,
+    pub home: Option<PathBuf>,
+}
+
+/// Ports `AbstractVariableResolverService.resolveAsync` for a string config.
+pub fn resolve(
+    text: &str,
+    context: &VariableContext,
+    config: &dyn Fn(&str) -> Option<Value>,
+) -> Result<String, String> {
+    expand(text, context, config, &mut Vec::new())
+}
+
+/// Ports `AbstractVariableResolverService.resolveAsync` for any config: applies the `osx`
+/// platform keys of the root object like `ConfigurationResolverExpression.applyPlatformSpecificKeys`,
+/// then resolves every string value and object key.
+pub fn resolve_value(
+    value: &Value,
+    context: &VariableContext,
+    config: &dyn Fn(&str) -> Option<Value>,
+) -> Result<Value, String> {
+    let Value::Object(root) = value else {
+        return resolve_any(value, context, config);
+    };
+    let mut root = root.clone();
+    if let Some(Value::Object(platform)) = root.get("osx").cloned() {
+        for (key, value) in platform {
+            root.insert(key, value);
+        }
+    }
+    for key in ["windows", "osx", "linux"] {
+        root.shift_remove(key);
+    }
+    resolve_any(&Value::Object(root), context, config)
+}
+
+/// Ports `ConfigurationResolverExpression.parseObject`: strings in arrays, object keys and values.
+fn resolve_any(
+    value: &Value,
+    context: &VariableContext,
+    config: &dyn Fn(&str) -> Option<Value>,
+) -> Result<Value, String> {
+    match value {
+        Value::String(text) => Ok(Value::String(resolve(text, context, config)?)),
+        Value::Array(items) => {
+            let mut resolved = Vec::with_capacity(items.len());
+            for item in items {
+                resolved.push(resolve_any(item, context, config)?);
+            }
+            Ok(Value::Array(resolved))
+        }
+        Value::Object(map) => {
+            let mut resolved = crate::json_value::Map::new();
+            for (key, item) in map {
+                resolved.insert(
+                    resolve(key, context, config)?,
+                    resolve_any(item, context, config)?,
+                );
+            }
+            Ok(Value::Object(resolved))
+        }
+        other => Ok(other.clone()),
+    }
+}
+
+/// Ports `ConfigurationResolverExpression.parseString` and `_resolveAtLocation`: a resolved value is
+/// parsed again for variables, except the ones on `path`, which stops `${env:A}` -> `${env:A}` loops.
+fn expand(
+    text: &str,
+    context: &VariableContext,
+    config: &dyn Fn(&str) -> Option<Value>,
+    path: &mut Vec<String>,
+) -> Result<String, String> {
+    let mut out = String::new();
+    let mut pos = 0;
+    while let Some(offset) = text[pos..].find("${") {
+        let start = pos + offset;
+        let Some(end) = closing_brace(text, start) else {
+            out.push_str(&text[pos..start + 2]);
+            pos = start + 2;
+            continue;
+        };
+        out.push_str(&text[pos..start]);
+        pos = end + 1;
+        let id = &text[start..pos];
+        if path.iter().any(|seen| seen == id) {
+            out.push_str(id);
+            continue;
+        }
+        let value = evaluate_single_variable(id, context, config)?;
+        if value == id {
+            out.push_str(id);
+            continue;
+        }
+        path.push(id.to_string());
+        let expanded = expand(&value, context, config, path);
+        path.pop();
+        out.push_str(&expanded?);
+    }
+    out.push_str(&text[pos..]);
+    Ok(out)
+}
+
+/// Ports `parseConfigurationVariable`: the index of the `}` closing the `${` at `start`, counting nested braces.
+fn closing_brace(text: &str, start: usize) -> Option<usize> {
+    let mut depth = 0;
+    for (index, byte) in text.bytes().enumerate().skip(start + 1) {
+        match byte {
+            b'{' => depth += 1,
+            b'}' => {
+                depth -= 1;
+                if depth == 0 {
+                    return Some(index);
+                }
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
+/// Ports `AbstractVariableResolverService.evaluateSingleVariable` without a command value mapping:
+/// `${command:...}`, `${input:...}`, contributed and unknown variables come back as `id`.
+fn evaluate_single_variable(
+    id: &str,
+    context: &VariableContext,
+    config: &dyn Fn(&str) -> Option<Value>,
+) -> Result<String, String> {
+    let inner = &id[2..id.len() - 1];
+    let (variable, argument) = match inner.split_once(':').filter(|_| inner != ":") {
+        Some((name, arg)) => (name, Some(arg).filter(|arg| !arg.is_empty())),
+        None => (inner, None),
+    };
+
+    let file_path = || -> Result<String, String> {
+        match &context.file {
+            Some(file) => Ok(file.to_string_lossy().into_owned()),
+            None => Err(localize_args(
+                "vs/workbench/services/configurationResolver/common/variableResolver#canNotResolveFile",
+                "Variable {0} can not be resolved. Please open an editor.",
+                &[id],
+            )),
+        }
+    };
+    let folder_path_for_file = || -> Result<String, String> {
+        let file = file_path()?;
+        match workspace_folder_for_file(&context.folders, Path::new(&file)) {
+            Some(folder) => Ok(folder.to_string_lossy().into_owned()),
+            None => Err(localize_args(
+                "vs/workbench/services/configurationResolver/common/variableResolver#canNotResolveFolderForFile",
+                "Variable {0}: can not find workspace folder of '{1}'.",
+                &[id, basename(&file)],
+            )),
+        }
+    };
+    let folder_path = |kind: &str| -> Result<String, String> {
+        if let Some(name) = argument {
+            return match context
+                .folders
+                .iter()
+                .find(|(folder_name, _)| folder_name == name)
+            {
+                Some((_, path)) => Ok(path.to_string_lossy().into_owned()),
+                None => Err(localize_args(
+                    "vs/workbench/services/configurationResolver/common/variableResolver#canNotFindFolder",
+                    "Variable {0} can not be resolved. No such folder '{1}'.",
+                    &[kind, name],
+                )),
+            };
+        }
+        if let Some(folder) = &context.folder {
+            return Ok(folder.to_string_lossy().into_owned());
+        }
+        if context.folders.len() > 1 {
+            return Err(localize_args(
+                "vs/workbench/services/configurationResolver/common/variableResolver#canNotResolveWorkspaceFolderMultiRoot",
+                "Variable {0} can not be resolved in a multi folder workspace. Scope this variable using ':' and a workspace folder name.",
+                &[kind],
+            ));
+        }
+        Err(localize_args(
+            "vs/workbench/services/configurationResolver/common/variableResolver#canNotResolveWorkspaceFolder",
+            "Variable {0} can not be resolved. Please open a folder.",
+            &[kind],
+        ))
+    };
+    let has_folder = context.folder.is_some() || argument.is_some();
+
+    match variable {
+        "env" => {
+            let Some(name) = argument else {
+                return Err(localize_args(
+                    "vs/workbench/services/configurationResolver/common/variableResolver#missingEnvVarName",
+                    "Variable {0} can not be resolved because no environment variable name is given.",
+                    &[id],
+                ));
+            };
+            // Windows names variables in any case (variableResolver.ts lowercases them there).
+            if false {
+                return Ok(context.env.iter().find(|(key, _)| key.eq_ignore_ascii_case(name)).map(|(_, value)| value.clone()).unwrap_or_default());
+            }
+            Ok(context.env.get(name).cloned().unwrap_or_default())
+        }
+        "config" => {
+            let Some(section) = argument else {
+                return Err(localize_args(
+                    "vs/workbench/services/configurationResolver/common/variableResolver#missingConfigName",
+                    "Variable {0} can not be resolved because no settings name is given.",
+                    &[id],
+                ));
+            };
+            match config(section) {
+                None | Some(Value::Null) => Err(localize_args(
+                    "vs/workbench/services/configurationResolver/common/variableResolver#configNotFound",
+                    "Variable {0} can not be resolved because setting '{1}' not found.",
+                    &[id, section],
+                )),
+                Some(Value::Object(_)) => Err(localize_args(
+                    "vs/workbench/services/configurationResolver/common/variableResolver#configNoString",
+                    "Variable {0} can not be resolved because '{1}' is a structured value.",
+                    &[id, section],
+                )),
+                Some(value) => Ok(js_string(&value)),
+            }
+        }
+        "workspaceRoot" | "workspaceFolder" => folder_path("workspaceFolder"),
+        "cwd" if !has_folder => Ok(context.cwd.to_string_lossy().into_owned()),
+        "cwd" => folder_path("cwd"),
+        "workspaceRootFolderName" | "workspaceFolderBasename" => {
+            Ok(basename(&folder_path("workspaceFolderBasename")?).to_string())
+        }
+        "userHome" => match &context.home {
+            Some(home) => Ok(home.to_string_lossy().into_owned()),
+            None => Err(localize_args(
+                "vs/workbench/services/configurationResolver/common/variableResolver#canNotResolveUserHome",
+                "Variable {0} can not be resolved. UserHome path is not defined",
+                &[id],
+            )),
+        },
+        "lineNumber" => match context.line_number {
+            Some(line) => Ok(line.to_string()),
+            None => Err(localize_args(
+                "vs/workbench/services/configurationResolver/common/variableResolver#canNotResolveLineNumber",
+                "Variable {0} can not be resolved. Make sure to have a line selected in the active editor.",
+                &[id],
+            )),
+        },
+        "columnNumber" => match context.column_number {
+            Some(column) => Ok(column.to_string()),
+            None => Err(localize_args(
+                "vs/workbench/services/configurationResolver/common/variableResolver#canNotResolveColumnNumber",
+                "Variable {0} can not be resolved. Make sure to have a column selected in the active editor.",
+                &[id],
+            )),
+        },
+        "selectedText" => match context.selected_text.as_deref() {
+            Some(text) if !text.is_empty() => Ok(text.to_string()),
+            _ => Err(localize_args(
+                "vs/workbench/services/configurationResolver/common/variableResolver#canNotResolveSelectedText",
+                "Variable {0} can not be resolved. Make sure to have some text selected in the active editor.",
+                &[id],
+            )),
+        },
+        "file" => file_path(),
+        "fileWorkspaceFolder" => folder_path_for_file(),
+        "fileWorkspaceFolderBasename" => Ok(basename(&folder_path_for_file()?).to_string()),
+        "relativeFile" if has_folder => {
+            let folder = folder_path("relativeFile")?;
+            Ok(relative(&folder, &file_path()?))
+        }
+        "relativeFile" => file_path(),
+        "relativeFileDirname" => {
+            let dir = dirname(&file_path()?);
+            if !has_folder {
+                return Ok(dir);
+            }
+            let relative = relative(&folder_path("relativeFileDirname")?, &dir);
+            Ok(if relative.is_empty() {
+                ".".to_string()
+            } else {
+                relative
+            })
+        }
+        "fileDirname" => Ok(dirname(&file_path()?)),
+        "fileExtname" => Ok(extname(basename(&file_path()?)).to_string()),
+        "fileBasename" => Ok(basename(&file_path()?).to_string()),
+        "fileBasenameNoExtension" => {
+            let file = file_path()?;
+            let name = basename(&file);
+            Ok(name[..name.len() - extname(name).len()].to_string())
+        }
+        "fileDirnameBasename" => Ok(basename(&dirname(&file_path()?)).to_string()),
+        "execPath" => Ok(context.exec_path.as_ref().map_or_else(
+            || id.to_string(),
+            |path| path.to_string_lossy().into_owned(),
+        )),
+        "pathSeparator" | "/" => Ok(crate::config_variables::PATH_SEPARATOR.to_string()),
+        "pathListSeparator" | ":" => Ok(crate::config_variables::PATH_LIST_SEPARATOR.to_string()),
+        _ => Ok(id.to_string()),
+    }
+}
+
+/// Ports `IWorkspaceContextService.getWorkspaceFolder`: the most specific folder containing `file`.
+fn workspace_folder_for_file<'a>(
+    folders: &'a [(String, PathBuf)],
+    file: &Path,
+) -> Option<&'a PathBuf> {
+    folders
+        .iter()
+        .map(|(_, path)| path)
+        .filter(|path| file.starts_with(path))
+        .max_by_key(|path| path.components().count())
+}
+
+/// Ports JavaScript `String(value)` for the non-object values `${config:...}` accepts.
+fn js_string(value: &Value) -> String {
+    match value {
+        Value::Null => String::new(),
+        Value::String(text) => text.clone(),
+        Value::Array(items) => items.iter().map(js_string).collect::<Vec<_>>().join(","),
+        Value::Object(_) => "[object Object]".to_string(),
+        Value::Number(number) => crate::config_variables::js_number(number.as_f64().expect("JSON numbers are finite")),
+        other => other.to_string(),
+    }
+}
+
+/// Ports posix `paths.basename`.
+fn basename(path: &str) -> &str {
+    path.trim_end_matches('/').rsplit('/').next().unwrap_or("")
+}
+
+/// Ports posix `paths.dirname`.
+fn dirname(path: &str) -> String {
+    match Path::new(path).parent() {
+        Some(parent) if parent.as_os_str().is_empty() => ".".to_string(),
+        Some(parent) => parent.to_string_lossy().into_owned(),
+        None if path.starts_with('/') => "/".to_string(),
+        None => ".".to_string(),
+    }
+}
+
+/// Ports posix `paths.extname` for a basename.
+fn extname(name: &str) -> &str {
+    match name.rfind('.') {
+        Some(dot) if dot > 0 => &name[dot..],
+        _ => "",
+    }
+}
+
+/// Ports posix `paths.relative` for absolute paths.
+fn relative(from: &str, to: &str) -> String {
+    let from: Vec<Component> = Path::new(from).components().collect();
+    let to: Vec<Component> = Path::new(to).components().collect();
+    let common = from.iter().zip(&to).take_while(|(a, b)| a == b).count();
+    let mut parts = vec![".."; from.len() - common];
+    parts.extend(
+        to[common..]
+            .iter()
+            .map(|part| part.as_os_str().to_str().unwrap_or("")),
+    );
+    parts.join("/")
+}
+

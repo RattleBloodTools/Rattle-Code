@@ -1,0 +1,362 @@
+//! Pure document, editor, and tab deltas the extension host accepts for open text models.
+use crate::content_change::ContentChange;
+use crate::document_editor::{ContentChanged, EditReason};
+use crate::editor_coords::{Selection, utf16_column};
+use crate::json_value::{Map, Value};
+
+pub const TAB_OPEN: u8 = 0;
+pub const TAB_CLOSE: u8 = 1;
+pub const TAB_UPDATE: u8 = 2;
+pub const TAB_MOVE: u8 = 3;
+pub const SYNC_LIMIT_UTF16: usize = 50 * 1024 * 1024;
+const CODE_EDITOR_ID: &str = "vs.editor.ICodeEditor:1";
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ThemeKind { Dark, Light, HighContrastDark, HighContrastLight }
+
+#[derive(Clone, Debug)]
+pub struct OpenDocument {
+    pub scheme: String,
+    pub path: String,
+    pub language_id: String,
+    pub version_id: u64,
+    pub lines: Vec<String>,
+    pub eol: String,
+    pub dirty: bool,
+    pub readonly: bool,
+    pub encoding: String,
+    pub selections: Vec<Selection>,
+    pub model_id: u32,
+    pub group: u32,
+    pub preview: bool,
+    pub pinned: bool,
+    pub too_large: bool,
+    pub open_error: bool,
+    pub active: bool,
+    pub visible: Vec<(usize, usize)>,
+}
+
+pub struct HostUpdate {
+    pub activations: Vec<String>,
+    pub delta: Option<Value>,
+    pub tab_model: Option<Value>,
+    pub tab_operations: Vec<Value>,
+}
+
+pub struct HostDocuments {
+    documents: Vec<(String, Value)>,
+    editors: Vec<String>,
+    active_editor: Option<String>,
+    tabs: Vec<(u32, Vec<Value>)>,
+    active_group: u32,
+    activations: Vec<String>,
+}
+
+impl HostDocuments {
+    pub fn new() -> Self {
+        HostDocuments { documents: Vec::new(), editors: Vec::new(), active_editor: None, tabs: vec![(0, Vec::new())], active_group: 0, activations: Vec::new() }
+    }
+
+    pub fn accept(&mut self, open: &[OpenDocument]) -> HostUpdate {
+        let mut activations = Vec::new();
+        let mut delta = Map::new();
+        self.sync_documents(open, &mut activations, &mut delta);
+        self.sync_editors(open, &mut delta);
+        let delta = if delta.len() == 0 { None } else { Some(Value::Object(delta)) };
+        let (tab_model, tab_operations) = self.sync_tabs(open);
+        HostUpdate { activations, delta, tab_model, tab_operations }
+    }
+}
+
+impl HostDocuments {
+    fn sync_documents(&mut self, open: &[OpenDocument], activations: &mut Vec<String>, delta: &mut Map) {
+        let mut seen = Vec::new();
+        let mut added = Vec::new();
+        for document in open.iter().filter(|document| is_document(document)) {
+            let uri = document_uri(document);
+            if seen.iter().any(|known: &String| known == &uri) { continue; }
+            seen.push(uri.clone());
+            if self.documents.iter().any(|(known, _)| known == &uri) { continue; }
+            self.queue_language(document, activations);
+            added.push(model_added_data(document));
+            self.documents.push((uri, uri_components(&document.scheme, &document.path)));
+        }
+        let removed: Vec<(String, Value)> = self.documents.iter().filter(|(uri, _)| !seen.iter().any(|open| open == uri)).cloned().collect();
+        if !removed.is_empty() {
+            delta.insert("removedDocuments".into(), Value::Array(removed.iter().map(|(_, uri)| uri.clone()).collect()));
+        }
+        if !added.is_empty() {
+            delta.insert("addedDocuments".into(), Value::Array(added));
+        }
+        self.documents.retain(|(uri, _)| !removed.iter().any(|(gone, _)| gone == uri));
+    }
+
+    fn queue_language(&mut self, document: &OpenDocument, activations: &mut Vec<String>) {
+        for event in [format!("onLanguage:{}", document.language_id), "onLanguage".to_owned()] {
+            if self.activations.iter().any(|known| known == &event) { continue; }
+            self.activations.push(event.clone());
+            activations.push(event);
+        }
+    }
+
+    fn sync_editors(&mut self, open: &[OpenDocument], delta: &mut Map) {
+        let visible: Vec<&OpenDocument> = open.iter().filter(|document| is_text_editor(document)).collect();
+        let ids: Vec<String> = visible.iter().map(|document| snapshot_id(document.model_id)).collect();
+        let removed: Vec<Value> = self.editors.iter().filter(|id| !ids.iter().any(|open| open == *id)).map(|id| Value::from(id.as_str())).collect();
+        if !removed.is_empty() { delta.insert("removedEditors".into(), Value::Array(removed)); }
+        let mut added = Vec::new();
+        for document in visible.iter().filter(|document| !self.editors.iter().any(|id| id == &snapshot_id(document.model_id))) {
+            let mut data = editor_added_data(document);
+            data.set("editorPosition", Value::from(column_of(open, document.group)));
+            added.push(data);
+        }
+        if !added.is_empty() { delta.insert("addedEditors".into(), Value::Array(added)); }
+        let active = visible.iter().find(|document| document.active).map(|document| snapshot_id(document.model_id));
+        if active != self.active_editor || delta.contains_key("removedEditors") || delta.contains_key("addedEditors") {
+            delta.insert("newActiveEditor".into(), match &active { Some(id) => Value::from(id.as_str()), None => Value::Null });
+        }
+        self.editors = ids;
+        self.active_editor = active;
+    }
+
+    fn sync_tabs(&mut self, open: &[OpenDocument]) -> (Option<Value>, Vec<Value>) {
+        let groups = group_ids(open);
+        let active_group = open.iter().find(|document| document.active).map(|document| document.group).unwrap_or(self.active_group);
+        let built: Vec<(u32, Vec<Value>)> = groups.iter().map(|id| (*id, tabs_of(open, *id))).collect();
+        let same = built.iter().map(|(id, _)| *id).eq(self.tabs.iter().map(|(id, _)| *id));
+        if !same || active_group != self.active_group {
+            let model = tab_model(&built, active_group);
+            self.tabs = built;
+            self.active_group = active_group;
+            return (Some(model), Vec::new());
+        }
+        let mut operations = Vec::new();
+        for (id, tabs) in built {
+            let slot = self.tabs.iter().position(|(known, _)| *known == id).expect("the host has the group");
+            operations.extend(diff_tabs(id, &mut self.tabs[slot].1, &tabs));
+        }
+        (None, operations)
+    }
+}
+
+pub fn exceeds_sync_limit(utf16_units: usize) -> bool { utf16_units > SYNC_LIMIT_UTF16 }
+
+pub fn too_large_for_syncing(text: &str) -> bool { exceeds_sync_limit(text.encode_utf16().count()) }
+
+pub fn is_document(document: &OpenDocument) -> bool { !is_entry(document) }
+
+pub fn is_text_editor(document: &OpenDocument) -> bool {
+    !is_entry(document) && document.scheme != "walkThrough" && document.scheme != "comment" && !document.too_large
+}
+
+fn is_entry(document: &OpenDocument) -> bool {
+    document.too_large || document.open_error || matches!(document.scheme.as_str(), "walkThrough" | "diff-editor" | "multi-diff-editor" | "merge-editor" | "vscode-notebook-editor" | "vscode-terminal" | "vscode-settings")
+}
+
+pub fn snapshot_id(model_id: u32) -> String { format!("{CODE_EDITOR_ID},$model{model_id}") }
+
+pub fn document_uri(document: &OpenDocument) -> String { crate::resource_uri::uri_string(&document.scheme, std::path::Path::new(&document.path)) }
+
+pub fn uri_components(scheme: &str, path: &str) -> Value {
+    let path = std::path::Path::new(path);
+    let (path, fragment) = crate::resource_uri::split_fragment(scheme, path);
+    let (path, query) = crate::resource_uri::split_query(scheme, path);
+    let text = path.to_string_lossy().into_owned();
+    let (authority, path) = match text.strip_prefix("//").filter(|_| scheme != "file") {
+        Some(rest) => { let at = rest.find('/').unwrap_or(rest.len()); (rest[..at].to_owned(), rest[at..].to_owned()) }
+        None => (String::new(), text),
+    };
+    obj(vec![("$mid", Value::from(1u32)), ("scheme", Value::from(scheme)), ("authority", Value::from(authority)), ("path", Value::from(path)), ("query", Value::from(query)), ("fragment", Value::from(fragment))])
+}
+
+pub fn model_added_data(document: &OpenDocument) -> Value {
+    obj(vec![
+        ("uri", uri_components(&document.scheme, &document.path)),
+        ("versionId", Value::from(document.version_id)),
+        ("lines", Value::Array(document.lines.iter().map(|line| Value::from(line.as_str())).collect())),
+        ("EOL", Value::from(document.eol.as_str())),
+        ("languageId", Value::from(document.language_id.as_str())),
+        ("isDirty", Value::from(document.dirty)),
+        ("isReadonly", Value::from(document.readonly)),
+        ("encoding", Value::from(document.encoding.as_str())),
+    ])
+}
+
+pub fn editor_added_data(document: &OpenDocument) -> Value {
+    obj(vec![
+        ("id", Value::from(snapshot_id(document.model_id))),
+        ("documentUri", uri_components(&document.scheme, &document.path)),
+        ("options", editor_options(4, None, true, 1, 1)),
+        ("selections", selections_value(document)),
+        ("visibleRanges", visible_ranges(document)),
+        ("editorPosition", Value::from(0u32)),
+    ])
+}
+
+pub fn editor_options(tab_size: u64, indent_size: Option<u64>, insert_spaces: bool, cursor_style: u8, line_numbers: u8) -> Value {
+    let original = match indent_size { Some(size) => Value::from(size), None => Value::from("tabSize") };
+    obj(vec![
+        ("tabSize", Value::from(tab_size)),
+        ("indentSize", Value::from(indent_size.unwrap_or(tab_size))),
+        ("originalIndentSize", original),
+        ("insertSpaces", Value::from(insert_spaces)),
+        ("cursorStyle", Value::from(cursor_style)),
+        ("lineNumbers", Value::from(line_numbers)),
+    ])
+}
+
+pub fn cursor_style_code(name: &str) -> u8 {
+    match name { "block" => 2, "underline" => 3, "line-thin" => 4, "block-outline" => 5, "underline-thin" => 6, _ => 1 }
+}
+
+pub fn color_theme(kind: ThemeKind) -> &'static str {
+    match kind { ThemeKind::Dark => "dark", ThemeKind::Light => "light", ThemeKind::HighContrastDark => "hcDark", ThemeKind::HighContrastLight => "hcLight" }
+}
+
+pub fn selections_value(document: &OpenDocument) -> Value {
+    Value::Array(document.selections.iter().map(|selection| selection_value(document, selection)).collect())
+}
+
+fn selection_value(document: &OpenDocument, selection: &Selection) -> Value {
+    let column = |position: crate::editor_coords::Position| {
+        let line = document.lines.get(position.line).map(String::as_str).unwrap_or("");
+        utf16_column(line, position.column) + 1
+    };
+    obj(vec![
+        ("selectionStartLineNumber", Value::from(selection.anchor.line + 1)),
+        ("selectionStartColumn", Value::from(column(selection.anchor))),
+        ("positionLineNumber", Value::from(selection.head.line + 1)),
+        ("positionColumn", Value::from(column(selection.head))),
+    ])
+}
+
+pub fn visible_ranges(document: &OpenDocument) -> Value {
+    let lines = if document.visible.is_empty() && !document.lines.is_empty() { vec![(0, document.lines.len() - 1)] } else { document.visible.clone() };
+    Value::Array(lines.iter().map(|&(first, last)| {
+        let end = document.lines.get(last).map(|line| line.encode_utf16().count()).unwrap_or(0) + 1;
+        obj(vec![("startLineNumber", Value::from(first + 1)), ("startColumn", Value::from(1u32)), ("endLineNumber", Value::from(last + 1)), ("endColumn", Value::from(end))])
+    }).collect())
+}
+
+pub fn model_changed_args(document: &OpenDocument, change: &ContentChanged) -> Vec<Value> {
+    let changes: Vec<Value> = change.changes.iter().map(change_value).collect();
+    let event = obj(vec![
+        ("changes", Value::Array(changes)),
+        ("eol", Value::from(document.eol.as_str())),
+        ("versionId", Value::from(change.version_id)),
+        ("isUndoing", Value::from(change.is_undoing)),
+        ("isRedoing", Value::from(change.is_redoing)),
+        ("isFlush", Value::from(false)),
+        ("isEolChange", Value::from(matches!(change.reason, EditReason::EolChange))),
+        ("detailedReason", detailed_reason(change.reason)),
+    ]);
+    vec![uri_components(&document.scheme, &document.path), event, Value::from(document.dirty)]
+}
+
+fn change_value(change: &ContentChange) -> Value {
+    let range = obj(vec![
+        ("startLineNumber", Value::from(change.start_line)),
+        ("startColumn", Value::from(change.start_column)),
+        ("endLineNumber", Value::from(change.end_line)),
+        ("endColumn", Value::from(change.end_column)),
+    ]);
+    obj(vec![("range", range), ("rangeOffset", Value::from(change.range_offset)), ("rangeLength", Value::from(change.range_length)), ("text", Value::from(change.text.as_str()))])
+}
+
+pub fn detailed_reason(reason: EditReason) -> Value {
+    match reason {
+        EditReason::Cursor { kind, detailed_source } => obj(vec![("source", Value::from("cursor")), ("kind", Value::from(kind)), ("detailedSource", Value::from(detailed_source))]),
+        EditReason::Unknown(name) => obj(vec![("source", Value::from("unknown")), ("name", Value::from(name))]),
+        EditReason::ApplyEdits => obj(vec![("source", Value::from("applyEdits"))]),
+        EditReason::EolChange => obj(vec![("source", Value::from("eolChange"))]),
+    }
+}
+
+pub fn tab_id(group: u32, document: &OpenDocument) -> String {
+    let type_id = if document.scheme == "untitled" { "workbench.editors.untitledEditorInput" } else { "workbench.editors.files.fileEditorInput" };
+    format!("{group}~default-{type_id}-{} ", document_uri(document))
+}
+
+pub fn text_tab(group: u32, document: &OpenDocument) -> Value {
+    let label = std::path::Path::new(&document.path).file_name().and_then(|name| name.to_str()).unwrap_or(&document.path).to_owned();
+    obj(vec![
+        ("id", Value::from(tab_id(group, document))),
+        ("label", Value::from(label)),
+        ("input", obj(vec![("kind", Value::from(1u32)), ("uri", uri_components(&document.scheme, &document.path))])),
+        ("editorId", Value::from("default")),
+        ("isActive", Value::from(document.active)),
+        ("isPinned", Value::from(document.pinned)),
+        ("isPreview", Value::from(document.preview)),
+        ("isDirty", Value::from(document.dirty)),
+    ])
+}
+
+fn obj(fields: Vec<(&str, Value)>) -> Value {
+    Value::Object(fields.into_iter().map(|(key, value)| (key.to_owned(), value)).collect())
+}
+
+fn column_of(open: &[OpenDocument], group: u32) -> u32 {
+    group_ids(open).iter().position(|id| *id == group).unwrap_or(0) as u32
+}
+
+fn group_ids(open: &[OpenDocument]) -> Vec<u32> {
+    let mut ids = vec![0];
+    for document in open {
+        if !ids.contains(&document.group) { ids.push(document.group); }
+    }
+    ids
+}
+
+fn tabs_of(open: &[OpenDocument], group: u32) -> Vec<Value> {
+    open.iter().filter(|document| document.group == group).map(|document| text_tab(group, document)).collect()
+}
+
+fn tab_model(groups: &[(u32, Vec<Value>)], active: u32) -> Value {
+    Value::Array(groups.iter().enumerate().map(|(column, (id, tabs))| obj(vec![
+        ("groupId", Value::from(*id)),
+        ("isActive", Value::from(*id == active)),
+        ("viewColumn", Value::from(column)),
+        ("tabs", Value::Array(tabs.clone())),
+    ])).collect())
+}
+
+fn tab_operation(group: u32, kind: u8, index: usize, tab: Value, old_index: Option<usize>) -> Value {
+    let mut operation = obj(vec![("groupId", Value::from(group)), ("index", Value::from(index)), ("tabDto", tab), ("kind", Value::from(kind))]);
+    if let Some(old_index) = old_index { operation.set("oldIndex", Value::from(old_index)); }
+    operation
+}
+
+fn diff_tabs(group: u32, sent: &mut Vec<Value>, tabs: &[Value]) -> Vec<Value> {
+    let mut operations = Vec::new();
+    let mut index = sent.len();
+    while index > 0 {
+        index -= 1;
+        let id = sent[index]["id"].clone();
+        if !tabs.iter().any(|tab| tab.get("id") == Some(&id)) {
+            let closed = sent.remove(index);
+            operations.push(tab_operation(group, TAB_CLOSE, index, closed, None));
+        }
+    }
+    for (index, tab) in tabs.iter().enumerate() {
+        match sent.iter().position(|old| old.get("id") == tab.get("id")) {
+            None => {
+                sent.insert(index, tab.clone());
+                operations.push(tab_operation(group, TAB_OPEN, index, tab.clone(), None));
+            }
+            Some(old_index) if old_index != index => {
+                let moved = sent.remove(old_index);
+                sent.insert(index, tab.clone());
+                operations.push(tab_operation(group, TAB_MOVE, index, moved.clone(), Some(old_index)));
+                if moved != *tab { operations.push(tab_operation(group, TAB_UPDATE, index, tab.clone(), None)); }
+            }
+            Some(old_index) => {
+                let changed = sent[old_index].clone() != *tab;
+                if changed {
+                    sent[old_index] = tab.clone();
+                    operations.push(tab_operation(group, TAB_UPDATE, index, tab.clone(), None));
+                }
+            }
+        }
+    }
+    operations
+}

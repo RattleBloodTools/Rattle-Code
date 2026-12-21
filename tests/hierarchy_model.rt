@@ -1,0 +1,49 @@
+
+
+use super::*;
+
+fn item(name: &str, path: &str, line: usize) -> crate::json_value::Value {
+    let range = crate::json_value::Value::Object(vec![("startLineNumber".to_owned(), crate::json_value::Value::from((line).clone())), ("startColumn".to_owned(), crate::json_value::Value::from((1).clone())), ("endLineNumber".to_owned(), crate::json_value::Value::from((line).clone())), ("endColumn".to_owned(), crate::json_value::Value::from((9).clone()))].into_iter().collect());
+    crate::json_value::Value::Object(vec![("_sessionId".to_owned(), crate::json_value::Value::from(("s").clone())), ("_itemId".to_owned(), crate::json_value::Value::from((name).clone())), ("name".to_owned(), crate::json_value::Value::from((name).clone())), ("kind".to_owned(), crate::json_value::Value::from((11).clone())), ("uri".to_owned(), crate::json_value::Value::Object(vec![("scheme".to_owned(), crate::json_value::Value::from(("file").clone())), ("path".to_owned(), crate::json_value::Value::from((path).clone()))].into_iter().collect())), ("range".to_owned(), crate::json_value::Value::from((range).clone())), ("selectionRange".to_owned(), crate::json_value::Value::from((range).clone()))].into_iter().collect())
+}
+
+fn range(line: usize) -> crate::json_value::Value {
+    crate::json_value::Value::Object(vec![("startLineNumber".to_owned(), crate::json_value::Value::from((line).clone())), ("startColumn".to_owned(), crate::json_value::Value::from((3).clone())), ("endLineNumber".to_owned(), crate::json_value::Value::from((line).clone())), ("endColumn".to_owned(), crate::json_value::Value::from((6).clone()))].into_iter().collect())
+}
+
+/// Incoming calls: the callers sorted by file and range, each with the call ranges in its own file, previewed there.
+fn incoming_calls_preview_the_callers_file() {
+    let mut tree = HierarchyTree::new(Direction::CallsTo, vec![HierarchyItem::from_dto(&item("main", "/a.ts", 1)).unwrap()]);
+    tree.set_children(0, &crate::json_value::Value::Array(vec![crate::json_value::Value::Object(vec![("from".to_owned(), crate::json_value::Value::from((item("late", "/b.ts", 9)).clone())), ("fromRanges".to_owned(), crate::json_value::Value::Array(vec![crate::json_value::Value::from((range(10)).clone())]))].into_iter().collect()), crate::json_value::Value::Object(vec![("from".to_owned(), crate::json_value::Value::from((item("early", "/b.ts", 2)).clone())), ("fromRanges".to_owned(), crate::json_value::Value::Array(vec![crate::json_value::Value::from((range(3)).clone()), crate::json_value::Value::from((range(4)).clone())]))].into_iter().collect())]));
+    tree.nodes[0].expanded = true;
+    let names: Vec<&str> = tree.rows().into_iter().map(|node| tree.nodes[node].item.name.as_str()).collect();
+    assert_eq!(names, ["main", "early", "late"]);
+    let (uri, _, ranges) = tree.preview(1);
+    assert_eq!(uri, "file:///b.ts");
+    assert_eq!(ranges, [Range::new(3, 3, 3, 6), Range::new(4, 3, 4, 6)]);
+    assert_eq!(tree.preview(0).2, [Range::new(1, 1, 1, 9)], "the root marks its own name");
+}
+
+/// Outgoing calls: the calls are in the caller's file, so the preview shows the parent's file.
+fn outgoing_calls_preview_the_parents_file() {
+    let mut tree = HierarchyTree::new(Direction::CallsFrom, vec![HierarchyItem::from_dto(&item("main", "/a.ts", 1)).unwrap()]);
+    tree.set_children(0, &crate::json_value::Value::Array(vec![crate::json_value::Value::Object(vec![("to".to_owned(), crate::json_value::Value::from((item("helper", "/b.ts", 5)).clone())), ("fromRanges".to_owned(), crate::json_value::Value::Array(vec![crate::json_value::Value::from((range(2)).clone())]))].into_iter().collect())]));
+    assert_eq!(tree.preview(1), ("file:///a.ts".to_string(), crate::json_value::Value::Object(vec![("scheme".to_owned(), crate::json_value::Value::from(("file").clone())), ("path".to_owned(), crate::json_value::Value::from(("/a.ts").clone()))].into_iter().collect()), vec![Range::new(2, 3, 2, 6)]));
+    assert_eq!(tree.rows(), [0], "a collapsed root hides its children");
+}
+
+/// Types: the children are the items themselves; supertypes preview the parent's file and mark nothing elsewhere.
+fn supertypes_are_items() {
+    let mut tree = HierarchyTree::new(Direction::Supertypes, vec![HierarchyItem::from_dto(&item("Dog", "/a.ts", 1)).unwrap()]);
+    tree.set_children(0, &crate::json_value::Value::Array(vec![crate::json_value::Value::from((item("Animal", "/b.ts", 3)).clone())]));
+    assert_eq!(tree.nodes[1].item.name, "Animal");
+    assert_eq!(tree.preview(1).0, "file:///a.ts");
+    assert!(tree.preview(1).2.is_empty());
+    assert_eq!(Direction::from_storage(HierarchyKind::Types, Some("bogus")), Direction::Subtypes);
+}
+
+pub fn run() {
+    incoming_calls_preview_the_callers_file();
+    outgoing_calls_preview_the_parents_file();
+    supertypes_are_items();
+}

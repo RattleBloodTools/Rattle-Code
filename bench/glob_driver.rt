@@ -1,0 +1,24 @@
+fn main() {
+    use file_glob::{parse, Options};
+    let source = parse("src/**/{*.rs,*.rt}", Options::default());
+    let excluded = parse("**/node_modules/**", Options::default());
+    let mut count=0usize;
+    let mut hidden=0usize;
+    for i in 0..22408usize {
+        let path = match i%4 {
+            0 => format!("src/pkg{}/file{}.rs",i%100,i),
+            1 => format!("src/pkg{}/file{}.rt",i%100,i),
+            2 => format!("src/pkg{}/node_modules/file{}.rs",i%100,i),
+            _ => format!("assets/file{}.png",i),
+        };
+        let hit=source.is_match(&path);
+        let skip=excluded.is_match(&path);
+        assert_eq!(hit,i%4!=3);
+        assert_eq!(skip,i%4==2);
+        if hit && !skip { count+=1; }
+        if skip { hidden+=1; }
+    }
+    assert_eq!(count,11204);
+    assert_eq!(hidden,5602);
+    println!("OK 22408 11204 5602");
+}

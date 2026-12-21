@@ -1,0 +1,55 @@
+// Linux extraction from native/crates/app/src/editor.rs
+use std::path::Path;
+pub fn split_query<'a>(scheme: &str, path: &'a Path) -> (&'a Path, &'a str) {
+    let text = path.to_str().unwrap_or_default();
+    match text.split_once('?').filter(|_| scheme != "file") {
+        Some((path, query)) => (Path::new(path), query),
+        None => (path, ""),
+    }
+}
+
+/// A notebook cell's or Editor Playground snippet's URI differs from its notebook's or page's only in the fragment,
+/// kept after a `#` in its model's path.
+pub fn split_fragment<'a>(scheme: &str, path: &'a Path) -> (&'a Path, &'a str) {
+    let text = path.to_str().unwrap_or_default();
+    match text.rsplit_once('#').filter(|_| has_fragment(scheme)) {
+        Some((path, fragment)) => (Path::new(path), fragment),
+        None => (path, ""),
+    }
+}
+
+/// Whether models of `scheme` keep their URI's fragment in their path (`split_fragment`).
+pub fn has_fragment(scheme: &str) -> bool {
+    matches!(scheme, "vscode-notebook-cell" | "walkThroughSnippet")
+}
+
+pub fn uri_string(scheme: &str, path: &Path) -> String {
+    let mut uri = match scheme {
+        "file" => String::from("file://"),
+        scheme => format!("{scheme}:"),
+    };
+    let (path, fragment) = split_fragment(scheme, path);
+    let (path, query) = split_query(scheme, path);
+    let encode = |uri: &mut String, text: &str, keep_slash: bool| {
+        for byte in text.bytes() {
+            match byte {
+                b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'.' | b'_' | b'~' => uri.push(byte as char),
+                b'/' if keep_slash => uri.push('/'),
+                _ => uri.push_str(&format!("%{byte:02X}")),
+            }
+        }
+    };
+    encode(&mut uri, &path.to_string_lossy(), true);
+    if !query.is_empty() {
+        uri.push('?');
+        encode(&mut uri, query, false);
+    }
+    if !fragment.is_empty() {
+        uri.push('#');
+        encode(&mut uri, fragment, false);
+    }
+    uri
+}
+
+
+pub use crate::uri::{fs_path,fs_path_on,json_fs_path};

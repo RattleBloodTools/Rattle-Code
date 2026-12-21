@@ -1,0 +1,8 @@
+use super::*;
+pub fn run() {
+    assert_eq!(format_message("{1} {0} {2} {} {x}", &["{1}", "b"]), "b {1} {2} {} {x}");
+    assert_eq!(localize_key(Some("m#k"), "fallback"), "fallback");
+    { let _guard = test_pack::set(crate::json_value::parse_strict(r#"{"m":{"k":"valor {0}"}}"#).unwrap());
+      assert_eq!(localize_args("m#k", "fallback", &["a{0}"]), "valor a{0}"); }
+    assert_eq!(localize_key(Some("m#k"), "fallback"), "fallback");
+}

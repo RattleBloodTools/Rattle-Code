@@ -1,0 +1,73 @@
+use super::*;
+use crate::json_value::Value;
+
+fn action(title: &str, kind: Option<&str>, preferred: bool, ai: bool, disabled: Option<&str>, diagnostics: usize) -> CodeAction {
+    CodeAction { title: title.to_owned(), kind: kind.map(str::to_owned), is_preferred: preferred, is_ai: ai, disabled: disabled.map(str::to_owned), diagnostics, edits: Vec::new() }
+}
+
+fn obj(pairs: &[(&str, Value)]) -> Value {
+    Value::Object(pairs.iter().map(|(key, value)| ((*key).to_owned(), value.clone())).collect())
+}
+
+pub fn run() {
+    assert!(contains("refactor", "refactor.extract"));
+    assert!(contains("refactor", "refactor"));
+    assert!(!contains("refactor", "refactorx"));
+    assert!(contains("", "quickfix"));
+    assert!(!contains(NONE_KIND, "quickfix"));
+    let fix = action("a", Some("quickfix"), false, false, None, 0);
+    let organize = action("b", Some("source.organizeImports"), false, false, None, 0);
+    let plain = action("c", None, false, false, None, 0);
+    assert!(filters_action(&Filter::default(), &fix));
+    assert!(!filters_action(&Filter::default(), &organize));
+    assert!(filters_action(&Filter { include_source_actions: true, ..Filter::default() }, &organize));
+    assert!(!filters_action(&Filter { include: Some(String::new()), ..Filter::default() }, &plain));
+    assert!(!filters_action(&Filter { only_preferred: true, ..Filter::default() }, &fix));
+    assert!(!may_include_kind(&Filter { include: Some("refactor".into()), ..Filter::default() }, "quickfix"));
+    assert!(may_include_kind(&Filter { include: Some("refactor.extract".into()), ..Filter::default() }, "refactor"));
+    assert!(!may_include_kind(&Filter { excludes: vec!["notebook".into()], ..Filter::default() }, "notebook.format"));
+    let set = ActionSet::new(vec![
+        action("ai", None, false, true, None, 1),
+        action("plain", None, false, false, None, 0),
+        action("preferred", None, true, false, None, 0),
+        action("fix", Some("quickfix"), false, false, None, 1),
+        action("off", None, false, false, Some("no"), 0),
+    ], Vec::new());
+    assert_eq!(set.all.iter().map(|action| action.title.as_str()).collect::<Vec<_>>(), ["fix", "preferred", "plain", "off", "ai"]);
+    assert_eq!(set.valid.len(), 4);
+    assert!(!set.has_auto_fix);
+    assert!(set.has_ai_fix);
+    assert!(!set.all_ai_fixes);
+    let (kind, apply, preferred) = command_args(Some(&obj(&[("kind", Value::from("refactor.extract")), ("apply", Value::from("First")), ("preferred", Value::from(true))])), "", AutoApply::IfSingle);
+    assert_eq!(kind, "refactor.extract");
+    assert_eq!(apply, AutoApply::First);
+    assert!(preferred);
+    assert_eq!(none_message(Some("refactor.extract"), false, "refactorings"), "No refactorings for 'refactor.extract' available");
+    assert_eq!(none_message(None, true, "code actions"), "No preferred code actions available");
+    assert_eq!(compute_indent_level("\t  x", 4), 6);
+    assert_eq!(compute_indent_level("   ", 4), -1);
+    let bindings = vec![("source".to_owned(), false, "A".to_owned()), ("source.organizeImports".to_owned(), false, "B".to_owned())];
+    assert_eq!(keybinding_for_action(&bindings, Some("source.organizeImports"), false).as_deref(), Some("B"));
+    assert_eq!(keybinding_for_action(&bindings, Some("source.fixAll"), false).as_deref(), Some("A"));
+    assert_eq!(keybinding_for_action(&bindings, Some("quickfix"), false), None);
+    let mut kept = fix.clone();
+    kept.edits.push((Position::new(0, 0), Position::new(0, 1), "z".into()));
+    let mut disabled = action("off", Some("quickfix"), true, false, Some("no"), 0);
+    disabled.edits.push((Position::new(1, 0), Position::new(1, 1), "nope".into()));
+    let refactor = action("extract", Some("refactor.extract"), false, false, None, 0);
+    let filtered: Vec<_> = [kept.clone(), refactor.clone()].into_iter().filter(|action| filters_action(&Filter { include: Some("refactor".into()), ..Filter::default() }, action)).map(|action| action.title).collect();
+    assert_eq!(filtered, ["extract"]);
+    assert_eq!(apply_plan(&[kept, disabled]), vec![(Position::new(0, 0), Position::new(0, 1), "z".to_string())]);
+    let setting = obj(&[
+        ("source.organizeImports", Value::from("explicit")),
+        ("source.fixAll", Value::from(true)),
+        ("source.fixAll.eslint", Value::from("explicit")),
+        ("source.addMissingImports", Value::from("never")),
+        ("source.sortImports", Value::from("always")),
+    ]);
+    let (kinds, excludes) = on_save_kinds(&setting, SaveReason::Explicit);
+    assert_eq!(kinds, ["source.fixAll", "source.organizeImports", "source.sortImports"]);
+    assert_eq!(excludes, ["source.addMissingImports"]);
+    assert_eq!(on_save_kinds(&setting, SaveReason::FocusChange).0, ["source.sortImports"]);
+    assert!(on_save_kinds(&setting, SaveReason::Auto).0.is_empty());
+}

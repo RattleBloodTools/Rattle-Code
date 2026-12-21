@@ -1,0 +1,68 @@
+    use super::*;
+
+    fn change(original: (usize, usize), modified: (usize, usize)) -> LineRangeMapping {
+        LineRangeMapping::new(LineRange::new(original.0, original.1), LineRange::new(modified.0, modified.1))
+    }
+
+    fn regions_keep_context_lines_around_changes() {
+        // 100 lines, line 50 changed: lines 1..47 and 54..101 hide, 3 lines of context each side.
+        let regions = UnchangedRegion::from_diffs(&[change((50, 51), (50, 51))], 100, 100, 3, 3);
+        assert_eq!(regions, vec![UnchangedRegion::new(1, 1, 46), UnchangedRegion::new(54, 54, 47)]);
+        // A stretch shorter than context twice plus the minimum stays.
+        assert!(UnchangedRegion::from_diffs(&[change((5, 6), (5, 6)), change((12, 13), (12, 13))], 14, 14, 3, 3).is_empty());
+    }
+
+    fn reveal_moves_the_hidden_range() {
+        let mut region = UnchangedRegion::new(10, 12, 40);
+        region.show_more_above(20);
+        assert_eq!(region.hidden_modified(), LineRange::new(32, 52));
+        region.show_more_below(30);
+        assert!(region.is_fully_revealed());
+        region.collapse_all();
+        region.show_modified_line(45, RevealPreference::FromCloserSide);
+        assert_eq!(region.hidden_modified(), LineRange::new(12, 45));
+    }
+
+    fn breadcrumbs_name_the_symbols_around_the_hidden_start() {
+        let symbols = crate::json_value::parse_strict(r#"[
+            { "name": "Outer", "kind": 4, "range": { "startLineNumber": 2, "endLineNumber": 90 }, "children": [
+                { "name": "inner", "kind": 5, "range": { "startLineNumber": 5, "endLineNumber": 60 }, "children": [] },
+                { "name": "inside", "kind": 5, "range": { "startLineNumber": 12, "endLineNumber": 14 }, "children": [] }
+            ] }
+        ]"#).unwrap();
+        let mut list = Vec::new();
+        flatten_symbols(&symbols, &mut list);
+        let names: Vec<&str> = breadcrumb_items(&list, LineRange::new(1, 40)).iter().map(|symbol| symbol.name.as_str()).collect();
+        assert_eq!(names, ["Outer", "inner"]);
+    }
+
+    fn a_new_diff_keeps_revealed_lines() {
+        let mut last = UnchangedRegion::from_diffs(&[change((50, 51), (50, 51))], 100, 100, 3, 3);
+        last[1].show_all();
+        let new = UnchangedRegion::from_diffs(&[change((50, 51), (50, 51))], 100, 100, 3, 3);
+        let kept = transfer(new, &last, 100, 100);
+        assert!(!kept[0].is_fully_revealed());
+        assert!(kept[1].is_fully_revealed());
+    }
+
+    fn a_revealed_region_stays_revealed_after_a_line_inserted_above_it() {
+        let mut last = UnchangedRegion::from_diffs(&[change((50, 51), (50, 51))], 100, 100, 3, 3);
+        last[1].show_all();
+        let seen = (1,1);
+        let original: Vec<(u32,Position,Position,Position)> = Vec::new();
+        let modified = vec![(1,Position::new(0,0),Position::new(0,0),Position::new(1,0))];
+        let new = UnchangedRegion::from_diffs(&[change((50, 51), (51, 52))], 100, 101, 3, 3);
+        let tracked = track(&last, seen, &original, &modified);
+        assert_eq!((tracked[1].original_line, tracked[1].modified_line), (54, 55));
+        let kept = transfer(new, &tracked, 100, 101);
+        assert!(!kept[0].is_fully_revealed());
+        assert!(kept[1].is_fully_revealed());
+    }
+
+pub fn run() {
+    regions_keep_context_lines_around_changes();
+    reveal_moves_the_hidden_range();
+    breadcrumbs_name_the_symbols_around_the_hidden_start();
+    a_new_diff_keeps_revealed_lines();
+    a_revealed_region_stays_revealed_after_a_line_inserted_above_it();
+}

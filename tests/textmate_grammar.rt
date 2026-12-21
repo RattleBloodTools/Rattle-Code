@@ -1,0 +1,40 @@
+
+    use super::*;
+    use crate::textmate_registry::Registry;
+    use crate::textmate_raw::RawGrammarSource;
+
+    // rscode#311: each `b` costs one scan that backtracks over the 27 `a` before it (47 ms on the Studio, under
+    // Oniguruma's retry limit), so the 60 runs pass the limit long before the `{` that would open the block.
+    
+    fn unsupported_grammar_reports_error(){
+        let raw=RawGrammarSource::parse(r#"{"scopeName":"source.unsupported","patterns":[{"match":"(?=x)","name":"look"}]}"#,"bad.json").unwrap().instantiate(None);
+        let grammar=Grammar::new(raw,&GrammarConfiguration::default(),&Registry::default());
+        assert!(grammar.tokenize_line("x",None).is_err());
+    }
+
+    // rscode#649: HTML names an unknown attribute `meta.attribute.unrecognized.<name>.html`, so a scope can hold any
+    // text, and slicing it at a byte inside a non-ASCII character panicked.
+    
+    fn a_scope_name_with_non_ascii_text_gets_its_token_type() {
+        assert_eq!(standard_token_type("meta.attribute.unrecognized.устройства.html"), None);
+        assert_eq!(standard_token_type("meta.attribute.unrecognized.测试😀café.html"), None);
+        assert_eq!(standard_token_type("é.string.quoted"), Some(StandardTokenType::String));
+        assert_eq!(standard_token_type("éstring"), Some(StandardTokenType::String));
+        let source = r#"{"scopeName": "text.attr", "patterns": [{"match": "<ID (\\S+)>", "name": "meta.attribute.unrecognized.$1.html"}]}"#;
+        let raw = RawGrammarSource::parse(source, "attr.json").unwrap().instantiate(None);
+        let grammar = Grammar::new(raw, &GrammarConfiguration::default(), &Registry::default());
+        let (tokens, _) = grammar.tokenize_line("Задача <ID устройства>", None).unwrap();
+        assert!(tokens.iter().any(|t| t.scopes.scope_name == "meta.attribute.unrecognized.устройства.html"));
+    }
+
+fn multiline_and_nested_captures(){
+ let raw=RawGrammarSource::parse(r#"{"scopeName":"source.test","patterns":[{"begin":"/\\*","end":"\\*/","name":"comment.block","patterns":[{"match":"(TODO)","captures":{"1":{"name":"keyword.todo"}}}]},{"match":"[0-9]+","name":"constant.numeric"}]}"#,"test.json").unwrap().instantiate(None);
+ let grammar=Grammar::new(raw,&GrammarConfiguration::default(),&Registry::default());
+ let (a,state)=grammar.tokenize_line("12 /* TODO",None).unwrap();
+ assert!(a.iter().any(|t|t.scopes.scope_name=="constant.numeric"&&t.start==0&&t.end==2));
+ assert!(a.iter().any(|t|t.scopes.scope_name=="keyword.todo"));
+ let (b,_)=grammar.tokenize_line("again */ 34",Some(&state)).unwrap();
+ assert!(b.iter().any(|t|t.scopes.scope_name=="comment.block"&&t.start==0));
+ assert!(b.iter().any(|t|t.scopes.scope_name=="constant.numeric"&&t.end==11));
+}
+pub fn run(){multiline_and_nested_captures();unsupported_grammar_reports_error();a_scope_name_with_non_ascii_text_gets_its_token_type();}

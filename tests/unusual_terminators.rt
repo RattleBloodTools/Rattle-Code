@@ -1,0 +1,25 @@
+use super::*;
+use crate::document_editor::Editor;
+use crate::editor_coords::{Position, Selection};
+
+fn editor(text: &str) -> Editor {
+    Editor::new(text, "\n", 8 * 1024 * 1024).expect("editor")
+}
+
+fn removes_every_ls_and_ps_and_keeps_the_cursor_on_its_text() {
+    let mut editor = editor("a\u{2028}b\u{2029}c\nplain\n\u{2029}");
+    assert!(has_unusual_line_terminators(editor.document().lines()));
+    editor.set_selections(vec![Selection::caret(Position::new(0, 4))]);
+    let change = remove_unusual_line_terminators(&mut editor).expect("edited");
+    assert_eq!(editor.document().lines(), &["abc".to_string(), "plain".to_string(), String::new()]);
+    assert_eq!(editor.selections(), &[Selection::caret(Position::new(0, 2))]);
+    assert!(!has_unusual_line_terminators(editor.document().lines()));
+    assert!(!change.is_undoing);
+    let undone = editor.undo().expect("undo");
+    assert!(undone.is_undoing);
+    assert!(has_unusual_line_terminators(editor.document().lines()));
+}
+
+pub fn run() {
+    removes_every_ls_and_ps_and_keeps_the_cursor_on_its_text();
+}

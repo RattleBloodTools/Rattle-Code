@@ -1,0 +1,314 @@
+// Adapted from RSCode: native/crates/app/src/tasks/configuration.rs
+//! taskConfiguration.ts for the tasks.json shapes the port reads (version 2.0.0): custom `shell` and
+//! `process` tasks and the configurations of contributed task types, with tasks.ts's `TaskDTO.from`
+//! (mainThreadTask.ts) for what the extension host gets back from `fetchTasks`.
+
+use std::path::{Path, PathBuf};
+
+use crate::json_value::{Map, Value};
+
+use crate::task_definitions::{TaskDefinition, create_task_identifier};
+
+/// `Tasks.CUSTOMIZED_TASK_TYPE`.
+pub const CUSTOMIZED_TASK_TYPE: &str = "$customized";
+/// tasks.ts `USER_TASKS_GROUP_KEY`: the folder id of the profile's tasks.json tasks.
+pub const USER_TASKS_GROUP_KEY: &str = "settings";
+
+/// One task the system knows: a tasks.json entry or one an extension provided.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Task {
+    /// `_id`.
+    pub id: String,
+    /// The label the user sees and `runTask` matches: `name` for a configured task, `source: name` for a
+    /// contributed one.
+    pub label: String,
+    /// `configurationProperties.name`.
+    pub name: String,
+    /// The keyed identifier (`definition`): `{ _key, type, ... }`.
+    pub definition: Value,
+    /// `ITaskDTO.execution`: shell, process or custom; `None` for a configuration of a contributed type.
+    pub execution: Option<Value>,
+    /// `ITaskSourceDTO` as the host gets it.
+    pub source: Value,
+    pub is_background: bool,
+    pub group: Option<Value>,
+    pub detail: Option<String>,
+    /// `hide`: left out of the run pickers.
+    pub hide: bool,
+    /// `icon`: `{ id, color }` of its terminal, `Null` without one.
+    pub icon: Value,
+    pub presentation: Value,
+    pub problem_matchers: Vec<Value>,
+    pub has_defined_matchers: bool,
+    pub depends_on: Vec<Value>,
+    pub depends_in_sequence: bool,
+    pub run_options: Value,
+    pub workspace_folder: Option<PathBuf>,
+    /// A tasks.json entry for a contributed type (`ConfiguringTask`), merged with the provided task when run.
+    pub configures: bool,
+}
+
+impl Task {
+    /// `_source.kind === TaskSourceKind.User`: a task of the profile's tasks.json, whose DTO source is the label alone.
+    pub fn is_user(&self) -> bool {
+        self.source == crate::json_value::Value::Object(vec![("label".to_owned(), crate::json_value::Value::from(("User").clone()))].into_iter().collect())
+    }
+
+    /// `TaskDTO.from`.
+    pub fn to_dto(&self) -> Value {
+        let mut dto = crate::json_value::Value::Object(vec![("_id".to_owned(), crate::json_value::Value::from((self.id).clone())), ("name".to_owned(), crate::json_value::Value::from((self.name).clone())), ("definition".to_owned(), crate::json_value::Value::from((self.definition).clone())), ("source".to_owned(), crate::json_value::Value::from((self.source).clone())), ("execution".to_owned(), crate::json_value::Value::from((self.execution).clone())), ("presentationOptions".to_owned(), crate::json_value::Value::from((if self.execution.is_some() { self.presentation.clone() } else { Value::Null }).clone())), ("isBackground".to_owned(), crate::json_value::Value::from((self.is_background).clone())), ("problemMatchers".to_owned(), crate::json_value::Value::from((self.problem_matchers.iter().filter(|matcher| matcher.is_string()).collect::<Vec<_>>()).clone())), ("hasDefinedMatchers".to_owned(), crate::json_value::Value::from((self.has_defined_matchers).clone())), ("runOptions".to_owned(), crate::json_value::Value::from((self.run_options).clone()))].into_iter().collect());
+        if let Some(group) = &self.group {
+            dto["group"] = group.clone();
+        }
+        if let Some(detail) = &self.detail {
+            dto["detail"] = crate::json_value::Value::from((detail).clone());
+        }
+        dto
+    }
+
+    /// `TaskDTO.to`: a task an extension provided or passed to `executeTask`.
+    pub fn from_dto(dto: &Value, definition: Option<&TaskDefinition>, workspace_folder: Option<&Path>) -> Option<Task> {
+        let name = dto["name"].as_str()?;
+        let execution = dto["execution"].clone();
+        let custom = execution["customExecution"] == "customExecution";
+        if !custom && execution["commandLine"].is_null() && execution["command"].is_null() && execution["process"].is_null() {
+            return None;
+        }
+        let mut definition_value = dto["definition"].clone();
+        if let Some(object) = definition_value.as_object_mut() {
+            object.remove("_key");
+        }
+        let identifier = create_task_identifier(&definition_value, definition).ok()?;
+        let source = &dto["source"];
+        let id = match (custom, dto["_id"].as_str().filter(|id| !id.is_empty())) {
+            (true, Some(id)) => id.to_owned(),
+            _ => format!("{}.{}", source["extensionId"].as_str().unwrap_or_default(), identifier["_key"].as_str().unwrap_or_default()),
+        };
+        Some(Task {
+            id,
+            label: format!("{}: {name}", source["label"].as_str().unwrap_or_default()),
+            name: name.to_owned(),
+            definition: identifier,
+            execution: Some(execution),
+            source: source.clone(),
+            is_background: dto["isBackground"] == true,
+            group: Some(dto["group"].clone()).filter(|group| !group.is_null()),
+            detail: dto["detail"].as_str().map(str::to_owned),
+            hide: dto["hide"] == true,
+            icon: Value::Null,
+            presentation: dto["presentationOptions"].clone(),
+            problem_matchers: dto["problemMatchers"].as_array().cloned().unwrap_or_default(),
+            has_defined_matchers: dto["hasDefinedMatchers"] == true,
+            depends_on: Vec::new(),
+            depends_in_sequence: false,
+            run_options: dto["runOptions"].clone(),
+            workspace_folder: workspace_folder.map(Path::to_path_buf),
+            configures: false,
+        })
+    }
+
+    /// `createCustomTask`: a configuration's properties over the provided task it configures.
+    pub fn customize(&self, configuration: &Task) -> Task {
+        let mut task = self.clone();
+        task.id = configuration.id.clone();
+        task.name = configuration.name.clone();
+        task.label = configuration.label.clone();
+        task.source = configuration.source.clone();
+        if configuration.group.is_some() {
+            task.group = configuration.group.clone();
+        }
+        task.is_background = configuration.is_background || self.is_background;
+        if !configuration.depends_on.is_empty() {
+            task.depends_on = configuration.depends_on.clone();
+            task.depends_in_sequence = configuration.depends_in_sequence;
+        }
+        if configuration.has_defined_matchers {
+            task.problem_matchers = configuration.problem_matchers.clone();
+            task.has_defined_matchers = true;
+        }
+        if configuration.detail.is_some() {
+            task.detail = configuration.detail.clone();
+        }
+        task.hide = configuration.hide;
+        if !configuration.icon.is_null() {
+            task.icon = configuration.icon.clone();
+        }
+        if !configuration.run_options.is_null() {
+            task.run_options = configuration.run_options.clone();
+        }
+        if !configuration.presentation.is_null() {
+            task.presentation = configuration.presentation.clone();
+        }
+        task.configures = false;
+        task
+    }
+
+    /// `ConfiguringTask` matching: same type and the configuration's key equals the provided task's.
+    pub fn configures_task(&self, provided: &Task) -> bool {
+        self.configures && self.definition["_key"] == provided.definition["_key"]
+    }
+}
+
+/// `TaskConfigSource.TasksJson` entries of one folder (`parse` of taskConfiguration.ts for version 2.0.0):
+/// `uuids` gives each custom task's id, stable across reads by label.
+pub fn parse_tasks_json(config: &Value, folder: &Path, folder_uri: &Value, definitions: &[TaskDefinition], uuid: &mut dyn FnMut(&str) -> String) -> (Vec<Task>, Vec<String>) {
+    let mut tasks = Vec::new();
+    let mut errors = Vec::new();
+    let globals = config.as_object().cloned().unwrap_or_default();
+    for external in config["tasks"].as_array().into_iter().flatten() {
+        let task_type = external["type"].as_str();
+        let custom = matches!(task_type, None | Some("shell" | "process"));
+        let source = crate::json_value::Value::Object(vec![("label".to_owned(), crate::json_value::Value::from(("Workspace").clone())), ("extensionId".to_owned(), crate::json_value::Value::from(("$core").clone())), ("scope".to_owned(), crate::json_value::Value::from((folder_uri).clone()))].into_iter().collect());
+        let common = common_properties(external, &globals);
+        if custom {
+            let Some(label) = external["label"].as_str().or(external["taskName"].as_str()) else {
+                errors.push(crate::nls::localize_args("vs/workbench/contrib/tasks/common/taskConfiguration#ConfigurationParser.noTaskName", "Error: a task must provide a label property. The task will be ignored.\n{0}\n", &[&pretty(external)]));
+                continue;
+            };
+            let Some(execution) = command_execution(external, task_type.unwrap_or("process")) else {
+                if external["dependsOn"].is_null() {
+                    errors.push(crate::nls::localize_args("vs/workbench/contrib/tasks/common/taskConfiguration#taskConfiguration.noCommand", "Error: the task '{0}' doesn't define a command. The task will be ignored. Its definition is:\n{1}", &[label, &pretty(external)]));
+                    continue;
+                }
+                let task = Task { execution: None, ..custom_task(label, uuid(label), source, folder, common) };
+                tasks.push(task);
+                continue;
+            };
+            tasks.push(Task { execution: Some(execution), ..custom_task(label, uuid(label), source, folder, common) });
+            continue;
+        }
+        let task_type = task_type.expect("custom tasks handled above");
+        let Some(definition) = definitions.iter().find(|definition| definition.task_type == task_type) else {
+            errors.push(crate::nls::localize_args("vs/workbench/contrib/tasks/common/taskConfiguration#ConfigurationParser.noTypeDefinition", "Error: there is no registered task type '{0}'. Did you miss installing an extension that provides a corresponding task provider?", &[task_type]));
+            continue;
+        };
+        let identifier = match create_task_identifier(external, Some(definition)) {
+            Ok(identifier) => identifier,
+            Err(property) => {
+                errors.push(crate::nls::localize_args("vs/workbench/contrib/tasks/common/tasks#TaskDefinition.missingRequiredProperty", "Error: the task identifier '{0}' is missing the required property '{1}'. The task identifier will be ignored.", &[&external.to_string(), &property]));
+                continue;
+            }
+        };
+        // `_label`: the name, else the type and the first required property that has a value.
+        let label = external["label"].as_str().map(str::to_owned).unwrap_or_else(|| {
+            let value = definition.required.iter().find_map(|required| external[required.as_str()].as_str().filter(|value| !value.is_empty()));
+            value.map_or_else(|| task_type.to_owned(), |value| format!("{task_type}: {value}"))
+        });
+        let id = format!("{}.{}", definition.extension_id, identifier["_key"].as_str().unwrap_or_default());
+        tasks.push(Task {
+            id,
+            label: label.clone(),
+            name: label,
+            definition: identifier,
+            execution: None,
+            source,
+            configures: true,
+            ..common
+        });
+    }
+    (tasks, errors)
+}
+
+fn custom_task(label: &str, id: String, source: Value, folder: &Path, common: Task) -> Task {
+    Task {
+        id,
+        label: label.to_owned(),
+        name: label.to_owned(),
+        definition: crate::json_value::Value::Object(vec![("type".to_owned(), crate::json_value::Value::from((CUSTOMIZED_TASK_TYPE).clone())), ("_key".to_owned(), crate::json_value::Value::from((format!("{CUSTOMIZED_TASK_TYPE},{label}")).clone()))].into_iter().collect()),
+        source,
+        workspace_folder: Some(folder.to_path_buf()),
+        ..common
+    }
+}
+
+/// The configuration properties every kind of entry has (`ConfigurationProperties.from`), with the globals
+/// filled in where the task leaves them (`fillGlobals`).
+fn common_properties(external: &Value, globals: &Map) -> Task {
+    let group = match &external["group"] {
+        Value::String(kind) => Some(crate::json_value::Value::Object(vec![("_id".to_owned(), crate::json_value::Value::from((kind).clone())), ("isDefault".to_owned(), crate::json_value::Value::from((false).clone()))].into_iter().collect())),
+        Value::Object(group) => group.get("kind").and_then(Value::as_str).map(|kind| crate::json_value::Value::Object(vec![("_id".to_owned(), crate::json_value::Value::from((kind).clone())), ("isDefault".to_owned(), crate::json_value::Value::from((group.get("isDefault").filter(|value| value.is_string() || value.is_boolean()).cloned().unwrap_or(crate::json_value::Value::from((false).clone()))).clone()))].into_iter().collect())),
+        _ => None,
+    };
+    let matchers = if external.get("problemMatcher").is_some() { &external["problemMatcher"] } else { globals.get("problemMatcher").unwrap_or(&Value::Null) };
+    let problem_matchers = match matchers {
+        Value::Array(matchers) => matchers.clone(),
+        Value::Null => Vec::new(),
+        matcher => vec![matcher.clone()],
+    };
+    let depends_on = match &external["dependsOn"] {
+        Value::Array(items) => items.clone(),
+        Value::Null => Vec::new(),
+        item => vec![item.clone()],
+    };
+    Task {
+        id: String::new(),
+        label: String::new(),
+        name: String::new(),
+        definition: Value::Null,
+        execution: None,
+        source: Value::Null,
+        is_background: external["isBackground"] == true,
+        group,
+        detail: external["detail"].as_str().map(str::to_owned),
+        hide: external["hide"] == true,
+        icon: external["icon"].clone(),
+        presentation: presentation_options(&external["presentation"], globals.get("presentation")),
+        has_defined_matchers: !matchers.is_null(),
+        problem_matchers,
+        depends_on,
+        depends_in_sequence: external["dependsOrder"] == "sequence",
+        run_options: external["runOptions"].clone(),
+        workspace_folder: None,
+        configures: false,
+    }
+}
+
+/// `CommandConfiguration.from` for a custom task: a `shell` command line (or command and args) or a `process`.
+fn command_execution(external: &Value, task_type: &str) -> Option<Value> {
+    let command = &external["command"];
+    if command.is_null() {
+        return None;
+    }
+    let args = external["args"].as_array().cloned().unwrap_or_default();
+    let mut options = external["options"].clone();
+    if let Some(shell) = options.get("shell").cloned() {
+        options["executable"] = shell["executable"].clone();
+        options["shellArgs"] = shell["args"].clone();
+        options.as_object_mut().expect("options is an object").remove("shell");
+    }
+    let options = Some(options).filter(|options| !options.is_null());
+    Some(match task_type {
+        "process" => crate::json_value::Value::Object(vec![("process".to_owned(), crate::json_value::Value::from((command).clone())), ("args".to_owned(), crate::json_value::Value::from((args.iter().map(|arg| arg.as_str().map_or_else(|| arg["value"].clone(), |text| crate::json_value::Value::from((text).clone()))).collect::<Vec<_>>()).clone())), ("options".to_owned(), crate::json_value::Value::from((options).clone()))].into_iter().collect()),
+        _ if args.is_empty() && command.is_string() => crate::json_value::Value::Object(vec![("commandLine".to_owned(), crate::json_value::Value::from((command).clone())), ("options".to_owned(), crate::json_value::Value::from((options).clone()))].into_iter().collect()),
+        _ => crate::json_value::Value::Object(vec![("command".to_owned(), crate::json_value::Value::from((command).clone())), ("args".to_owned(), crate::json_value::Value::from((args).clone())), ("options".to_owned(), crate::json_value::Value::from((options).clone()))].into_iter().collect()),
+    })
+}
+
+/// `PresentationOptions.from` of the task's `presentation`, then `fillProperties` from the top-level one: the
+/// enums as `RevealKind`, `RevealProblemKind` and `PanelKind` number them, as the extension host's DTO has them.
+fn presentation_options(task: &Value, globals: Option<&Value>) -> Value {
+    let mut options = Map::new();
+    for presentation in [Some(task), globals].into_iter().flatten().filter_map(Value::as_object) {
+        for (key, value) in presentation {
+            let kind = value.as_str().map(str::to_lowercase);
+            let value = match (key.as_str(), kind.as_deref()) {
+                ("reveal", Some(kind)) => crate::json_value::Value::from((match kind { "silent" => 2, "never" => 3, _ => 1 }).clone()),
+                ("revealProblems", Some(kind)) => crate::json_value::Value::from((match kind { "always" => 3, "never" => 1, _ => 2 }).clone()),
+                ("panel", Some(kind)) => crate::json_value::Value::from((match kind { "dedicated" => 2, "new" => 3, _ => 1 }).clone()),
+                ("group", Some(_)) => value.clone(),
+                ("echo" | "focus" | "showReuseMessage" | "clear" | "close" | "preserveTerminalName", _) if value.is_boolean() => value.clone(),
+                _ => continue,
+            };
+            options.entry(key.clone()).or_insert(value);
+        }
+    }
+    match options.is_empty() {
+        true => Value::Null,
+        false => Value::Object(options),
+    }
+}
+
+fn pretty(value: &Value) -> String {
+    crate::json_value::pretty_stringify(value,2)
+}
+

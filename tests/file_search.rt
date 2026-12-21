@@ -1,0 +1,65 @@
+
+    
+
+    use super::*;
+use crate::search_ripgrep::Finished;
+
+    fn expression(value: Value) -> Expression {
+        value.as_object().unwrap().clone()
+    }
+
+    
+    fn rg_args_anchor_includes_and_excludes_and_keep_sibling_clauses() {
+        let query = Query { include_pattern: Some(expression(Value::Object(vec![("src/**".to_owned(),Value::from((true).clone())),("**/*.ts".to_owned(),Value::from((true).clone()))].into_iter().collect()))), ..Query::default() };
+        let folder = FolderQuery { folder: "/w".into(), ..FolderQuery::default() };
+        let exclude = expression(Value::Object(vec![("**/node_modules".to_owned(),Value::from((true).clone())),("out/".to_owned(),Value::from((true).clone())),("**/*.js".to_owned(),Value::Object(vec![("when".to_owned(),Value::String("$(basename).ts".to_owned()))].into_iter().collect())),("!keep".to_owned(),Value::from((true).clone())),("off".to_owned(),Value::from((false).clone()))].into_iter().collect()));
+        let (args, siblings) = rg_args(&query, &folder, &exclude, None);
+        assert_eq!(
+            args,
+            [
+                "--files", "--hidden", "--case-sensitive", "--no-require-git", "-g", "/src/**", "-g", "**/*.ts", "-g", "!**/node_modules", "-g",
+                "!/out", "--follow", "--no-config"
+            ]
+        );
+        assert_eq!(siblings, expression(Value::Object(vec![("**/*.js".to_owned(),Value::Object(vec![("when".to_owned(),Value::String("$(basename).ts".to_owned()))].into_iter().collect()))].into_iter().collect())));
+    }
+
+    
+    fn rg_args_of_an_exception_run_skip_ignore_files() {
+        let folder = FolderQuery { folder: "/w".into(), ignore_symlinks: true, ..FolderQuery::default() };
+        let (args, _) = rg_args(&Query::default(), &folder, &Expression::new(), Some(&["**/keep".to_string()]));
+        assert_eq!(args[4..], ["-g", "**/keep", "-g", "**/keep/**", "-g", "!**/.git", "-g", "!**/.svn", "-g", "!**/.hg", "-g", "!**/.jj", "--no-ignore", "--no-config"]);
+    }
+
+    
+    fn fuzzy_file_pattern() {
+        assert!(fuzzy_contains("src/vs/main.ts", "svmain"));
+        assert!(!fuzzy_contains("src/main.ts", "mainx"));
+        assert_eq!(prepare_query_lowercase("Ma*in \"x\"#"), "mainx");
+    }
+
+    struct LoopRunner;
+    impl Runner for LoopRunner {
+      fn run(&self,_args:&[String],_cwd:&Path,cancellation:&Cancellation,follow:bool,on_line:&mut dyn FnMut(&str)->bool)->Result<Finished,String>{
+          for path in if follow {&["a.txt","b.txt"][..]} else {&["a.txt","b.txt","c.txt"][..]} {if cancellation.is_cancelled() || !on_line(path){break;}}
+          Ok(Finished{stderr:String::new(),too_many_symlink_loops:follow,success:true,got_data:true})
+      }
+    }
+    
+    fn too_many_symlink_loops_list_the_folder_again_without_following_them() {
+        let query=Query{folder_queries:vec![FolderQuery{folder:"/w".into(),..Default::default()}],..Default::default()};
+        let mut found=Vec::new();search(&query,&LoopRunner,&Cancellation::default(),&mut |_,path|found.push(path.to_owned())).unwrap();assert_eq!(found,["a.txt","b.txt","c.txt"]);
+    }
+
+    
+    fn directory_tree_adds_parent_folders() {
+        let mut tree = HashMap::new();
+        tree.insert(".".to_string(), Vec::new());
+        add_entry(&mut tree, "a/b/c.ts");
+        add_entry(&mut tree, "d.ts");
+        assert_eq!(tree["."], ["a", "d.ts"]);
+        assert_eq!(tree["a"], ["a/b"]);
+        assert_eq!(tree["a/b"], ["a/b/c.ts"]);
+    }
+
+pub fn run(){rg_args_anchor_includes_and_excludes_and_keep_sibling_clauses();rg_args_of_an_exception_run_skip_ignore_files();fuzzy_file_pattern();too_many_symlink_loops_list_the_folder_again_without_following_them();directory_tree_adds_parent_folders();}

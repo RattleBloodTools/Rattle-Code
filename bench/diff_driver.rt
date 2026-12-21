@@ -1,0 +1,13 @@
+fn main() {
+    let args: Vec<String> = std::env::args().collect();
+    let algorithm = if args.get(1).map(String::as_str) == Some("advanced") { diff::DiffAlgorithm::Advanced } else { diff::DiffAlgorithm::Package };
+    let mut original = Vec::with_capacity(22408);
+    for i in 0..22408 { original.push(format!("let value_{i:05} = function_call({i}, \"persistent editor document content\");")); }
+    let mut modified = original.clone();
+    for i in [128, 11000, 22000] { modified[i] = format!("let value_{i:05} = new_function({i}, \"modified editor document content\");"); }
+    let result = diff::compute_diff(&original, &modified, diff::DiffOptions { algorithm, compute_moves: true, ..Default::default() });
+    assert!(!result.hit_timeout);
+    assert_eq!(result.changes.len(),3);
+    assert_eq!(diff::verify_lines_diff(&result, &original, &modified,false),diff::Validity::Valid);
+    println!("OK 22408 3");
+}

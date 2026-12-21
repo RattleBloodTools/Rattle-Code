@@ -1,0 +1,280 @@
+//! Rattle-owned JSON data model for the configuration subsystem. Not a general serde replacement.
+use std::collections::BTreeMap;
+use std::ops::Index;
+use std::str::FromStr;
+
+/// Insertion order is observable in RSCode (serde_json/preserve_order).
+/// The index avoids quadratic insertion time; it duplicates keys, not values.
+#[derive(Clone, Debug)]
+pub struct Map {
+    entries: Vec<(String, Value)>,
+    index: BTreeMap<String, usize>,
+}
+impl Map {
+    pub fn new() -> Self { Map { entries: Vec::new(), index: BTreeMap::new() } }
+    pub fn insert(&mut self, key: String, value: Value) -> Option<Value> {
+        if let Some(&i) = self.index.get(&key) { return Some(std::mem::replace(&mut self.entries[i].1, value)); }
+        self.index.insert(key.clone(), self.entries.len());
+        self.entries.push((key,value));
+        None
+    }
+    pub fn get(&self, key: &str) -> Option<&Value> { self.index.get(key).map(|&i| &self.entries[i].1) }
+    pub fn iter(&self) -> std::slice::Iter<'_, (String,Value)> { self.entries.iter() }
+}
+impl Default for Map { fn default() -> Self { Self::new() } }
+impl FromIterator<(String,Value)> for Map {
+    fn from_iter<T: IntoIterator<Item=(String,Value)>>(iter: T) -> Self {
+        let mut map = Self::new(); for (key,value) in iter { map.insert(key,value); } map
+    }
+}
+impl<'a> IntoIterator for &'a Map {
+    type Item = &'a (String,Value);
+    type IntoIter = std::slice::Iter<'a, (String,Value)>;
+    fn into_iter(self) -> Self::IntoIter { self.iter() }
+}
+impl PartialEq for Map {
+    fn eq(&self, other: &Self) -> bool {
+        self.entries.len() == other.entries.len() && self.entries.iter().all(|(key,value)| other.get(key) == Some(value))
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Number { Negative(i64), Unsigned(u64), Float(f64) }
+
+impl FromStr for Number {
+    type Err = ();
+    fn from_str(text: &str) -> Result<Self, ()> {
+        // The scanner has already checked the lexical grammar. Reject non-finite values.
+        if text.is_empty() || text.ends_with('.') { return Err(()); }
+        if !text.contains(['.', 'e', 'E']) && text != "-0" {
+            if text.starts_with('-') {
+                if let Ok(n) = text.parse::<i64>() { return Ok(Number::Negative(n)); }
+            } else if let Ok(n) = text.parse::<u64>() { return Ok(Number::Unsigned(n)); }
+        }
+        match text.parse::<f64>() {
+            Ok(n) if n.is_finite() => Ok(Number::Float(n)),
+            _ => Err(()),
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum Value {
+    Null,
+    Bool(bool),
+    Number(Number),
+    String(String),
+    Array(Vec<Value>),
+    Object(Map),
+}
+impl From<i32> for Value {
+    fn from(n: i32) -> Self { if n < 0 { Value::Number(Number::Negative(n as i64)) } else { Value::Number(Number::Unsigned(n as u64)) } }
+}
+impl PartialEq<String> for Value {
+    fn eq(&self, other: &String) -> bool { matches!(self, Value::String(s) if s == other) }
+}
+
+fn write_string(out: &mut String, s: &str) {
+    out.push('"');
+    for c in s.chars() {
+        match c {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            '\u{8}' => out.push_str("\\b"),
+            '\u{c}' => out.push_str("\\f"),
+            _ if (c as u32) < 32 => out.push_str(&format!("\\u{:04x}", c as u32)),
+            _ => out.push(c),
+        }
+    }
+    out.push('"');
+}
+fn write_value(out: &mut String, v: &Value) {
+    match v {
+        Value::Null => out.push_str("null"),
+        Value::Bool(b) => out.push_str(if *b {"true"} else {"false"}),
+        Value::Number(Number::Negative(n)) => out.push_str(&n.to_string()),
+        Value::Number(Number::Unsigned(n)) => out.push_str(&n.to_string()),
+        Value::Number(Number::Float(n)) => {
+            if !n.is_finite() { out.push_str("null"); return; }
+            // Debug's float representation retains a fractional or exponent marker for integral floats.
+            let s = format!("{:?}", n);
+            out.push_str(&s);
+            if !s.contains(['.', 'e', 'E']) { out.push_str(".0"); }
+        }
+        Value::String(s) => write_string(out,s),
+        Value::Array(values) => {
+            out.push('[');
+            for (i, value) in values.iter().enumerate() { if i != 0 { out.push(','); } write_value(out,value); }
+            out.push(']');
+        }
+        Value::Object(values) => {
+            out.push('{');
+            for (i, (key, value)) in values.iter().enumerate() { if i != 0 { out.push(','); } write_string(out,key); out.push(':'); write_value(out,value); }
+            out.push('}');
+        }
+    }
+}
+pub fn stringify(v: &Value) -> String { let mut out = String::new(); write_value(&mut out,v); out }
+impl From<i64> for Value {
+    fn from(n: i64) -> Self { if n < 0 { Value::Number(Number::Negative(n)) } else { Value::Number(Number::Unsigned(n as u64)) } }
+}
+impl From<f64> for Value {
+    fn from(n: f64) -> Self { if n.is_finite() { Value::Number(Number::Float(n)) } else { Value::Null } }
+}
+impl Value {
+    pub fn get<K: JsonIndex>(&self, key: K) -> Option<&Value> { key.get(self) }
+    pub fn at(&self, index: usize) -> Option<&Value> { match self { Value::Array(items) => items.get(index), _ => None } }
+}
+
+impl Number {
+    pub fn as_f64(&self) -> Option<f64> { Some(match self { Number::Negative(n)=>*n as f64, Number::Unsigned(n)=>*n as f64, Number::Float(n)=>*n }) }
+}
+impl Value {
+    pub fn as_str(&self) -> Option<&str> { match self { Value::String(s)=>Some(s.as_str()), _=>None } }
+    pub fn as_bool(&self) -> Option<bool> { match self { Value::Bool(b)=>Some(*b), _=>None } }
+    pub fn as_object(&self) -> Option<&Map> { match self { Value::Object(m)=>Some(m), _=>None } }
+    pub fn as_array(&self) -> Option<&Vec<Value>> { match self { Value::Array(a)=>Some(a), _=>None } }
+    pub fn is_string(&self) -> bool { self.as_str().is_some() }
+    pub fn is_boolean(&self) -> bool { self.as_bool().is_some() }
+    pub fn is_object(&self) -> bool { self.as_object().is_some() }
+    pub fn is_array(&self) -> bool { self.as_array().is_some() }
+}
+static NULL: Value = Value::Null;
+impl Index<&str> for Value {
+    type Output = Value;
+    fn index(&self,key:&str)->&Value { self.get(key).unwrap_or(&NULL) }
+}
+
+impl Map { pub fn values(&self) -> impl Iterator<Item=&Value> { self.entries.iter().map(|(_,value)| value) } }
+impl Value { pub fn is_null(&self)->bool { matches!(self, Value::Null) }
+    pub fn as_u64(&self)->Option<u64> { match self { Value::Number(Number::Unsigned(n))=>Some(*n), _=>None } }
+    pub fn set(&mut self,key:&str,value:Value) { match self { Value::Object(m)=>{m.insert(key.to_owned(),value);}, Value::Null=>{let mut m=Map::new(); m.insert(key.to_owned(),value); *self=Value::Object(m);}, _=>panic!("not an object") } }
+}
+impl std::fmt::Display for Value { fn fmt(&self,f:&mut std::fmt::Formatter<'_>)->std::fmt::Result { f.write_str(&stringify(self)) } }
+pub fn parse_strict(text:&str)->Result<Value,()> { let mut errors=Vec::new(); let value=crate::json::parse(text,&mut errors,crate::json::ParseOptions {disallow_comments:true,allow_trailing_comma:false,allow_empty_content:false}); if errors.is_empty() {value.ok_or(())} else {Err(())} }
+
+// Typed construction used by migrated protocol models instead of serde_json macros.
+impl From<bool> for Value { fn from(v:bool)->Self { Value::Bool(v) } }
+impl From<String> for Value { fn from(v:String)->Self { Value::String(v) } }
+impl From<&str> for Value { fn from(v:&str)->Self { Value::String(v.to_owned()) } }
+impl From<&String> for Value { fn from(v:&String)->Self { Value::String(v.clone()) } }
+impl From<isize> for Value { fn from(v:isize)->Self { Value::from(v as i64) } }
+impl From<u64> for Value { fn from(v:u64)->Self { Value::Number(Number::Unsigned(v)) } }
+impl From<u32> for Value { fn from(v:u32)->Self { Value::from(v as u64) } }
+impl From<usize> for Value { fn from(v:usize)->Self { Value::from(v as u64) } }
+impl From<u8> for Value { fn from(v:u8)->Self { Value::from(v as u64) } }
+impl From<f32> for Value { fn from(v:f32)->Self { Value::from(v as f64) } }
+impl From<&Value> for Value { fn from(v:&Value)->Self { v.clone() } }
+impl<T: Into<Value>> From<Option<T>> for Value { fn from(v:Option<T>)->Self { v.map(Into::into).unwrap_or(Value::Null) } }
+impl<T: Into<Value>> From<Vec<T>> for Value { fn from(v:Vec<T>)->Self { Value::Array(v.into_iter().map(Into::into).collect()) } }
+impl<T: Clone + Into<Value>> From<&[T]> for Value { fn from(v:&[T])->Self { Value::Array(v.iter().cloned().map(Into::into).collect()) } }
+impl Value {
+    pub fn as_i64(&self)->Option<i64> { match self { Value::Number(Number::Negative(n))=>Some(*n), Value::Number(Number::Unsigned(n))=>i64::try_from(*n).ok(), _=>None } }
+    pub fn as_f64(&self)->Option<f64> { match self { Value::Number(n)=>n.as_f64(), _=>None } }
+    pub fn as_object_mut(&mut self)->Option<&mut Map> { match self {Value::Object(m)=>Some(m),_=>None} }
+    pub fn as_array_mut(&mut self)->Option<&mut Vec<Value>> { match self {Value::Array(a)=>Some(a),_=>None} }
+    pub fn is_number(&self)->bool {matches!(self,Value::Number(_))}
+    pub fn take(&mut self)->Value {std::mem::replace(self,Value::Null)}
+}
+impl Index<usize> for Value {type Output=Value; fn index(&self,i:usize)->&Value {self.at(i).unwrap_or(&NULL)}}
+impl std::ops::IndexMut<&str> for Value { fn index_mut(&mut self,k:&str)->&mut Value {
+    if self.is_null() {*self=Value::Object(Map::new());}
+    match self {Value::Object(m)=>{if m.get(k).is_none(){m.insert(k.to_owned(),Value::Null);} m.get_mut(k).unwrap()}, _=>panic!("not an object")}
+} }
+impl std::ops::IndexMut<usize> for Value {fn index_mut(&mut self,i:usize)->&mut Value {match self {Value::Array(a)=>&mut a[i],_=>panic!("not an array")}}}
+impl Map {
+    pub fn get_mut(&mut self,key:&str)->Option<&mut Value>{let i=*self.index.get(key)?; Some(&mut self.entries[i].1)}
+    pub fn contains_key(&self,key:&str)->bool{self.index.contains_key(key)}
+    pub fn len(&self)->usize{self.entries.len()}
+    pub fn is_empty(&self)->bool{self.entries.is_empty()}
+    pub fn remove(&mut self,key:&str)->Option<Value>{let i=self.index.remove(key)?; let (_,v)=self.entries.remove(i); for j in i..self.entries.len(){*self.index.get_mut(&self.entries[j].0).unwrap()=j;} Some(v)}
+    pub fn keys(&self)->impl Iterator<Item=&String>{self.entries.iter().map(|(k,_)|k)}
+    pub fn iter_mut(&mut self)->impl Iterator<Item=(&String,&mut Value)>{self.entries.iter_mut().map(|(k,v)|(&*k,v))}
+}
+impl IntoIterator for Map{type Item=(String,Value);type IntoIter=std::vec::IntoIter<(String,Value)>;fn into_iter(self)->Self::IntoIter{self.entries.into_iter()}}
+
+pub trait JsonIndex { fn get(self,value:&Value)->Option<&Value>; }
+impl JsonIndex for &str {fn get(self,value:&Value)->Option<&Value>{match value {Value::Object(m)=>m.get(self),_=>None}}}
+impl JsonIndex for &String {fn get(self,value:&Value)->Option<&Value>{JsonIndex::get(self.as_str(),value)}}
+impl JsonIndex for usize {fn get(self,value:&Value)->Option<&Value>{value.at(self)}}
+impl JsonIndex for String {fn get(self,value:&Value)->Option<&Value>{match value {Value::Object(m)=>m.get(&self),_=>None}}}
+impl Default for Value {fn default()->Self{Value::Null}}
+impl PartialEq<bool> for Value {fn eq(&self,b:&bool)->bool{self.as_bool()==Some(*b)}}
+impl PartialEq<&str> for Value {fn eq(&self,b:&&str)->bool{self.as_str()==Some(*b)}}
+impl PartialEq<Value> for &str {fn eq(&self,b:&Value)->bool{b.as_str()==Some(*self)}}
+impl Index<String> for Value{type Output=Value;fn index(&self,k:String)->&Value{self.get(k).unwrap_or(&NULL)}}
+impl Value {pub fn is_u64(&self)->bool{self.as_u64().is_some()}}
+impl Map {pub fn shift_remove(&mut self,k:&str)->Option<Value>{self.remove(k)}}
+impl Value {pub fn get_mut(&mut self,key:&str)->Option<&mut Value>{self.as_object_mut()?.get_mut(key)}}
+impl Map {
+    pub fn values_mut(&mut self)->impl Iterator<Item=&mut Value>{self.entries.iter_mut().map(|(_,v)|v)}
+    pub fn retain(&mut self,mut keep:impl FnMut(&String,&mut Value)->bool){
+        // Rebuild the index once, not once per deletion.
+        self.entries.retain_mut(|(k,v)|keep(k,v)); self.index.clear();
+        for (i,(k,_)) in self.entries.iter().enumerate(){self.index.insert(k.clone(),i);}
+    }
+}
+impl PartialEq<i32> for Value {fn eq(&self,n:&i32)->bool{self.as_i64()==Some(*n as i64)}}
+pub fn parse_array(text:&str)->Result<Vec<Value>,()>{match parse_strict(text)?{Value::Array(a)=>Ok(a),_=>Err(())}}
+
+// Native ordered-map adapters for settings and task models.
+impl Map {
+    pub fn extend(&mut self, items:impl IntoIterator<Item=(String,Value)>) { for (key,value) in items { self.insert(key,value); } }
+    pub fn entry(&mut self,key:String)->MapEntry<'_>{MapEntry{map:self,key}}
+}
+pub struct MapEntry<'a>{map:&'a mut Map,key:String}
+impl<'a> MapEntry<'a>{
+    pub fn or_insert(self,value:Value)->&'a mut Value{self.or_insert_with(||value)}
+    pub fn or_insert_with(self,make:impl FnOnce()->Value)->&'a mut Value{
+        if let Some(&i)=self.map.index.get(&self.key){return &mut self.map.entries[i].1;}
+        let i=self.map.entries.len();self.map.insert(self.key,make());&mut self.map.entries[i].1
+    }
+}
+impl From<Map> for Value {fn from(m:Map)->Self{Value::Object(m)}}
+impl<A:Into<Value>,B:Into<Value>> From<(A,B)> for Value {fn from(v:(A,B))->Self{Value::Array(vec![v.0.into(),v.1.into()])}}
+
+pub fn pretty_stringify(value: &Value, spaces: usize) -> String {
+    fn pretty(out: &mut String, v: &Value, depth: usize, spaces:usize) {
+        match v {
+            Value::Object(m) if !m.is_empty() => {
+                out.push('{');
+                for (i, (k, v)) in m.iter().enumerate() {
+                    if i != 0 {out.push(',');} out.push('\n'); out.push_str(&" ".repeat((depth+1)*spaces));
+                    out.push_str(&crate::json_value::stringify(&Value::String(k.clone()))); out.push_str(": "); pretty(out,v,depth+1,spaces);
+                }
+                out.push('\n'); out.push_str(&" ".repeat(depth*spaces)); out.push('}');
+            }
+            Value::Array(a) if !a.is_empty() => {
+                out.push('['); for (i,v) in a.iter().enumerate(){if i!=0 {out.push(',');} out.push('\n'); out.push_str(&" ".repeat((depth+1)*spaces)); pretty(out,v,depth+1,spaces);}
+                out.push('\n'); out.push_str(&" ".repeat(depth*spaces)); out.push(']');
+            }
+            _ => out.push_str(&crate::json_value::stringify(v)),
+        }
+    }
+    let mut out=String::new(); pretty(&mut out,value,0,spaces); out
+}
+impl Index<&str> for Map {type Output=Value;fn index(&self,key:&str)->&Value{self.get(key).unwrap_or(&NULL)}}
+
+// RFC 6901 JSON Pointer used by the settings schema compressor.
+impl Value {
+    pub fn pointer(&self, pointer: &str) -> Option<&Value> {
+        if pointer.is_empty() { return Some(self); }
+        let path=pointer.strip_prefix('/')?;
+        let mut node=self;
+        for segment in path.split('/') {
+            let key=segment.replace("~1", "/").replace("~0", "~");
+            node=match node {
+                Value::Object(map)=>map.get(&key)?,
+                Value::Array(items)=>{
+                    if key.is_empty() || (key.len()>1 && key.starts_with('0')) || !key.bytes().all(|b| b.is_ascii_digit()) { return None; }
+                    items.get(key.parse::<usize>().ok()?)?
+                },
+                _=>return None,
+            };
+        }
+        Some(node)
+    }
+}

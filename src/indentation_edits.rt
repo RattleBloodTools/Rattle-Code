@@ -1,0 +1,43 @@
+// Extracted from editor/indentation.rs: edit generation; no OpenEditor integration.
+use crate::editor_coords::Position;
+pub fn indentation_edits(lines: &[String], tab_size: usize, to_spaces: bool) -> Vec<(Position, Position, String)> {
+    if lines.len() == 1 && lines[0].is_empty() {
+        return Vec::new();
+    }
+    let spaces = " ".repeat(tab_size);
+    let mut edits = Vec::new();
+    for (line, text) in lines.iter().enumerate() {
+        let indentation_end = text.find(|c| c != ' ' && c != '\t').unwrap_or(text.len());
+        if indentation_end == 0 {
+            continue;
+        }
+        let indentation = &text[..indentation_end];
+        let converted = if to_spaces { indentation.replace('\t', &spaces) } else { indentation.replace(&spaces, "\t") };
+        edits.push((Position::new(line, 0), Position::new(line, indentation_end), converted));
+    }
+    edits
+}
+
+/// `trimTrailingWhitespace`: deletes each line's trailing whitespace, not left of a cursor on the line (the last
+/// cursor of a line counts), and not where `keep(line, byte offset)` holds.
+pub fn trim_trailing_whitespace_edits(lines: &[String], cursors: &[Position], keep: impl Fn(usize, usize) -> bool) -> Vec<(Position, Position, String)> {
+    let mut edits = Vec::new();
+    for (line, text) in lines.iter().enumerate() {
+        let length = text.chars().count();
+        let cursor = cursors.iter().filter(|cursor| cursor.line == line).map(|cursor| cursor.column).max();
+        if cursor == Some(length) || text.is_empty() {
+            continue;
+        }
+        let content_end = text.trim_end_matches([' ', '\t']).len();
+        if content_end == text.len() {
+            continue;
+        }
+        // Upstream looks up the token at the 1-based start column as a 0-based offset: one char into the whitespace.
+        if keep(line, content_end + 1) {
+            continue;
+        }
+        let from = text[..content_end].chars().count().max(cursor.unwrap_or(0));
+        edits.push((Position::new(line, from), Position::new(line, length), String::new()));
+    }
+    edits
+}
