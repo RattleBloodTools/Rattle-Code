@@ -1,0 +1,81 @@
+use super::*;
+
+fn set_overwrite_delete_and_prefix() {
+    let mut storage = Storage::open("state.vscdb");
+    assert_eq!(storage.path(), Some("state.vscdb"));
+    storage.set("foo", "bar".to_owned());
+    storage.set("some/foo/path", "some/bar/path".to_owned());
+    storage.set(r#"{"foo":"bar"}"#, r#"{"bar":"foo"}"#.to_owned());
+    assert_eq!(storage.items().len(), 3);
+    storage.delete("foo");
+    assert_eq!(storage.items().len(), 2);
+    assert_eq!(storage.get("foo"), None);
+    storage.set("foo", "bar".to_owned());
+    storage.set("foo", "otherbar".to_owned());
+    assert_eq!(storage.get("foo"), Some("otherbar"));
+    assert_eq!(storage.items_with_prefix("some"), vec![("some/foo/path", "some/bar/path")]);
+    storage.delete("foo");
+    storage.delete("some/foo/path");
+    storage.delete(r#"{"foo":"bar"}"#);
+    assert_eq!(storage.items().len(), 0);
+    assert_eq!(storage.is_erroneous(), false);
+    assert_eq!(storage.pending_len(), 0);
+}
+
+fn pending_writes_replay_and_a_failed_write_overlays_refresh() {
+    let mut storage = Storage::open("state.vscdb");
+    storage.set("foo", "bar".to_owned());
+    storage.set("foo", "bar".to_owned());
+    assert_eq!(storage.pending_len(), 0);
+    storage.mark_busy_open();
+    storage.set("fallback", "value".to_owned());
+    storage.delete("foo");
+    storage.delete("missing");
+    assert_eq!(storage.pending_len(), 3);
+    assert_eq!(storage.get("fallback"), Some("value"));
+    assert_eq!(storage.get("foo"), None);
+    storage.replay_pending_into_cache();
+    assert_eq!(storage.pending_len(), 0);
+    assert_eq!(storage.get("fallback"), Some("value"));
+    let mut fresh = Storage::open("state.vscdb");
+    fresh.set("foo", "bar".to_owned());
+    fresh.mark_write_failure();
+    fresh.set("blocked", "value".to_owned());
+    fresh.delete("foo");
+    fresh.refresh(vec![("foo".to_owned(), "bar".to_owned()), ("concurrent".to_owned(), "kept".to_owned())]);
+    assert_eq!(fresh.get("blocked"), Some("value"));
+    assert_eq!(fresh.get("foo"), None);
+    assert_eq!(fresh.get("concurrent"), Some("kept"));
+    fresh.take_written("blocked", "from-disk".to_owned());
+    assert_eq!(fresh.get("blocked"), Some("from-disk"));
+    assert_eq!(fresh.pending_len(), 1);
+}
+
+fn an_erroneous_connection_keeps_only_the_cache() {
+    let mut storage = Storage::in_memory();
+    storage.set("foo", "bar".to_owned());
+    storage.mark_erroneous();
+    assert_eq!(storage.get("foo"), Some("bar"));
+    assert_eq!(storage.check_integrity(true), "error");
+    storage.set("other", "x".to_owned());
+    storage.delete("foo");
+    assert_eq!(storage.pending_len(), 0);
+    assert_eq!(storage.get("other"), Some("x"));
+    assert_eq!(storage.get("foo"), None);
+    assert_eq!(storage.close(), false);
+    assert_eq!(storage.get("other"), Some("x"));
+    let mut busy = Storage::open("state.vscdb");
+    busy.set("foo", "bar".to_owned());
+    busy.mark_busy_open();
+    busy.set("fallback", "value".to_owned());
+    assert_eq!(busy.close(), true);
+    assert_eq!(busy.pending_len(), 0);
+    assert_eq!(busy.get("fallback"), Some("value"));
+    assert_eq!(Storage::in_memory().check_integrity(false), "ok");
+}
+
+pub fn run() {
+    set_overwrite_delete_and_prefix();
+    pending_writes_replay_and_a_failed_write_overlays_refresh();
+    an_erroneous_connection_keeps_only_the_cache();
+}

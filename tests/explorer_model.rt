@@ -1,0 +1,334 @@
+use super::*;
+fn names(tree:&FileTree)->Vec<(String,usize)>{tree.rows().into_iter().map(|row|(row.name,row.depth)).collect()}
+fn default_settings()->Rc<RefCell<Settings>>{let home=std::env::temp_dir().join(format!("rattle-explorer-settings-{}",std::process::id()));std::fs::create_dir_all(&home).unwrap();Rc::new(RefCell::new(Settings::load(crate::config_registry::Registry::with_extensions(&[]),home,None)))}
+    
+    fn get_context_matches_upstream() {
+        let [s1, s2, s3, s4] = ["/", "/path", "/path/to", "/path/to/stat"].map(PathBuf::from);
+        let none = |_: &Path| None;
+        assert_eq!(get_context(Some(&s1), &[s2.clone(), s3.clone(), s4.clone()], true, none), [s2.clone(), s3.clone(), s4.clone()]);
+        assert_eq!(get_context(Some(&s1), &[s1.clone(), s3.clone(), s4.clone()], true, none), [s1.clone(), s3.clone(), s4.clone()]);
+        assert_eq!(get_context(Some(&s1), &[s3.clone(), s1.clone(), s4.clone()], false, none), [s1.clone()]);
+        assert_eq!(get_context(None, &[s3.clone(), s1.clone(), s4.clone()], false, none), Vec::<PathBuf>::new());
+        assert_eq!(get_context(None, &[s3.clone(), s1.clone(), s4.clone()], true, none), [s3.clone(), s1.clone(), s4.clone()]);
+
+        // "keeps the compressed-folder navigation target when replacing the selection": a compact row focused at its
+        // first folder acts on that folder; one only selected stands for all its folders.
+        let compact = |path: &Path| (path == s3).then(|| Navigation { items: vec![s2.clone(), s3.clone()], index: 0 });
+        assert_eq!(get_context(Some(&s3), &[s3.clone()], true, compact), [s2.clone()]);
+        assert_eq!(get_context(Some(&s4), &[s3.clone(), s4.clone()], true, compact), [s2.clone(), s3.clone(), s4.clone()]);
+    }
+
+    
+    fn compressed_navigation_moves_within_its_folders() {
+        let [s1, s2, s3] = ["/path", "/path/to", "/path/to/stat"].map(PathBuf::from);
+        let mut navigation = Navigation { items: vec![s1.clone(), s2.clone(), s3.clone()], index: 2 };
+        navigation.next();
+        assert_eq!(navigation.current(), &s3);
+        navigation.previous();
+        assert_eq!(navigation.current(), &s2);
+        navigation.previous();
+        navigation.previous();
+        assert_eq!(navigation.current(), &s1);
+        navigation.last();
+        assert_eq!(navigation.current(), &s3);
+        navigation.first();
+        assert_eq!(navigation.current(), &s1);
+        navigation.set_index(1);
+        assert_eq!(navigation.current(), &s2);
+        navigation.set_index(44);
+        assert_eq!(navigation.current(), &s2);
+    }
+
+    
+    fn rows_to_a_path_list_only_the_rows_on_its_way() {
+        let root = std::env::temp_dir().join(format!("explorer-rows-to-test-{}", std::process::id()));
+        std::fs::create_dir_all(root.join("a/b/c")).unwrap();
+        std::fs::create_dir_all(root.join("lib")).unwrap();
+        std::fs::write(root.join("a/b/c/deep.txt"), "").unwrap();
+        std::fs::write(root.join("lib/one.ts"), "").unwrap();
+        std::fs::write(root.join("z.ts"), "").unwrap();
+        let user = root.with_extension("user");
+        std::fs::create_dir_all(&user).unwrap();
+        let settings = Rc::new(RefCell::new(Settings::load(crate::config_registry::Registry::with_extensions(&[]), user.clone(), None)));
+        let mut tree = FileTree::new(Workspace::folder(root.clone()), settings);
+        tree.toggle(&root.join("a"));
+        tree.toggle(&root.join("lib"));
+        let listed = |rows: Vec<Row>| rows.into_iter().map(|row| (row.name, row.depth)).collect::<Vec<_>>();
+        let row = |name: &str, depth| (name.to_string(), depth);
+        assert_eq!(listed(tree.rows()), [row("c", 1), row("deep.txt", 2), row("lib", 1), row("one.ts", 2), row("z.ts", 1)]);
+        assert_eq!(listed(tree.rows_to(&root.join("a/b/c"))), [row("c", 1), row("deep.txt", 2)], "the compact row and its children");
+        assert_eq!(listed(tree.rows_to(&root.join("lib/one.ts"))), [row("lib", 1), row("one.ts", 2)]);
+        std::fs::remove_dir_all(&root).unwrap();
+        std::fs::remove_dir_all(&user).unwrap();
+    }
+
+    
+    fn compacts_single_child_folders_into_one_row() {
+        let root = std::env::temp_dir().join(format!("explorer-compact-test-{}", std::process::id()));
+        std::fs::create_dir_all(root.join("a/b/c")).unwrap();
+        std::fs::create_dir_all(root.join("lib")).unwrap();
+        std::fs::write(root.join("a/b/c/deep.txt"), "").unwrap();
+        std::fs::write(root.join("lib/one.ts"), "").unwrap();
+        let user = root.with_extension("user");
+        std::fs::create_dir_all(&user).unwrap();
+        let settings = Rc::new(RefCell::new(Settings::load(crate::config_registry::Registry::with_extensions(&[]), user.clone(), None)));
+        let mut tree = FileTree::new(Workspace::folder(root.clone()), settings.clone());
+        let row = |name: &str, depth| (name.to_string(), depth);
+        assert_eq!(names(&tree), [row("a", 1), row("lib", 1)], "a folder never expanded shows alone");
+
+        tree.click_select(&root.join("a"), false, false);
+        tree.toggle(&root.join("a"));
+        assert_eq!(names(&tree), [row("c", 1), row("deep.txt", 2), row("lib", 1)], "expanding opens the single-child chain");
+        assert_eq!((&tree.selected, &tree.focused), (&vec![root.join("a/b/c")], &Some(root.join("a/b/c"))), "the clicked folder's row stays selected");
+        let rows = tree.rows();
+        let folders: Vec<&str> = rows[0].compressed.iter().map(|(_, name)| name.as_str()).collect();
+        assert_eq!((folders, &rows[0].path), (vec!["a", "b", "c"], &root.join("a/b/c")));
+
+        let mut navigation = tree.navigation(&rows[0]).unwrap();
+        assert_eq!(navigation.current(), &root.join("a/b/c"));
+        navigation.first();
+        tree.set_navigation(&navigation);
+        tree.click_select(&root.join("a/b/c"), false, false);
+        assert_eq!(tree.context(true, false), [root.join("a")], "commands act on the compact row's current folder");
+
+        tree.toggle(&root.join("a/b/c"));
+        assert_eq!(names(&tree), [row("c", 1), row("lib", 1)], "a collapsed compact row stays compact");
+        let stored = tree.view_state(0.)["expanded"].to_string();
+        assert!(!stored.contains("/a\"") && !stored.contains("/a/b"), "nor does it store its folders as expanded: {stored}");
+        tree.toggle(&root.join("a/b/c"));
+
+        tree.new_item = Some(NewItem { parent: root.join("a/b"), is_dir: false });
+        let rows = tree.rows();
+        assert_eq!(rows[0].compressed.iter().map(|(_, name)| name.as_str()).collect::<Vec<_>>(), ["a", "b"], "a new item splits the row");
+        tree.new_item = None;
+
+        std::fs::write(root.join("a/b/side.txt"), "").unwrap();
+        assert_eq!(names(&tree)[..3], [row("b", 1), row("c", 2), row("deep.txt", 3)], "a second child ends the chain");
+
+        tree.screen_reader_optimized = true;
+        assert_eq!(names(&tree)[..2], [row("a", 1), row("b", 2)], "a screen reader gets one row per folder");
+        tree.screen_reader_optimized = false;
+        settings.borrow_mut().update_value_derived("explorer.compactFolders", Some(&Value::Bool(false))).unwrap();
+        assert_eq!(names(&tree)[..2], [row("a", 1), row("b", 2)]);
+        std::fs::remove_dir_all(root).unwrap();
+        std::fs::remove_dir_all(user).unwrap();
+    }
+
+    
+    fn a_workspace_shows_its_folders_as_roots() {
+        let root = std::env::temp_dir().join(format!("explorer-roots-test-{}", std::process::id()));
+        let folders: Vec<String> = (1..=6).map(|index| format!("folder{index}")).collect();
+        for folder in &folders {
+            std::fs::create_dir_all(root.join(folder)).unwrap();
+            std::fs::write(root.join(folder).join("a.txt"), "").unwrap();
+        }
+        let configured: Vec<String> = folders.iter().map(|folder| format!(r#"{{ "path": "{folder}" }}"#)).collect();
+        let file = root.join("test.code-workspace");
+        std::fs::write(&file, format!(r#"{{ "folders": [{}, {{ "path": "folder1/../folder1" }}] }}"#, configured.join(", "))).unwrap();
+        let mut tree = FileTree::new(Workspace::from_file(file), default_settings());
+        let rows = names(&tree);
+        let row = |name: &str, depth| (name.to_string(), depth);
+        assert_eq!(rows[..3], [row("folder1", 1), row("a.txt", 2), row("folder2", 1)]);
+        assert_eq!(rows[rows.len() - 2..], [row("a.txt", 2), row("folder6", 1)], "only the first five roots are expanded");
+
+        tree.toggle(&root.join("folder1"));
+        tree.reveal(&root.join("folder1/a.txt"));
+        assert!(tree.rows()[0].expanded, "revealing a file expands its root");
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    
+    fn a_moved_folder_keeps_selection_and_expansion_of_its_items() {
+        let mut tree = FileTree::new(Workspace::folder(PathBuf::from("/w")), default_settings());
+        tree.toggle(Path::new("/w/src"));
+        tree.toggle(Path::new("/w/src/lib"));
+        tree.click_select(Path::new("/w/src/lib/a.ts"), false, false);
+        tree.click_select(Path::new("/w/srcfile"), true, false);
+        tree.move_item(Path::new("/w/src"), Path::new("/w/out/src"));
+        assert_eq!(tree.selected, [PathBuf::from("/w/out/src/lib/a.ts"), PathBuf::from("/w/srcfile")], "a name that only starts with the folder's stays");
+        assert!(tree.expanded.contains(Path::new("/w/out/src")) && tree.expanded.contains(Path::new("/w/out/src/lib")));
+        assert!(!tree.expanded.iter().any(|path| path.starts_with("/w/src")));
+    }
+
+    
+    fn nests_files_under_their_parent_with_file_nesting() {
+        let root = std::env::temp_dir().join(format!("explorer-nesting-test-{}", std::process::id()));
+        std::fs::create_dir_all(root.join("src")).unwrap();
+        for file in ["a.ts", "a.js", "a.js.map", "b.js", "package.json", "Package-Lock.json", ".DS_Store"] {
+            std::fs::write(root.join(file), "").unwrap();
+        }
+        let user = root.with_extension("user");
+        std::fs::create_dir_all(&user).unwrap();
+        let settings = Rc::new(RefCell::new(Settings::load(crate::config_registry::Registry::with_extensions(&[]), user.clone(), None)));
+        let mut tree = FileTree::new(Workspace::folder(root.clone()), settings.clone());
+        assert_eq!(names(&tree).len(), 7, "nesting is off by default");
+
+        settings.borrow_mut().update_value_derived("explorer.fileNesting.enabled", Some(&Value::Bool(true))).unwrap();
+        let rows = tree.rows();
+        let shown: Vec<(&str, usize, bool)> = rows.iter().map(|row| (row.name.as_str(), row.depth, row.has_nests)).collect();
+        assert_eq!(
+            shown,
+            [("src", 1, false), ("a.ts", 1, true), ("a.js", 2, false), ("a.js.map", 2, false), ("b.js", 1, false), ("package.json", 1, true), ("Package-Lock.json", 2, false)],
+            "the default patterns nest a.js and, through it, a.js.map under a.ts; names match without case"
+        );
+        assert!(rows[1].expanded, "explorer.fileNesting.expand defaults to true");
+
+        tree.set_expanded(&root.join("a.ts"), false);
+        assert_eq!(names(&tree).len(), 5);
+        tree.click_select(&root.join("a.ts"), false, false);
+        assert_eq!(tree.context(true, false), [root.join("a.ts"), root.join("a.js"), root.join("a.js.map")], "a collapsed nest brings its files");
+        assert_eq!(tree.context(true, true), [root.join("a.ts")]);
+        assert_eq!(tree.context(false, false), [root.join("a.ts")]);
+
+        settings.borrow_mut().update_value_derived("explorer.fileNesting.expand", Some(&Value::Bool(false))).unwrap();
+        tree.set_expanded(&root.join("a.ts"), true);
+        assert_eq!(names(&tree).len(), 6, "package.json starts collapsed, a.ts is expanded again");
+        std::fs::remove_dir_all(root).unwrap();
+        std::fs::remove_dir_all(user).unwrap();
+    }
+
+    
+    fn hides_files_exclude_and_gitignore_matches_but_not_exceptions() {
+        let root = std::env::temp_dir().join(format!("explorer-filter-test-{}", std::process::id()));
+        for dir in ["build", "out", "src", "node_modules/@types", "node_modules/react"] {
+            std::fs::create_dir_all(root.join(dir)).unwrap();
+        }
+        for file in ["build/keep.txt", "build/other.txt", "out/a.txt", "node_modules/@types/index.d.ts", "a.log", "gulpfile.js", "index.js"] {
+            std::fs::write(root.join(file), "").unwrap();
+        }
+        std::fs::write(root.join(".gitignore"), "build/\nout/\n*.log\n").unwrap();
+        let user = root.with_extension("user");
+        std::fs::create_dir_all(&user).unwrap();
+        let settings = Rc::new(RefCell::new(Settings::load(crate::config_registry::Registry::with_extensions(&[]), user.clone(), None)));
+        let exclude = crate::json_value::parse_strict(r#"{ "node_modules": true, "*.js": true, "!node_modules/@types": true, "!gulpfile.js": true, "!build/keep.txt": true }"#).unwrap();
+        settings.borrow_mut().update_value_derived("files.exclude", Some(&exclude)).unwrap();
+        let mut tree = FileTree::new(Workspace::folder(root.clone()), settings.clone());
+        for folder in ["build", "node_modules", "node_modules/@types"] {
+            tree.expand(&root.join(folder));
+        }
+        let shown = |tree: &FileTree| names(tree).into_iter().map(|(name, _)| name).collect::<Vec<_>>();
+        assert_eq!(shown(&tree), ["build", "keep.txt", "other.txt", "node_modules", "@types", "index.d.ts", "out", "src", ".gitignore", "a.log", "gulpfile.js"]);
+
+        settings.borrow_mut().update_value_derived("explorer.excludeGitIgnore", Some(&Value::Bool(true))).unwrap();
+        assert_eq!(shown(&tree), ["build", "keep.txt", "node_modules", "@types", "index.d.ts", "src", ".gitignore", "gulpfile.js"], "build leads to an exception");
+
+        std::fs::write(root.join("src/.gitignore"), "!*.log\n").unwrap();
+        std::fs::write(root.join("src/b.log"), "").unwrap();
+        tree.expand(&root.join("src"));
+        assert_eq!(shown(&tree)[5..], ["src", ".gitignore", "b.log", ".gitignore", "gulpfile.js"], "a nested negation overrides the root's *.log");
+        std::fs::remove_dir_all(root).unwrap();
+        std::fs::remove_dir_all(user).unwrap();
+    }
+
+    
+    fn nested_gitignore_follows_edits_and_deletes_of_its_parents() {
+        let root = std::env::temp_dir().join(format!("explorer-gitignore-edit-test-{}", std::process::id()));
+        std::fs::create_dir_all(root.join("Node_Modules")).unwrap();
+        std::fs::write(root.join("Node_Modules/.gitignore"), "").unwrap();
+        std::fs::write(root.join("Node_Modules/test.txt"), "").unwrap();
+        let user = root.with_extension("user");
+        std::fs::create_dir_all(&user).unwrap();
+        let settings = Rc::new(RefCell::new(Settings::load(crate::config_registry::Registry::with_extensions(&[]), user.clone(), None)));
+        settings.borrow_mut().update_value_derived("explorer.excludeGitIgnore", Some(&Value::Bool(true))).unwrap();
+        let mut tree = FileTree::new(Workspace::folder(root.clone()), settings);
+        tree.expand(&root.join("Node_Modules"));
+        let shows_test = |tree: &FileTree| names(tree).iter().any(|(name, _)| name == "test.txt");
+        assert!(shows_test(&tree));
+
+        std::fs::write(root.join(".gitignore"), "test.txt").unwrap();
+        let after_root_added = shows_test(&tree);
+        std::fs::remove_file(root.join(".gitignore")).unwrap();
+        let after_root_deleted = shows_test(&tree);
+        std::fs::write(root.join("Node_Modules/.gitignore"), "test.txt").unwrap();
+        let after_nested_saved = shows_test(&tree);
+        std::fs::write(root.join("Node_Modules/.gitignore"), "\nnode_modules").unwrap();
+        assert_eq!([after_root_added, after_root_deleted, after_nested_saved, shows_test(&tree)], [false, true, false, true]);
+        std::fs::remove_dir_all(root).unwrap();
+        std::fs::remove_dir_all(user).unwrap();
+    }
+
+    
+    fn matches_exclude_patterns_and_exceptions_using_the_disk_casing() {
+        let root = std::env::temp_dir().join(format!("explorer-filter-case-test-{}", std::process::id()));
+        for dir in ["foo", "Folder", "Favorite", "other"] {
+            std::fs::create_dir_all(root.join(dir)).unwrap();
+        }
+        let user = root.with_extension("user");
+        std::fs::create_dir_all(&user).unwrap();
+        let settings = Rc::new(RefCell::new(Settings::load(crate::config_registry::Registry::with_extensions(&[]), user.clone(), None)));
+        settings.borrow_mut().update_value_derived("files.exclude", Some(&crate::json_value::parse_strict(r#"{ "F*": true, "!FAVORITE": true }"#).unwrap())).unwrap();
+        let tree = FileTree::new(Workspace::folder(root.clone()), settings);
+        let shown: Vec<String> = names(&tree).into_iter().map(|(name, _)| name).collect();
+        let expected = if true { ["foo", "other"] } else { ["Favorite", "other"] };
+        assert_eq!(shown, expected);
+        std::fs::remove_dir_all(root).unwrap();
+        std::fs::remove_dir_all(user).unwrap();
+    }
+    
+    fn restores_the_stored_view_state() {
+        let root = std::env::temp_dir().join(format!("explorer-view-state-test-{}", std::process::id()));
+        std::fs::create_dir_all(root.join("src/lib")).unwrap();
+        std::fs::write(root.join("src/lib/a b.ts"), "").unwrap();
+        let mut tree = FileTree::new(Workspace::folder(root.clone()), default_settings());
+        tree.reveal(&root.join("src/lib/a b.ts"));
+        let state = tree.view_state(44.);
+        let root_uri = uri_string("file", &root);
+        assert_eq!(state["focus"], Value::from(vec![format!("{root_uri}::{root_uri}/src/lib/a%20b.ts")]), "ids as explorerModel.ts getId");
+        assert_eq!(state["scrollTop"], Value::from(44.0));
+
+        let mut reopened = FileTree::new(Workspace::folder(root.clone()), default_settings());
+        assert_eq!(reopened.restore_view_state(&state), 44.);
+        assert_eq!(names(&reopened), names(&tree));
+        assert_eq!(reopened.selected, [root.join("src/lib/a b.ts")]);
+        assert_eq!(reopened.context(false, false), [root.join("src/lib/a b.ts")]);
+
+        std::fs::remove_dir_all(root.join("src/lib")).unwrap();
+        let mut reopened = FileTree::new(Workspace::folder(root.clone()), default_settings());
+        reopened.restore_view_state(&state);
+        assert!(reopened.focused.is_none() && reopened.selected.is_empty(), "items no longer shown are dropped");
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    
+    fn lists_folders_first_and_expands_on_toggle() {
+        let root = std::env::temp_dir().join(format!("explorer-test-{}", std::process::id()));
+        for dir in ["src", "Docs", ".git"] {
+            std::fs::create_dir_all(root.join(dir)).unwrap();
+        }
+        for file in ["README.md", "notes.txt", "src/main.ts", ".DS_Store"] {
+            std::fs::write(root.join(file), "").unwrap();
+        }
+        let mut tree = FileTree::new(Workspace::folder(root.clone()), default_settings());
+        let row = |name: &str, depth| (name.to_string(), depth);
+        assert_eq!(names(&tree), [row("Docs", 1), row("src", 1), row("notes.txt", 1), row("README.md", 1)]);
+
+        tree.toggle(&root.join("src"));
+        assert_eq!(names(&tree), [row("Docs", 1), row("src", 1), row("main.ts", 2), row("notes.txt", 1), row("README.md", 1)]);
+        assert!(tree.rows()[1].expanded);
+
+        tree.new_item = Some(NewItem { parent: root.join("src"), is_dir: false });
+        let new_row = tree.rows().into_iter().position(|row| row.is_new);
+        assert_eq!(new_row, Some(2), "a new file goes first among the files");
+        tree.new_item = Some(NewItem { parent: root.clone(), is_dir: true });
+        assert_eq!(names(&tree)[0], row("", 1), "a new folder goes first among the folders");
+        tree.new_item = None;
+
+        tree.toggle(&root.join("src"));
+        assert_eq!(names(&tree).len(), 4);
+
+        tree.reveal(&root.join("src/main.ts"));
+        assert_eq!(names(&tree).len(), 5);
+        assert_eq!(tree.selected, [root.join("src/main.ts")]);
+
+        tree.click_select(&root.join("Docs"), false, true);
+        assert_eq!(tree.selected.len(), 3, "Shift selects from the anchor");
+        tree.click_select(&root.join("src"), true, false);
+        assert_eq!(tree.selected, [root.join("Docs"), root.join("src/main.ts")], "Cmd toggles a row");
+        assert_eq!(tree.context(true, false), [root.join("Docs"), root.join("src/main.ts")], "a multi-selection wins over the focused row");
+        tree.click_select(&root.join("Docs"), true, false);
+        tree.click_select(&root.join("Docs"), true, false);
+        assert_eq!(tree.context(true, false), [root.join("src/main.ts"), root.join("Docs")]);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+pub fn run(){get_context_matches_upstream();compressed_navigation_moves_within_its_folders();rows_to_a_path_list_only_the_rows_on_its_way();compacts_single_child_folders_into_one_row();a_workspace_shows_its_folders_as_roots();a_moved_folder_keeps_selection_and_expansion_of_its_items();nests_files_under_their_parent_with_file_nesting();hides_files_exclude_and_gitignore_matches_but_not_exceptions();nested_gitignore_follows_edits_and_deletes_of_its_parents();matches_exclude_patterns_and_exceptions_using_the_disk_casing();restores_the_stored_view_state();lists_folders_first_and_expands_on_toggle();}

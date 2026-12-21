@@ -1,0 +1,75 @@
+//! UNC host allowlist checks from files/src/unc.rs. The allowlist is an argument; nothing reads the process environment.
+
+pub struct UncAccess {
+    pub restricted: bool,
+    pub allowlist: Vec<String>,
+}
+
+impl UncAccess {
+    pub fn new(restricted: bool, hosts: &[&str]) -> UncAccess {
+        UncAccess { restricted, allowlist: hosts.iter().map(|host| host.to_lowercase()).collect() }
+    }
+
+    pub fn add_host(&mut self, host: &str) {
+        let host = host.to_lowercase();
+        if !self.allowlist.iter().any(|allowed| allowed == &host) {
+            self.allowlist.push(host);
+        }
+    }
+
+    pub fn add_hosts_from_value(&mut self, hosts: &crate::json_value::Value) {
+        let Some(items) = hosts.as_array() else { return };
+        for host in items {
+            if let Some(host) = host.as_str() {
+                self.add_host(host);
+            }
+        }
+    }
+
+    pub fn check(&self, path: &str) -> Result<(), String> {
+        if !self.restricted {
+            return Ok(());
+        }
+        match unc_access_error(path, &self.allowlist) {
+            Some(message) => Err(message),
+            None => Ok(()),
+        }
+    }
+}
+
+pub fn unc_host(path: &str) -> Option<&str> {
+    for root in [r"\\.\UNC\", r"\\?\UNC\", "\\\\"] {
+        let Some(rest) = path.strip_prefix(root) else { continue };
+        let Some(end) = rest.find('\\') else { continue };
+        if end > 0 {
+            return Some(&rest[..end]);
+        }
+    }
+    None
+}
+
+pub fn unc_env(disabled: bool, allowlist: &[String]) -> (String, String) {
+    match disabled {
+        true => ("NODE_DISABLE_UNC_ACCESS_CHECKS".to_owned(), "1".to_owned()),
+        false => ("NODE_UNC_HOST_ALLOWLIST".to_owned(), allowlist.join("\\")),
+    }
+}
+
+pub fn is_path_allowed_by_unc_host_allowlist(path: &str, allowed_hosts: &[String]) -> bool {
+    if let Some(host) = unc_host(path) {
+        return allowed_hosts.iter().any(|allowed| allowed.to_lowercase() == host.to_lowercase());
+    }
+    !(path.starts_with(['\\', '/']) && path[1..].starts_with(['\\', '/']))
+}
+
+pub fn unc_access_error(path: &str, allowed_hosts: &[String]) -> Option<String> {
+    let path = path.replace('/', "\\");
+    if is_path_allowed_by_unc_host_allowlist(&path, allowed_hosts) {
+        return None;
+    }
+    Some(format!("UNC host '{}' access is not allowed", unc_host(&path).unwrap_or_default()))
+}
+
+pub fn provider_message(error: &str) -> String {
+    format!("{error}. Please update the 'security.allowedUNCHosts' setting if you want to allow this host.")
+}

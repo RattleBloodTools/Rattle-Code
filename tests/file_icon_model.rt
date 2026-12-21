@@ -1,0 +1,8 @@
+use super::*;
+pub fn run(){
+ let doc=crate::json_value::parse_strict(r##"{"file":"default","folder":"folder","folderExpanded":"open","languageIds":{"json":"json"},"fileExtensions":{"ts":"typescript","spec.ts":"spec"},"fileNames":{"tsconfig.json":"config","readme.md":"info","src/index.ts":"index"},"light":{"fileNames":{"readme.md":"light"}},"iconDefinitions":{"default":{"fontCharacter":"\\E023","fontColor":"#d4d7d6"},"folder":{"iconPath":"folder.svg"},"open":{"iconPath":"open.svg"},"json":{},"typescript":{},"spec":{},"config":{},"info":{},"index":{},"light":{}}}"##).unwrap();
+ let theme=FileIconTheme::from_document("fixture",&doc,Path::new("/icons")).unwrap();
+ for(path,lang,kind,id)in [("notes.txt","plaintext",ThemeKind::Dark,"default"),("main.ts","typescript",ThemeKind::Dark,"typescript"),("main.spec.ts","typescript",ThemeKind::Dark,"spec"),("tsconfig.json","jsonc",ThemeKind::Dark,"config"),("a.json","jsonc",ThemeKind::Dark,"json"),("readme.md","markdown",ThemeKind::Light,"light"),("src/index.ts","typescript",ThemeKind::Dark,"index")]{assert_eq!(theme.definition_id(path,lang,kind),Some(id));}
+ assert_eq!(theme.definitions["default"].character,Some('\u{e023}'));assert!(theme.has_folder_icons());
+ let folder=FolderIcon{path:Path::new("/src"),is_root:false,expanded:true};assert_eq!(theme.folder_icon(folder,ThemeKind::Dark).unwrap().image,Some(PathBuf::from("/icons/open.svg")));
+}

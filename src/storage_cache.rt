@@ -1,0 +1,120 @@
+//! In-memory storage cache and pending-write map in front of a database that is not opened here.
+use std::collections::BTreeMap;
+
+pub struct Storage {
+    items: BTreeMap<String, String>,
+    path: Option<String>,
+    connected: bool,
+    in_memory_fallback: bool,
+    opened_busy: bool,
+    erroneous: bool,
+    writes_fail: bool,
+    pending_writes: BTreeMap<String, Option<String>>,
+}
+
+impl Storage {
+    pub fn in_memory() -> Self {
+        Storage { items: BTreeMap::new(), path: None, connected: false, in_memory_fallback: false, opened_busy: false, erroneous: false, writes_fail: false, pending_writes: BTreeMap::new() }
+    }
+
+    pub fn open(path: &str) -> Self {
+        let mut storage = Self::in_memory();
+        storage.path = Some(path.to_owned());
+        storage.connected = true;
+        storage
+    }
+
+    pub fn path(&self) -> Option<&str> { self.path.as_deref() }
+
+    pub fn get(&self, key: &str) -> Option<&str> { self.items.get(key).map(String::as_str) }
+
+    pub fn items(&self) -> Vec<(&str, &str)> { self.items.iter().map(|(key, value)| (key.as_str(), value.as_str())).collect() }
+
+    pub fn items_with_prefix<'a>(&'a self, prefix: &'a str) -> Vec<(&'a str, &'a str)> {
+        self.items.iter().skip_while(|(key, _)| key.as_str() < prefix).take_while(|(key, _)| key.starts_with(prefix)).map(|(key, value)| (key.as_str(), value.as_str())).collect()
+    }
+
+    pub fn pending_len(&self) -> usize { self.pending_writes.len() }
+
+    pub fn is_erroneous(&self) -> bool { self.erroneous }
+
+    pub fn set(&mut self, key: &str, value: String) {
+        if self.items.get(key) == Some(&value) { return; }
+        self.items.insert(key.to_owned(), value);
+        if self.in_memory_fallback {
+            if self.opened_busy { self.pending_writes.insert(key.to_owned(), Some(self.items[key].clone())); }
+            return;
+        }
+        if !self.connected || self.erroneous { return; }
+        if self.writes_fail {
+            self.pending_writes.insert(key.to_owned(), Some(self.items[key].clone()));
+            return;
+        }
+        self.pending_writes.remove(key);
+    }
+
+    pub fn delete(&mut self, key: &str) {
+        if self.items.remove(key).is_none() && !self.opened_busy { return; }
+        if self.in_memory_fallback {
+            if self.opened_busy { self.pending_writes.insert(key.to_owned(), None); }
+            return;
+        }
+        if !self.connected || self.erroneous { return; }
+        if self.writes_fail {
+            self.pending_writes.insert(key.to_owned(), None);
+            return;
+        }
+        self.pending_writes.remove(key);
+    }
+
+    pub fn take_written(&mut self, key: &str, value: String) {
+        self.items.insert(key.to_owned(), value);
+        self.pending_writes.remove(key);
+    }
+
+    pub fn refresh(&mut self, stored: Vec<(String, String)>) {
+        if !self.connected || self.in_memory_fallback || self.erroneous { return; }
+        let mut items: BTreeMap<String, String> = stored.into_iter().collect();
+        for (key, value) in &self.pending_writes {
+            match value { Some(value) => { items.insert(key.clone(), value.clone()); } None => { items.remove(key); } }
+        }
+        self.items = items;
+    }
+
+    pub fn replay_pending_into_cache(&mut self) {
+        let pending = std::mem::take(&mut self.pending_writes);
+        for (key, value) in pending {
+            match value { Some(value) => { self.items.insert(key, value); } None => { self.items.remove(&key); } }
+        }
+    }
+
+    pub fn mark_busy_open(&mut self) {
+        self.in_memory_fallback = true;
+        self.opened_busy = true;
+        self.connected = false;
+    }
+
+    pub fn mark_write_failure(&mut self) { self.writes_fail = true; }
+
+    pub fn mark_erroneous(&mut self) {
+        self.erroneous = true;
+        self.connected = false;
+        self.writes_fail = false;
+    }
+
+    pub fn check_integrity(&self, _full: bool) -> String {
+        if self.erroneous { "error".to_owned() } else { "ok".to_owned() }
+    }
+
+    pub fn close(&mut self) -> bool {
+        if self.erroneous { return false; }
+        if self.opened_busy && !self.pending_writes.is_empty() {
+            self.connected = true;
+            self.in_memory_fallback = false;
+            self.opened_busy = false;
+        }
+        if !self.connected { return false; }
+        self.pending_writes.clear();
+        true
+    }
+}

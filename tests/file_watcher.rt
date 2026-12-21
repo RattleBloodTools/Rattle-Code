@@ -1,0 +1,40 @@
+use super::*;
+fn change(path:&str,kind:ChangeType)->Change{Change{path:PathBuf::from(path),kind}}
+fn coalescing(){
+    use ChangeType::*;
+    assert_eq!(coalesce([change("/a/b.txt",Added),change("/a/b.txt",Deleted),change("/a/c.txt",Deleted),change("/a/c.txt",Added)],true),[change("/a/c.txt",Updated)]);
+    assert_eq!(coalesce([change("/a/d.txt",Added),change("/a/d.txt",Updated)],true),[change("/a/d.txt",Added)]);
+    assert_eq!(coalesce([change("/a/f/g.txt",Deleted),change("/a/f",Deleted),change("/a/x.txt",Updated)],true),[change("/a/f",Deleted),change("/a/x.txt",Updated)]);
+    assert_eq!(coalesce([change("/a/B.txt",Deleted),change("/a/b.txt",Added)],true),[change("/a/B.txt",Deleted),change("/a/b.txt",Added)]);
+    assert_eq!(coalesce([change("/a/B.txt",Added),change("/a/b.txt",Updated)],false).len(),2);
+}
+fn decode(){
+    let mut bytes=Vec::new();bytes.extend(2u32.to_le_bytes());bytes.extend(IN_CREATE.to_le_bytes());bytes.extend(7u32.to_le_bytes());bytes.extend(4u32.to_le_bytes());bytes.extend([b'a',0,0,0]);
+    assert_eq!(events(&bytes).unwrap(),[Event{wd:2,mask:IN_CREATE,cookie:7,name:b"a"}]);
+    for n in 1..bytes.len(){assert_eq!(events(&bytes[..n]),Err(WatchError::InvalidRecord));}
+    bytes[17]=b'b';assert_eq!(events(&bytes).unwrap()[0].name,b"ab");bytes[19]=1;assert_eq!(events(&bytes),Err(WatchError::InvalidRecord));
+}
+fn collect(w:&mut Watcher)->Vec<WatchBatch>{
+    let mut out=Vec::new();let started=Instant::now();
+    while started.elapsed()<Duration::from_millis(50){out.extend(w.poll(8,true));std::thread::sleep(Duration::from_millis(2));}out
+}
+fn has(batches:&[WatchBatch],id:u64,path:&Path,kind:ChangeType)->bool{batches.iter().any(|b|b.id==id&&b.changes.iter().any(|c|c.path==path&&c.kind==kind))}
+fn live(){
+    let dir=std::env::temp_dir().join(format!("rattle-watch-{}",std::process::id()));let _=std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(dir.join("sub")).unwrap();std::fs::create_dir_all(dir.join("ignored")).unwrap();
+    let file=dir.join("sub/a.txt");let ignored=dir.join("ignored/no.txt");let mut w=Watcher::new();
+    assert_eq!(w.watch(1,&dir,true,&["ignored/**".to_owned()]).unwrap(),WatchState::Registered);
+    std::fs::write(&file,"hello").unwrap();std::fs::write(&ignored,"no").unwrap();let b=collect(&mut w);
+    assert!(has(&b,1,&file,ChangeType::Added));assert!(!b.iter().any(|b|b.changes.iter().any(|c|c.path==ignored)));
+    assert!(w.covers_file(&file));assert!(!w.covers_file(&ignored));
+    assert_eq!(w.watch(2,&file,false,&[]).unwrap(),WatchState::Registered);
+    std::fs::write(&file,"new").unwrap();let b=collect(&mut w);assert!(has(&b,1,&file,ChangeType::Updated));assert!(has(&b,2,&file,ChangeType::Updated));
+    let moved=dir.join("sub/b.txt");std::fs::rename(&file,&moved).unwrap();let b=collect(&mut w);assert!(has(&b,1,&file,ChangeType::Deleted));assert!(has(&b,1,&moved,ChangeType::Added));assert!(has(&b,2,&file,ChangeType::Deleted));
+    let fresh=dir.join("fresh");std::fs::create_dir(&fresh).unwrap();let b=collect(&mut w);assert!(b.iter().any(|b|b.id==1&&b.rescan_required));
+    let child=fresh.join("child");std::fs::write(&child,"x").unwrap();let b=collect(&mut w);assert!(has(&b,1,&child,ChangeType::Added));
+    assert!(w.unwatch(1));assert!(!w.unwatch(1));assert_eq!(w.roots(),[file.clone()]);
+    let absent=dir.join("absent");assert_eq!(w.watch(3,&absent,true,&[]).unwrap(),WatchState::Suspended);
+    std::fs::create_dir(&absent).unwrap();w.restart(3).unwrap();assert_eq!(w.info(3).unwrap().state,WatchState::Registered);
+    assert!(w.poll(8,true).iter().any(|b|b.id==3&&b.rescan_required));drop(w);std::fs::remove_dir_all(dir).unwrap();
+}
+pub fn run(){coalescing();decode();live();}
