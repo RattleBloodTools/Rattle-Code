@@ -1,0 +1,19 @@
+use super::*;
+
+fn npm() -> TaskDefinition {
+    let contributes = crate::json_value::Value::Object(vec![("taskDefinitions".to_owned(), crate::json_value::Value::Array(vec![crate::json_value::Value::Object(vec![("type".to_owned(), crate::json_value::Value::from(("npm").clone())), ("required".to_owned(), crate::json_value::Value::Array(vec![crate::json_value::Value::from(("script").clone())])), ("properties".to_owned(), crate::json_value::Value::Object(vec![("script".to_owned(), crate::json_value::Value::Object(vec![("type".to_owned(), crate::json_value::Value::from(("string").clone()))].into_iter().collect())), ("path".to_owned(), crate::json_value::Value::Object(vec![("type".to_owned(), crate::json_value::Value::from(("string").clone()))].into_iter().collect()))].into_iter().collect()))].into_iter().collect())]))].into_iter().collect());
+    definitions(&[("vscode.npm", &contributes)]).remove(0)
+}
+
+fn identifiers_keep_declared_properties_and_sort_the_key() {
+    let identifier = create_task_identifier(&crate::json_value::Value::Object(vec![("type".to_owned(), crate::json_value::Value::from(("npm").clone())), ("script".to_owned(), crate::json_value::Value::from(("build, all").clone())), ("label".to_owned(), crate::json_value::Value::from(("x").clone()))].into_iter().collect()), Some(&npm())).unwrap();
+    assert_eq!(identifier, crate::json_value::Value::Object(vec![("_key".to_owned(), crate::json_value::Value::from(("script,build,, all,type,npm,").clone())), ("type".to_owned(), crate::json_value::Value::from(("npm").clone())), ("script".to_owned(), crate::json_value::Value::from(("build, all").clone()))].into_iter().collect()));
+    let defaulted = create_task_identifier(&crate::json_value::Value::Object(vec![("type".to_owned(), crate::json_value::Value::from(("npm").clone()))].into_iter().collect()), Some(&npm())).unwrap();
+    assert_eq!(defaulted["script"], "");
+    let undeclared = create_task_identifier(&crate::json_value::Value::Object(vec![("type".to_owned(), crate::json_value::Value::from(("custom").clone())), ("flavor".to_owned(), crate::json_value::Value::Object(vec![("b".to_owned(), crate::json_value::Value::from((1).clone())), ("a".to_owned(), crate::json_value::Value::Array(vec![crate::json_value::Value::from((true).clone())]))].into_iter().collect()))].into_iter().collect()), None).unwrap();
+    assert_eq!(undeclared["_key"], "flavor,a,0,true,,b,1,,type,custom,");
+}
+
+pub fn run() {
+    identifiers_keep_declared_properties_and_sort_the_key();
+}

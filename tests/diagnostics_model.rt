@@ -1,0 +1,17 @@
+use super::*;
+use crate::json_value::parse_strict;
+pub fn run(){
+ let root=std::env::temp_dir().join(format!("rattle-diagnostics-{}",crate::debug_model::generate_uuid()));
+ std::fs::create_dir_all(root.join(".vscode")).unwrap();std::fs::create_dir_all(root.join("node_modules")).unwrap();
+ std::fs::create_dir_all(root.join(".github/workflows")).unwrap();
+ for name in ["a.rs","b.rs","package.json","AGENTS.md","node_modules/ignored.rs",".github/workflows/build.yml"] {std::fs::write(root.join(name),b"").unwrap();}
+ std::fs::write(root.join(".vscode/launch.json"),br#"{"configurations":[{"type":"node"},{"type":"node"},{"type":"cpp"}]}"#).unwrap();
+ let stats=collect_workspace_stats(&root);assert_eq!(stats.file_count,6);assert!(stats.file_types.contains(&("rs".to_string(),2)));assert!(stats.config_files.contains(&("github-actions".to_string(),1)));assert_eq!(stats.launch_config_files[0],("node".to_string(),2));
+ let info=MainDiagnostics{main_pid:9,windows:vec![WindowDiagnostics{id:1,pid:9,title:"test".to_string(),folders:vec![DiagnosticsFolder::Local(root.clone()),DiagnosticsFolder::Other("remote://host".to_string())]}],..Default::default()};
+ let machine=machine();assert_eq!(machine.os_type,"Linux");assert!(machine.total_memory>0.);
+ let process=crate::process_tree::process_tree("9 1 12.5 1.0 rattle-code",9,1000.).unwrap();
+ let product=parse_strict(r#"{"nameShort":"Rattle Code","version":"0.0","applicationName":"rattle-code"}"#).unwrap();
+ let report=format_diagnostics(&info,&machine,Some(&process),&collect_workspace_stats,&product);
+ assert!(report.contains("Rattle Code 0.0"));assert!(report.contains("Workspace stats not available"));assert!(report.contains("6 files"));assert!(report.contains("node(2)"));
+ std::fs::remove_dir_all(root).unwrap();
+}
