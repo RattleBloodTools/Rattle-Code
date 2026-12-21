@@ -1,0 +1,41 @@
+
+    use super::*;
+
+    /// windowsShellHelper.ts `NODE_AGENT_CLI_PATTERNS`: the package folder in node's command line, either separator.
+    
+    fn a_node_agent_cli_is_named_by_its_package_folder() {
+        assert_eq!(node_agent_cli(r#""C:\Program Files\nodejs\node.exe" C:\Users\a\AppData\Roaming\npm\node_modules\@anthropic-ai\claude-code\cli.js"#), Some("claude.exe"));
+        assert_eq!(node_agent_cli("node /usr/lib/node_modules/@google/gemini-cli/dist/index.js"), Some("gemini.exe"));
+        assert_eq!(node_agent_cli(r"node C:\work\server.js"), None);
+    }
+
+    
+    fn the_tree_keeps_the_descendants_of_the_root_sorted_by_pid() {
+        let stdout = "  1     0   0.0  0.1 /sbin/launchd\n 100     1  12.5  1.0 /Applications/RSCode.app/Contents/MacOS/rscode\n 300   100   3.0  0.5 bun out-exthost/bootstrap-exthost.js --type=extensionHost\n 200   100   0.0  0.2 /bin/zsh -l\n 400   300   0.0  0.1 node /x/server.js\n 500     1   0.0  0.1 /usr/bin/other\n";
+        let root = process_tree(stdout, 100, 1000.).unwrap();
+        assert_eq!((root.pid, root.load, root.mem), (100, 12.5, 10.));
+        let children: Vec<(u32, &str)> = root.children.iter().map(|child| (child.pid, child.name.as_str())).collect();
+        assert_eq!(children, [(200, "/bin/zsh -l"), (300, "extension-host")]);
+        assert_eq!(root.children[1].children[0].name, "node /x/server.js");
+        assert!(process_tree(stdout, 9, 1000.).is_none());
+    }
+
+
+
+    
+    fn unc_prefixes_leave_the_command_line() {
+        assert_eq!(clean_unc_prefix(r"\\?\C:\app\rscode.exe --x"), r"C:\app\rscode.exe --x");
+        assert_eq!(clean_unc_prefix(r#""\??\C:\a b\x.exe" --y"#), r#""C:\a b\x.exe" --y"#);
+        assert_eq!(clean_unc_prefix(r"C:\x.exe"), r"C:\x.exe");
+    }
+
+    
+    fn names_follow_find_name() {
+        assert_eq!(find_name("Code Helper --type=renderer --foo"), "window");
+        assert_eq!(find_name("Code Helper --type=utility --utility-sub-type=network.mojom.NetworkService"), "utility-network-service");
+        assert_eq!(find_name("Code Helper --type=gpu-process"), "gpu-process");
+        assert_eq!(find_name("electron out/cli.js --x watcher.js"), "electron-nodejs (cli.js watcher.js)");
+        assert_eq!(find_name("node server.js"), "node server.js");
+    }
+
+pub fn run(){a_node_agent_cli_is_named_by_its_package_folder();the_tree_keeps_the_descendants_of_the_root_sorted_by_pid();unc_prefixes_leave_the_command_line();names_follow_find_name();}

@@ -1,0 +1,94 @@
+//! base/node/ps.ts `listProcesses` on macOS: `ps -ax -o pid=,ppid=,pcpu=,pmem=,command=` turned into the process
+//! tree under a root pid, each process named as `findName` names it. The process explorer (processExplorerControl.ts)
+//! draws this tree.
+
+
+/// `ProcessItem`: CPU load in percent, memory in bytes.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ProcessItem {
+    pub name: String,
+    pub cmd: String,
+    pub pid: u32,
+    pub ppid: u32,
+    pub load: f64,
+    pub mem: f64,
+    pub children: Vec<ProcessItem>,
+}
+
+/// `parsePsOutput` with `addToTree`: a process joins the tree when it is the root or its parent already joined, as
+/// ps lists parents before children; children are sorted by pid.
+pub fn process_tree(stdout: &str, root_pid: u32, total_memory: f64) -> Option<ProcessItem> {
+    let mut items: Vec<ProcessItem> = Vec::new();
+    for line in stdout.lines() {
+        let mut fields = line.split_whitespace();
+        let (Some(pid), Some(ppid), Some(load), Some(mem)) = (fields.next(), fields.next(), fields.next(), fields.next()) else { continue };
+        let (Ok(pid), Ok(ppid), Ok(load), Ok(mem)) = (pid.parse::<u32>(), ppid.parse::<u32>(), load.parse::<f64>(), mem.parse::<f64>()) else { continue };
+        let cmd = fields.collect::<Vec<_>>().join(" ");
+        if cmd.is_empty() || items.iter().any(|item| item.pid == pid) || pid != root_pid && !items.iter().any(|item| item.pid == ppid) {
+            continue;
+        }
+        items.push(ProcessItem { name: find_name(&cmd), cmd, pid, ppid, load, mem: total_memory * (mem / 100.), children: Vec::new() });
+    }
+    let root = items.iter().position(|item| item.pid == root_pid)?;
+    let root = items.swap_remove(root);
+    Some(attach_children(root, &mut items))
+}
+
+fn attach_children(mut parent: ProcessItem, rest: &mut Vec<ProcessItem>) -> ProcessItem {
+    let mut children = Vec::new();
+    let mut index = 0;
+    while index < rest.len() {
+        if rest[index].ppid == parent.pid {
+            children.push(rest.remove(index));
+        } else {
+            index += 1;
+        }
+    }
+    children.sort_by_key(|child| child.pid);
+    parent.children = children.into_iter().map(|child| attach_children(child, rest)).collect();
+    parent
+}
+
+/// ps.ts `findName`: the Electron `--type=` of a process, the `.js` files of a non-node command, else the command.
+pub fn find_name(cmd: &str) -> String {
+    if cmd.contains("--crashes-directory") {
+        return "electron-crash-reporter".into();
+    }
+    if let Some(kind) = cmd.split_whitespace().find_map(|arg| arg.strip_prefix("--type=")).map(|kind| kind.split(|char: char| !(char.is_ascii_alphabetic() || char == '-')).next().unwrap_or_default()).filter(|kind| !kind.is_empty()) {
+        return match kind {
+            "renderer" => "window".into(),
+            "utility" if cmd.to_lowercase().contains("--utility-sub-type=network") => "utility-network-service".into(),
+            "utility" => "utility-process".into(),
+            "extensionHost" => "extension-host".into(),
+            kind => kind.into(),
+        };
+    }
+    if !cmd.contains("node ") && !cmd.contains("node.exe") {
+        // JS_FILENAME_PATTERN: /[a-zA-Z-]+\.js\b/g
+        let scripts: Vec<&str> = cmd.split(|char: char| !(char.is_ascii_alphabetic() || char == '-' || char == '.')).filter(|word| word.len() > 3 && word.ends_with(".js") && word[..word.len() - 3].chars().all(|char| char.is_ascii_alphabetic() || char == '-')).collect();
+        if !scripts.is_empty() {
+            return format!("electron-nodejs ({})", scripts.join(" "));
+        }
+    }
+    cmd.into()
+}
+
+/// ps.ts `cleanUNCPrefix`.
+pub fn clean_unc_prefix(value: &str) -> String {
+    for prefix in [r"\\?\", r"\??\"] {
+        if let Some(rest) = value.strip_prefix(prefix) {
+            return rest.to_owned();
+        }
+        if let Some(rest) = value.strip_prefix('"').and_then(|value| value.strip_prefix(prefix)) {
+            return format!("\"{rest}");
+        }
+    }
+    value.to_owned()
+}
+
+/// `NODE_AGENT_CLI_PATTERNS`: an npm-installed agent CLI is a `node.exe` whose command line holds its package folder.
+pub fn node_agent_cli(command_line: &str) -> Option<&'static str> {
+    let command_line = command_line.to_lowercase().replace('/', "\\");
+    let agents = [("\\claude-code\\", "claude.exe"), ("\\codex\\", "codex.exe"), ("\\command-code\\", "commandcode.exe"), ("\\copilot\\", "copilot.exe"), ("\\gemini-cli\\", "gemini.exe")];
+    agents.into_iter().find(|(folder, _)| command_line.contains(folder)).map(|(_, executable)| executable)
+}

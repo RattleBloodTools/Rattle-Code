@@ -1,0 +1,43 @@
+
+    use super::*;
+
+    
+    fn dap_completion_ranges() {
+        // Replaces the full range even when it extends past the cursor.
+        assert_eq!(completion_range("foo.barxyz", 8, Some(4), Some(6)), Some(4..10));
+        // Honors a start offset of zero.
+        assert_eq!(completion_range("foobar", 3, Some(0), Some(6)), Some(0..6));
+        // Interprets start as an offset into the full input.
+        assert_eq!(completion_range("foo\nbarxyz", 7, Some(4), Some(6)), Some(4..10));
+        // Rejects ranges starting or ending on another line.
+        assert_eq!(completion_range("foo\nbar", 6, Some(0), Some(3)), None);
+        assert_eq!(completion_range("foo\nbar", 2, Some(0), Some(5)), None);
+        // Rejects ranges starting after the cursor.
+        assert_eq!(completion_range("foobar", 2, Some(4), Some(2)), None);
+        // Extends a range that ends before the cursor up to the cursor.
+        assert_eq!(completion_range("obj.ba", 6, Some(3), Some(1)), Some(3..6));
+        assert_eq!(completion_range("obj.ba", 6, Some(3), None), Some(3..6));
+        // Without start, replaces the chars before the cursor and clamps to the line start.
+        assert_eq!(completion_range("foo.bar", 7, None, Some(3)), Some(4..7));
+        assert_eq!(completion_range("foo.bar", 7, None, Some(20)), Some(0..7));
+        assert_eq!(completion_range("foo.bar", 7, None, None), Some(7..7));
+        // UTF-16 units: the emoji is two of them, one char.
+        assert_eq!(completion_range("\u{1F600}.ab", 4, Some(3), Some(2)), Some(2..4));
+    }
+
+    
+    fn history_completions() {
+        // Inserts the whole entry on the first line.
+        assert_eq!(history_completion("pr", 2, "print(0)\nprint(1)"), Some(("print(0)\nprint(1)".into(), 0..2)));
+        // Only inserts the continuation of preceding lines.
+        assert_eq!(history_completion("if True:\n    pr", 15, "if True:\n    print(0)"), Some(("    print(0)".into(), 9..15)));
+        // Rejects entries that do not continue preceding lines.
+        assert_eq!(history_completion("if True:\n    pr", 15, "if False:\n    print(0)"), None);
+        // Normalizes CRLF history entries when matching and inserting.
+        assert_eq!(history_completion("if True:\r\n    pr", 16, "if True:\r\n    print(0)\r\nprint(1)"), Some(("    print(0)\nprint(1)".into(), 10..16)));
+    }
+
+pub fn run() {
+    dap_completion_ranges();
+    history_completions();
+}

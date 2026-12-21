@@ -1,0 +1,101 @@
+// Adapted from RSCode: native/crates/app/src/terminal/mouse.rs
+//! Mouse reports to the process (xterm.js CoreMouseService with its DEFAULT and SGR encodings): the buttons,
+//! wheel and motion a program asked for with DECSET 1000, 1002, 1003 and 1006.
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct TermMode(u16);
+
+impl TermMode {
+    /// DECCKM (`?1`): cursor keys send application sequences.
+    pub const APP_CURSOR: TermMode = TermMode(1);
+    pub const BRACKETED_PASTE: TermMode = TermMode(1 << 1);
+    /// The alternate screen is active.
+    pub const ALT_SCREEN: TermMode = TermMode(1 << 2);
+    /// `?1007`: the wheel sends arrow keys on the alternate screen.
+    pub const ALTERNATE_SCROLL: TermMode = TermMode(1 << 3);
+    /// `?1000`
+    pub const MOUSE_REPORT_CLICK: TermMode = TermMode(1 << 4);
+    /// `?1002`
+    pub const MOUSE_DRAG: TermMode = TermMode(1 << 5);
+    /// `?1003`
+    pub const MOUSE_MOTION: TermMode = TermMode(1 << 6);
+    pub const MOUSE_MODE: TermMode = TermMode(Self::MOUSE_REPORT_CLICK.0 | Self::MOUSE_DRAG.0 | Self::MOUSE_MOTION.0);
+    /// `?1006`
+    pub const SGR_MOUSE: TermMode = TermMode(1 << 7);
+    /// `?1005`
+    pub const UTF8_MOUSE: TermMode = TermMode(1 << 8);
+    /// `?1004`
+    pub const FOCUS_IN_OUT: TermMode = TermMode(1 << 9);
+    /// DECTCEM (`?25`)
+    pub const SHOW_CURSOR: TermMode = TermMode(1 << 10);
+    /// Synchronized output (`?2026`)
+    pub const SYNCHRONIZED_OUTPUT: TermMode = TermMode(1 << 11);
+
+    pub fn contains(self, other: TermMode) -> bool {
+        self.0 & other.0 == other.0
+    }
+
+    pub fn intersects(self, other: TermMode) -> bool {
+        self.0 & other.0 != 0
+    }
+}
+impl std::ops::BitOr for TermMode { type Output=TermMode; fn bitor(self, other:TermMode)->TermMode { TermMode(self.0 | other.0) } }
+
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum MouseButton {
+    Left,
+    Middle,
+    Right,
+    /// A move with no button pressed.
+    None,
+    WheelUp,
+    WheelDown,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum MouseAction {
+    Down,
+    Up,
+    Move,
+}
+
+/// Whether the program receives this event at all (`CoreMouseService.triggerMouseEvent` protocol restrictions).
+pub fn wants(mode: TermMode, button: MouseButton, action: MouseAction) -> bool {
+    match action {
+        // DECSET 1000 reports presses, releases and the wheel; 1002 adds drags; 1003 every move.
+        MouseAction::Move if button == MouseButton::None => mode.contains(TermMode::MOUSE_MOTION),
+        MouseAction::Move => mode.intersects(TermMode::MOUSE_DRAG | TermMode::MOUSE_MOTION),
+        _ => mode.intersects(TermMode::MOUSE_MODE),
+    }
+}
+
+/// The bytes of a report at the 0-based `column` and `row`, `None` when DEFAULT encoding cannot hold the position.
+pub fn report(mode: TermMode, button: MouseButton, action: MouseAction, column: usize, row: usize, shift: bool, alt: bool, control: bool) -> Option<String> {
+    let mut code: u32 = match button {
+        MouseButton::Left => 0,
+        MouseButton::Middle => 1,
+        MouseButton::Right => 2,
+        MouseButton::None => 3,
+        MouseButton::WheelUp => 64,
+        MouseButton::WheelDown => 65,
+    };
+    if action == MouseAction::Move {
+        code += 32;
+    }
+    code += (shift as u32) << 2 | (alt as u32) << 3 | (control as u32) << 4;
+    if mode.contains(TermMode::SGR_MOUSE) {
+        let end = if action == MouseAction::Up && !matches!(button, MouseButton::WheelUp | MouseButton::WheelDown) { 'm' } else { 'M' };
+        return Some(format!("\x1b[<{code};{};{}{end}", column + 1, row + 1));
+    }
+    // DEFAULT encoding: a release is button 3, and coordinates past 223 do not fit a byte.
+    if action == MouseAction::Up {
+        code = 3 | (code & !3);
+    }
+    let encode = |value: usize| -> Option<char> {
+        let value = value as u32 + 1 + 32;
+        if mode.contains(TermMode::UTF8_MOUSE) { (value < 2048).then(|| char::from_u32(value)).flatten() } else { (value <= 255).then(|| char::from_u32(value)).flatten() }
+    };
+    Some(format!("\x1b[M{}{}{}", char::from_u32(code + 32)?, encode(column)?, encode(row)?))
+}
+

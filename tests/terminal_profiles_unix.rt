@@ -1,0 +1,34 @@
+use super::*;
+    
+    fn profiles_come_from_etc_shells_and_settings() {
+        let dir = std::env::temp_dir().join(format!("code-gpui-profiles-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        for name in ["bash", "zsh"] {
+            std::fs::write(dir.join(name), "").unwrap();
+        }
+        let shells = format!("# comment\n{0}/bash\n{0}/zsh\n/missing/bash\n", dir.display());
+        let mut configured = crate::json_value::parse_strict(r#"{"zsh":{"path":"zsh","args":["-l"]},"bash":null}"#).unwrap(); let mut custom=Value::Null; custom.set("path",Value::Array(vec![Value::from("/missing"),Value::from(format!("{}/bash",dir.display()))]));configured.set("custom",custom);
+        let profiles = detect(&configured, &shells, Some(&dir.display().to_string()));
+        let names: Vec<_> = profiles.iter().map(|profile| (profile.name.as_str(), profile.auto_detected, profile.args.clone())).collect();
+        assert_eq!(names, [("zsh", false, vec!["-l".to_owned()]), ("custom", false, vec![])]);
+
+        assert_eq!(default_profile(&profiles, Some("custom"), "/bin/zsh").name, "custom");
+        assert_eq!(default_profile(&profiles, None, "/bin/zsh").name, "zsh");
+        let generated = default_profile(&profiles, None, "/opt/bin/bash");
+        assert_eq!((generated.name.as_str(), generated.args.clone()), ("custom", vec![]));
+        let generated = default_profile(&[], None, "/bin/bash");
+        let login = vec!["--login".to_owned()];
+        assert_eq!((generated.name.as_str(), generated.args), ("Generated", login));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    
+    fn wsl_distros_are_the_utf16_lines_without_docker_desktop() {
+        let output: Vec<u8> = "Ubuntu\r\ndocker-desktop\r\n\r\nDebian\r\n".encode_utf16().flat_map(u16::to_le_bytes).collect();
+        assert_eq!(parse_wsl_distros(&output), ["Ubuntu", "Debian"]);
+    }
+
+
+fn shell_resolution(){let mut env=HashMap::new();assert_eq!(system_shell(&env,None),"sh");assert_eq!(system_shell(&env,Some("/bin/zsh".into())),"/bin/zsh");env.insert("SHELL".to_owned(),"/bin/false".to_owned());assert_eq!(system_shell(&env,None),"/bin/bash");}
+
+pub fn run(){profiles_come_from_etc_shells_and_settings();wsl_distros_are_the_utf16_lines_without_docker_desktop();shell_resolution();}
