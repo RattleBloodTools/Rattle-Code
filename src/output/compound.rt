@@ -1,0 +1,94 @@
+//! outputChannelModel.ts `MultiFileContentProvider` and outputServices.ts `registerCompoundLogChannel`: a log
+//! channel that reads several log files, each entry tagged with its source's name, new entries ordered by time.
+
+use super::filter::{header, parse_log_entries};
+use super::{Content, Output, OutputChannel};
+
+/// One source of a compound channel: its file, read as a channel of its own, and the name its entries get.
+#[derive(Clone)]
+pub struct Source {
+    pub reader: OutputChannel,
+    pub name: String,
+}
+
+impl Output {
+    /// `registerCompoundLogChannel`: the channels sorted by label, the id their ids lowercased and joined by `-`,
+    /// registered once as a user channel. Returns the id.
+    pub fn register_compound_channel(&mut self, ids: &[String]) -> String {
+        let mut channels: Vec<&OutputChannel> = ids.iter().filter_map(|id| self.channel(id)).collect();
+        channels.sort_by(|a, b| crate::command_palette::locale_compare(&a.label, &b.label));
+        let id = channels.iter().map(|channel| channel.id.to_lowercase()).collect::<Vec<_>>().join("-");
+        if self.channel(&id).is_some() {
+            return id;
+        }
+        let label = channels.iter().map(|channel| channel.label.as_str()).collect::<Vec<_>>().join(", ");
+        let log = channels.iter().any(|channel| channel.log);
+        let sources = channels.iter().flat_map(|channel| channel_sources(channel)).collect();
+        let channel = OutputChannel { user: true, sources, ..OutputChannel::new(id.clone(), label, Default::default(), log) };
+        self.register_channel(channel);
+        id
+    }
+}
+
+/// A single-file channel is one source named by its label; a compound one contributes its own sources.
+fn channel_sources(channel: &OutputChannel) -> Vec<Source> {
+    if !channel.sources.is_empty() {
+        return channel.sources.iter().map(|source| Source { reader: OutputChannel::new(String::new(), String::new(), source.reader.file.clone(), true), name: source.name.clone() }).collect();
+    }
+    vec![Source { reader: OutputChannel::new(String::new(), String::new(), channel.file.clone(), true), name: channel.label.clone() }]
+}
+
+impl OutputChannel {
+    /// `MultiFileContentProvider.getContent`: what every source gained, as log entries with ` [name]` after their
+    /// level, the batch ordered by time and appended. A shrunk file reads every source again.
+    pub(super) fn read_sources(&mut self) -> Content {
+        let mut reset = false;
+        let mut texts = Vec::new();
+        for source in &mut self.sources {
+            match source.reader.read_appended() {
+                Content::Append(text) => texts.push(text),
+                Content::Reset(_) => reset = true,
+            }
+        }
+        if reset {
+            for source in &mut self.sources {
+                source.reader.reset(Some(0));
+            }
+            return Content::Reset(self.read_sources_appended());
+        }
+        Content::Append(combine(texts.iter().zip(&self.sources).map(|(text, source)| (text.as_str(), source.name.as_str()))))
+    }
+
+    fn read_sources_appended(&mut self) -> String {
+        match self.read_sources() {
+            Content::Append(text) | Content::Reset(text) => text,
+        }
+    }
+}
+
+/// `combineLogEntries`: each source's entries tagged with its name, then all of them ordered by timestamp, each
+/// ending in a line break. Text before a source's first entry is left out, as `logEntryIterator` skips it.
+pub fn combine<'a>(outputs: impl Iterator<Item = (&'a str, &'a str)>) -> String {
+    let mut entries: Vec<(i64, String)> = Vec::new();
+    for (text, name) in outputs {
+        let lines: Vec<String> = text.split('\n').skip_while(|line| header(line).is_none()).map(str::to_owned).collect();
+        for entry in parse_log_entries(&lines) {
+            let line = &lines[entry.lines.start];
+            let level_end = header(line).map_or(0,|(_,_,_,end)|end);
+            let mut content = format!("{} [{name}]{}", &line[..level_end], &line[level_end..]);
+            for line in &lines[entry.lines.start + 1..entry.lines.end] {
+                content.push('\n');
+                content.push_str(line);
+            }
+            entries.push((entry.timestamp, content));
+        }
+    }
+    entries.sort_by_key(|(timestamp, _)| *timestamp);
+    let mut content = String::new();
+    for (_, entry) in entries {
+        content.push_str(&entry);
+        content.push('\n');
+    }
+    content
+}
+

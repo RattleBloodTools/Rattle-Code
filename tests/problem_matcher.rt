@@ -1,0 +1,94 @@
+
+    use super::*;
+
+    fn tsc() -> Value {
+        Value::Object(vec![("name".to_owned(),Value::String("tsc".to_owned())),("owner".to_owned(),Value::String("typescript".to_owned())),("source".to_owned(),Value::String("ts".to_owned())),("applyTo".to_owned(),Value::String("closedDocuments".to_owned())),("fileLocation".to_owned(),Value::String("relative".to_owned())),("pattern".to_owned(),Value::String("$tsc".to_owned())),("background".to_owned(),Value::Object(vec![("activeOnStart".to_owned(),Value::from((true).clone())),("beginsPattern".to_owned(),Value::String("Starting compilation".to_owned())),("endsPattern".to_owned(),Value::String("Found \\d+ errors?".to_owned()))].into_iter().collect()))].into_iter().collect())
+    }
+
+    fn contributions() -> Value {
+        Value::Object(vec![("problemPatterns".to_owned(),Value::Array(vec![Value::Object(vec![("name".to_owned(),Value::String("tsc".to_owned())),("regexp".to_owned(),Value::String("^([^\\s].*)[\\(:](\\d+[,:]\\d+)(?:\\):\\s+|\\s+-\\s+)(error|warning|info)\\s+TS(\\d+)\\s*:\\s*(.*)$".to_owned())),("file".to_owned(),Value::from((1).clone())),("location".to_owned(),Value::from((2).clone())),("severity".to_owned(),Value::from((3).clone())),("code".to_owned(),Value::from((4).clone())),("message".to_owned(),Value::from((5).clone()))].into_iter().collect())])),("problemMatchers".to_owned(),Value::Array(vec![Value::from((tsc()).clone())]))].into_iter().collect())
+    }
+
+    /// problemMatcher.test.ts: a contributed pattern with a location group, relative to the workspace folder.
+    
+    fn a_tsc_error_becomes_a_marker_of_the_file() {
+        let contributions = contributions();
+        let registry = Registry::new(&[("test.tsc", &contributions)]);
+        let mut matcher = registry.get("tsc").unwrap().clone();
+        matcher.file_prefix = Some("/work".into());
+        let line="src/a.ts(3,5): error TS2322: Type 'x' is not assignable.";
+        let mut native=LineMatcher::new(matcher.clone());
+        let capture=|_:&str,_:&str|Some(vec![Some(line.to_owned()),Some("src/a.ts".into()),Some("3,5".into()),Some("error".into()),Some("2322".into()),Some("Type 'x' is not assignable.".into())]);
+        let found=vec![native.handle(&[line.to_owned()],0,&capture).found.unwrap()];
+        assert_eq!(found.len(), 1);
+        assert_eq!(found[0].resource, PathBuf::from("/work/src/a.ts"));
+        assert_eq!(found[0].owner, "typescript");
+        assert_eq!(found[0].marker, Value::Object(vec![("severity".to_owned(),Value::from((8).clone())),("startLineNumber".to_owned(),Value::from((3).clone())),("startColumn".to_owned(),Value::from((5).clone())),("endLineNumber".to_owned(),Value::from((3).clone())),("endColumn".to_owned(),Value::from((5).clone())),("message".to_owned(),Value::String("Type 'x' is not assignable.".to_owned())),("code".to_owned(),Value::String("2322".to_owned())),("source".to_owned(),Value::String("ts".to_owned()))].into_iter().collect()));
+        assert!(matcher.watching.as_ref().unwrap().active_on_start);
+    }
+
+    
+    fn multi_line_patterns_loop_over_the_file_s_problems() {
+        let registry = Registry::new(&[]);
+        let matcher = registry.parse(&Value::Object(vec![("base".to_owned(),Value::String("$eslint-stylish".to_owned())),("owner".to_owned(),Value::String("lint".to_owned()))].into_iter().collect()), &mut Messages::new()).unwrap();
+        let mut native=LineMatcher::new(matcher);
+        let capture=|_:&str,line:&str|match line{
+            "/a/b.js"=>Some(vec![Some(line.into()),Some(line.into())]),
+            "first"=>Some(vec![Some(line.into()),Some("1".into()),Some("2".into()),Some("error".into()),Some("Missing semicolon".into()),Some("semi".into())]),
+            "second"=>Some(vec![Some(line.into()),Some("4".into()),Some("1".into()),Some("warning".into()),Some("Unused".into()),Some("no-unused".into())]),_=>None};
+        let first=native.handle(&["/a/b.js".into(),"first".into()],0,&capture);assert!(first.continues);
+        let found=vec![first.found.unwrap(),native.next("second",&capture).unwrap()];
+        assert_eq!(found.len(), 2);
+        assert_eq!((found[1].marker["severity"].clone(), found[1].marker["startLineNumber"].clone(), found[1].owner.as_str()), (Value::from((4).clone()), Value::from((4).clone()), "lint"));
+        assert_eq!(found[0].marker["code"].as_str(), Some("semi"));
+    }
+
+    
+    fn an_inline_matcher_gets_the_default_groups_and_a_whole_line_range() {
+        let registry = Registry::new(&[]);
+        let matcher = registry.parse(&Value::Object(vec![("owner".to_owned(),Value::String("x".to_owned())),("fileLocation".to_owned(),Value::Array(vec![Value::String("relative".to_owned()),Value::String("/root".to_owned())])),("pattern".to_owned(),Value::Object(vec![("regexp".to_owned(),Value::String("^(.*):(\\d+): (.*)$".to_owned())),("message".to_owned(),Value::from((3).clone())),("column".to_owned(),Value::from((9).clone()))].into_iter().collect()))].into_iter().collect()), &mut Messages::new()).unwrap();
+        let mut native=LineMatcher::new(matcher);
+        let found=vec![native.handle(&["../c.txt:7: bad".into()],0,&|_,_|Some(vec![None,Some("../c.txt".into()),Some("7".into()),Some("bad".into())])).found.unwrap()];
+        assert_eq!(found[0].resource, PathBuf::from("/c.txt"));
+        assert_eq!(found[0].marker["endColumn"], Value::from(((1u64 << 31) - 1).clone()));
+        assert_eq!(found[0].marker["message"].as_str(), Some("bad"));
+    }
+
+    /// problemMatcher.test.ts ProblemPatternParser cases, and the registries' extension messages.
+    
+    fn invalid_problem_patterns_and_matchers_are_extension_messages() {
+        let messages_of = |value: Value| {
+            let mut messages = Messages::new();
+            let patterns = parse_problem_pattern(&value, &mut messages);
+            (patterns.map(|patterns| patterns.len()), messages.into_iter().map(|(_, message)| message).collect::<Vec<_>>())
+        };
+        assert_eq!(messages_of(Value::Array(vec![Value::Object(vec![("regexp".to_owned(),Value::String("test".to_owned())),("file".to_owned(),Value::from((3).clone())),("loop".to_owned(),Value::from((true).clone()))].into_iter().collect()),Value::Object(vec![("regexp".to_owned(),Value::String("test1".to_owned())),("line".to_owned(),Value::from((4).clone()))].into_iter().collect())])).1, [
+            "The loop property is only supported on the last line matcher.",
+            "The problem pattern is invalid. It must have at least have a file and a message.",
+        ]);
+        assert_eq!(messages_of(Value::Array(vec![Value::Object(vec![("regexp".to_owned(),Value::String("test".to_owned())),("file".to_owned(),Value::from((3).clone())),("message".to_owned(),Value::from((1).clone()))].into_iter().collect()),Value::Object(vec![("regexp".to_owned(),Value::String("test1".to_owned())),("kind".to_owned(),Value::String("location".to_owned())),("line".to_owned(),Value::from((4).clone()))].into_iter().collect())])), (Some(2), vec!["The problem pattern is invalid. The kind property must be provided only in the first element".into()]));
+        assert_eq!(messages_of(Value::Array(vec![Value::Object(vec![("file".to_owned(),Value::from((0).clone())),("line".to_owned(),Value::from((1).clone())),("message".to_owned(),Value::from((0).clone()))].into_iter().collect())])).1, ["The problem pattern is missing a regular expression."]);
+        assert_eq!(messages_of(Value::Array(vec![Value::Object(vec![("regexp".to_owned(),Value::String("test".to_owned())),("file".to_owned(),Value::from((1).clone())),("column".to_owned(),Value::from((20).clone())),("message".to_owned(),Value::from((0).clone()))].into_iter().collect())])).1, ["The problem pattern is invalid. It must either have kind: \"file\" or have a line or location match group."]);
+        assert_eq!(messages_of(Value::Array(vec![Value::Object(vec![("regexp".to_owned(),Value::String("test".to_owned())),("kind".to_owned(),Value::String("file".to_owned())),("file".to_owned(),Value::from((2).clone())),("message".to_owned(),Value::from((6).clone()))].into_iter().collect())])), (Some(1), vec![]));
+        assert_eq!(messages_of(Value::Array(vec![])).1, ["The problem pattern is invalid. It must contain at least one pattern."]);
+        assert_eq!(messages_of(Value::Object(vec![("regexp".to_owned(),Value::String("(".to_owned()))].into_iter().collect())).1, ["Error: The string ( is not a valid regular expression.\n"]);
+
+        let contributions = Value::Object(vec![("problemPatterns".to_owned(),Value::Array(vec![Value::Object(vec![("name".to_owned(),Value::String("good".to_owned())),("regexp".to_owned(),Value::String("^(.*):(\\d+): (.*)$".to_owned())),("message".to_owned(),Value::from((3).clone()))].into_iter().collect()),Value::Object(vec![("name".to_owned(),Value::String("bad".to_owned())),("regexp".to_owned(),Value::String("(".to_owned()))].into_iter().collect()),Value::Object(vec![("name".to_owned(),Value::String("after-bad".to_owned())),("regexp".to_owned(),Value::String("^(.*):(\\d+): (.*)$".to_owned())),("message".to_owned(),Value::from((3).clone()))].into_iter().collect())])),("problemMatchers".to_owned(),Value::Array(vec![Value::Object(vec![("name".to_owned(),Value::String("no-pattern".to_owned())),("owner".to_owned(),Value::String("a".to_owned())),("pattern".to_owned(),Value::String("$missing".to_owned()))].into_iter().collect()),Value::Object(vec![("name".to_owned(),Value::String("empty-owner".to_owned())),("owner".to_owned(),Value::String("".to_owned())),("base".to_owned(),Value::String("$go".to_owned()))].into_iter().collect()),Value::Object(vec![("name".to_owned(),Value::String("half-background".to_owned())),("owner".to_owned(),Value::String("a".to_owned())),("pattern".to_owned(),Value::String("$good".to_owned())),("severity".to_owned(),Value::String("fatal".to_owned())),("background".to_owned(),Value::Object(vec![("beginsPattern".to_owned(),Value::String("^start$".to_owned()))].into_iter().collect()))].into_iter().collect())]))].into_iter().collect());
+        let registry = Registry::new(&[("test.problem-matchers", &contributions)]);
+        assert!(registry.patterns.contains_key("good") && !registry.patterns.contains_key("after-bad"), "upstream's reporter state stays at Error");
+        assert!(registry.get("half-background").is_some_and(|matcher| matcher.watching.is_none()));
+        let messages: Vec<String> = registry.diagnostics.into_iter().map(|(_,_,message)| message).collect();
+        assert_eq!(messages, [
+            "Error: The string ( is not a valid regular expression.\n".into(),
+            "Invalid problem pattern. The pattern will be ignored.".into(),
+            "{\n    \"name\": \"bad\",\n    \"regexp\": \"(\"\n}".into(),
+            "{\n    \"name\": \"after-bad\",\n    \"regexp\": \"^(.*):(\\\\d+): (.*)$\",\n    \"message\": 3\n}".into(),
+            "Error: the pattern with the identifier $missing doesn't exist.".into(),
+            format!("Error: the description can't be converted into a problem matcher:\n{}\n", json_stringify(&contributions["problemMatchers"][0])),
+            format!("Error: the description doesn't define an owner:\n{}\n", json_stringify(&contributions["problemMatchers"][1])),
+            "Info: unknown severity fatal. Valid values are error, warning and info.\n".into(),
+            "A problem matcher must define both a begin pattern and an end pattern for watching.".into(),
+        ]);
+    }
+
+pub fn run(){a_tsc_error_becomes_a_marker_of_the_file();multi_line_patterns_loop_over_the_file_s_problems();an_inline_matcher_gets_the_default_groups_and_a_whole_line_range();invalid_problem_patterns_and_matchers_are_extension_messages();}

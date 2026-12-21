@@ -1,0 +1,482 @@
+//! debugService.ts state: providers, focus, breakpoints, watches and start/stop. No DAP socket and no process.
+use std::collections::{HashMap, HashSet};
+
+use crate::debug_model::{BreakpointData, DebugModel, uri_from_string};
+use crate::debug_session::{Session, StackFrame, State, Thread, Variable};
+use crate::debuggers::Debugger;
+use crate::json_value::Value;
+use crate::uri::json_fs_path;
+
+pub const CHOSEN_ENVIRONMENTS_KEY: &str = "debug.chosenenvironment";
+pub const SELECTED_CONFIG_KEY: &str = "debug.selectedconfigname";
+pub const SELECTED_ROOT_KEY: &str = "debug.selectedroot";
+pub const SELECTED_TYPE_KEY: &str = "debug.selectedtype";
+pub const BUTTON_ANSWER: &str = "button:";
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Debuggee {
+    Terminate,
+    Keep,
+    Suspend,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Reveal {
+    No,
+    PreservingFocus,
+    TakingFocus,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct DebugFocus {
+    pub session: Option<String>,
+    pub thread: Option<i64>,
+    pub frame: Option<i64>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ConfigurationProvider {
+    pub handle: i64,
+    pub debug_type: String,
+    pub trigger_kind: i64,
+    pub has_provide: bool,
+    pub has_resolve: bool,
+    pub has_resolve2: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum StopChoice {
+    TerminateParent(String),
+    Terminate,
+    Disconnect(Debuggee),
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum GuessPick {
+    Debugger(String),
+    Dynamic(String),
+    Install,
+    Command(String),
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum PickRow {
+    Separator(Option<String>),
+    Item { handle: usize, label: String },
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Guess {
+    Single(String),
+    Choose(Vec<(String, String, bool)>),
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CompoundPlan {
+    pub names: Vec<String>,
+    pub all: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SaveBefore {
+    None,
+    All,
+    ActiveGroupToo,
+}
+
+#[derive(Clone, Debug)]
+struct Snap {
+    id: String,
+    name: String,
+    parent: Option<String>,
+}
+
+#[derive(Default)]
+pub struct DebugServiceModel {
+    pub model: DebugModel,
+    pub debuggers: Vec<Debugger>,
+    pub adapter_types: Vec<String>,
+    pub providers: Vec<ConfigurationProvider>,
+    pub sessions: Vec<Session>,
+    pub inactive_sessions: Vec<Session>,
+    next_handle: u32,
+    pub focus: DebugFocus,
+    pub scopes: Vec<Variable>,
+    pub children: HashMap<(String, i64), Vec<Variable>>,
+    pub watch_values: HashMap<String, Variable>,
+    pub known_sessions: HashSet<String>,
+    pub initializing: bool,
+    pub first_session_started: bool,
+    pub multi_session_view: bool,
+    pub chosen_environments: HashMap<String, Value>,
+    early_activated: Option<HashSet<String>>,
+    pub used_debug_types: HashSet<String>,
+    pub selected: Option<(Option<String>, String)>,
+    pub selected_type: Option<String>,
+    pub breakpoints_hint: Option<String>,
+    pub close_extension_window: bool,
+}
+
+impl DebugServiceModel {
+    pub fn session(&self, id: &str) -> Option<&Session> {
+        self.sessions.iter().find(|session| session.id == id)
+    }
+
+    pub fn session_mut(&mut self, id: &str) -> Option<&mut Session> {
+        self.sessions.iter_mut().find(|session| session.id == id)
+    }
+
+    pub fn sessions_including_inactive(&self) -> Vec<&Session> {
+        let mut sessions: Vec<&Session> = self.sessions.iter().chain(&self.inactive_sessions).collect();
+        sessions.sort_by_key(|session| session.handle);
+        sessions
+    }
+
+    pub fn add_provider(&mut self, provider: ConfigurationProvider) {
+        self.providers.push(provider);
+    }
+
+    pub fn add_session(&mut self, session: Session) {
+        let snaps = snapshots(&self.sessions, &self.inactive_sessions);
+        let inactive_ids: Vec<String> = self.inactive_sessions.iter().map(|session| session.id.clone()).collect();
+        let new_name = session.name.clone();
+        let new_parent = session.parent.clone();
+        let disposed: Vec<String> = self.inactive_sessions.iter().filter(|inactive| should_dispose(&snaps, &inactive_ids, &inactive.id, &inactive.name, inactive.parent.as_deref(), &new_name, new_parent.as_deref())).map(|inactive| inactive.id.clone()).collect();
+        self.inactive_sessions.retain(|inactive| !disposed.iter().any(|id| id == &inactive.id));
+        if let Some(debug_type) = session.configuration["type"].as_str() {
+            self.used_debug_types.insert(debug_type.to_owned());
+        }
+        self.sessions.push(session);
+        if self.sessions.len() > 1 {
+            self.multi_session_view = true;
+        }
+    }
+
+    pub fn state(&self) -> State {
+        if let Some(session) = self.focus.session.as_deref().and_then(|id| self.session(id)) {
+            return session.state(self.focus.thread);
+        }
+        if self.initializing || self.sessions.iter().any(|session| session.state(None) == State::Initializing) {
+            return State::Initializing;
+        }
+        State::Inactive
+    }
+
+    pub fn focus_target(&self, session_id: Option<&str>, thread_id: Option<i64>) -> DebugFocus {
+        let session = session_id.and_then(|id| self.session(id)).or_else(|| self.sessions.iter().find(|session| session.state(None) == State::Stopped)).or(self.sessions.first());
+        let Some(session) = session else { return DebugFocus::default() };
+        let thread = thread_id.and_then(|id| session.thread(id)).or_else(|| session.threads.iter().find(|thread| thread.stopped)).or(session.threads.first());
+        let Some(thread) = thread else { return DebugFocus { session: Some(session.id.clone()), ..Default::default() } };
+        let frame = thread.frames.iter().find(|frame| frame.path().is_some() && !frame.deemphasized()).or(thread.frames.first());
+        DebugFocus { session: Some(session.id.clone()), thread: Some(thread.id), frame: frame.map(|frame| frame.id) }
+    }
+
+    pub fn focus_frame(&mut self, session_id: &str, thread_id: i64, frame_id: i64) {
+        self.focus = DebugFocus { session: Some(session_id.to_owned()), thread: Some(thread_id), frame: Some(frame_id) };
+    }
+
+    pub fn begin_start(&mut self) {
+        self.initializing = true;
+        self.first_session_started = true;
+    }
+
+    pub fn finish_start(&mut self, session: Session) {
+        let id = session.id.clone();
+        self.add_session(session);
+        self.initializing = false;
+        self.focus = self.focus_target(Some(&id), None);
+    }
+
+    pub fn note_adapter_initialized(&mut self, session_id: &str) {
+        if let Some(session) = self.session_mut(session_id) {
+            session.initialized = true;
+        }
+    }
+
+    pub fn session_ended(&mut self, session_id: &str) {
+        let Some(index) = self.sessions.iter().position(|session| session.id == session_id) else { return };
+        let extension_close = self.sessions.iter().find(|session| session.id == session_id).is_some_and(|session| {
+            let debug_type = session.configuration["type"].as_str().unwrap_or("");
+            session.initialized && session.configuration["noDebug"] == Value::Bool(true) && (debug_type.eq_ignore_ascii_case("extensionhost") || debug_type.eq_ignore_ascii_case("pwa-extensionhost"))
+        });
+        if extension_close {
+            self.close_extension_window = true;
+        }
+        let mut session = self.sessions.remove(index);
+        if self.sessions.is_empty() {
+            self.multi_session_view = false;
+        }
+        session.exited = true;
+        let _ = session.cancel_pending();
+        let capabilities = session.capabilities.clone();
+        self.known_sessions.remove(session_id);
+        let _ = self.model.set_breakpoint_session_data(session_id, &capabilities, None);
+        self.model.set_exception_breakpoint_fallback_session(session_id);
+        self.model.remove_exception_breakpoints_for_session(session_id);
+        if self.focus.session.as_deref() == Some(session_id) {
+            self.focus = self.focus_target(None, None);
+            self.scopes.clear();
+            self.children.clear();
+            self.watch_values.clear();
+        }
+        self.inactive_sessions.push(session);
+        if self.sessions.is_empty() {
+            let transient: Vec<String> = self.model.data_breakpoints.iter().filter(|breakpoint| !breakpoint.can_persist).map(|breakpoint| breakpoint.base.id.clone()).collect();
+            for id in transient {
+                let _ = self.model.remove_data_breakpoints(Some(&id));
+            }
+        }
+    }
+
+    pub fn add_breakpoint(&mut self, uri: &str, line: u32) -> String {
+        let change = self.model.add_breakpoints(&uri_from_string(uri), vec![BreakpointData::at(line)]);
+        change.added.into_iter().next().unwrap_or_default()
+    }
+
+    pub fn remove_breakpoint(&mut self, id: &str) {
+        let _ = self.model.remove_breakpoints(&[id.to_owned()]);
+    }
+
+    pub fn enable_breakpoint(&mut self, id: &str, enable: bool) {
+        let _ = self.model.set_enablement(id, enable);
+    }
+
+    pub fn add_watch(&mut self, name: &str) -> String {
+        self.model.add_watch_expression(name)
+    }
+
+    pub fn set_watch_result(&mut self, id: &str, name: &str, result: Result<Value, String>) {
+        self.watch_values.insert(id.to_owned(), evaluation_result(name.to_owned(), result));
+    }
+
+    pub fn next_handle(&mut self) -> u32 {
+        self.next_handle += 1;
+        self.next_handle
+    }
+
+    pub fn relaunch(&mut self, session_id: &str) -> bool {
+        let Some(index) = self.inactive_sessions.iter().position(|session| session.id == session_id) else { return false };
+        let ended = self.inactive_sessions.remove(index);
+        let handle = self.next_handle();
+        let mut session = Session::new(ended.id, handle, ended.configuration, ended.unresolved_configuration, ended.folder_uri, ended.options);
+        session.name = ended.name;
+        session.parent = ended.parent;
+        self.sessions.push(session);
+        true
+    }
+
+    pub fn note_early_activated(&mut self, extension_ids: impl IntoIterator<Item = String>) {
+        if self.early_activated.is_none() {
+            self.early_activated = Some(extension_ids.into_iter().collect());
+        }
+    }
+}
+
+fn snapshots(active: &[Session], inactive: &[Session]) -> Vec<Snap> {
+    active.iter().chain(inactive).map(|session| Snap { id: session.id.clone(), name: session.name.clone(), parent: session.parent.clone() }).collect()
+}
+
+fn root_id(snaps: &[Snap], start: &str) -> String {
+    let mut current = start.to_owned();
+    let mut guard = 0;
+    while guard < snaps.len() {
+        guard += 1;
+        match snaps.iter().find(|snap| snap.id == current).and_then(|snap| snap.parent.clone()) {
+            Some(parent) => current = parent,
+            None => break,
+        }
+    }
+    current
+}
+
+fn should_dispose(snaps: &[Snap], inactive_ids: &[String], inactive_id: &str, inactive_name: &str, inactive_parent: Option<&str>, new_name: &str, new_parent: Option<&str>) -> bool {
+    if inactive_name == new_name {
+        return true;
+    }
+    if new_parent.is_some() {
+        return false;
+    }
+    let _ = inactive_parent;
+    let root = root_id(snaps, inactive_id);
+    let root_name = snaps.iter().find(|snap| snap.id == root).map(|snap| snap.name.as_str()).unwrap_or("");
+    inactive_ids.iter().any(|id| id == &root) && root_name == new_name
+}
+
+pub fn stop_choice(disconnect: bool, suspend: bool, lifecycle_managed: bool, parent: Option<&str>, supports_terminate: bool, request_is_launch: bool, already_terminated: bool) -> StopChoice {
+    if disconnect {
+        return StopChoice::Disconnect(if suspend { Debuggee::Suspend } else { Debuggee::Keep });
+    }
+    if lifecycle_managed && let Some(parent) = parent {
+        return StopChoice::TerminateParent(parent.to_owned());
+    }
+    if !supports_terminate || !request_is_launch || already_terminated {
+        return StopChoice::Disconnect(Debuggee::Terminate);
+    }
+    StopChoice::Terminate
+}
+
+pub fn disconnect_arguments(restart: bool, debuggee: Debuggee) -> Value {
+    let mut arguments = Value::Object(vec![("restart".to_owned(), Value::from(restart)), ("terminateDebuggee".to_owned(), Value::from(debuggee == Debuggee::Terminate))].into_iter().collect());
+    if debuggee == Debuggee::Suspend {
+        arguments["suspendDebuggee"] = Value::from(true);
+    }
+    arguments
+}
+
+pub fn error_message(error: &Value) -> String {
+    error["message"].as_str().map(str::to_owned).unwrap_or_else(|| error.to_string())
+}
+
+pub fn sessions_running_veto() -> &'static str {
+    "A debug session is running."
+}
+
+pub fn launch_vs_code_args(arguments: &Value) -> Vec<String> {
+    let mut args = Vec::new();
+    for arg in arguments["args"].as_array().into_iter().flatten() {
+        let arg = format!("{}{}", arg["prefix"].as_str().unwrap_or_default(), arg["path"].as_str().unwrap_or_default());
+        match arg.split_once('=') {
+            Some(("--folder-uri" | "--file-uri", path)) => args.push(path.to_owned()),
+            _ => args.push(arg),
+        }
+    }
+    if arguments["env"].is_object() {
+        args.push(format!("--extensionEnvironment={}", arguments["env"]));
+    }
+    args
+}
+
+pub fn source_of_uri(uri: &Value) -> Value {
+    let path = match uri["scheme"].as_str() {
+        Some("file") => Value::from(json_fs_path(uri)),
+        _ => Value::from(crate::debug_model::uri_string(uri)),
+    };
+    let name = uri["path"].as_str().and_then(|path| path.rsplit('/').next()).unwrap_or_default();
+    Value::Object(vec![("name".to_owned(), Value::from(name)), ("path".to_owned(), path)].into_iter().collect())
+}
+
+pub fn evaluation_result(name: String, result: Result<Value, String>) -> Variable {
+    match result {
+        Ok(body) => Variable { name, ..Variable::from_dap(&body) },
+        Err(message) => Variable { name, value: message, error: true, ..Variable::default() },
+    }
+}
+
+pub fn save_before_start(mode: &str) -> SaveBefore {
+    if mode == "none" {
+        SaveBefore::None
+    } else if mode == "allEditorsInActiveGroup" {
+        SaveBefore::ActiveGroupToo
+    } else {
+        SaveBefore::All
+    }
+}
+
+pub fn compound_plan(compound: &Value, available: &[String]) -> Result<CompoundPlan, String> {
+    let Some(names) = compound["configurations"].as_array() else {
+        return Err("Compound must have \"configurations\" attribute set in order to start multiple configurations.".to_owned());
+    };
+    let mut plan = CompoundPlan { names: Vec::new(), all: true };
+    for name in names {
+        let name = name.as_str().or_else(|| name["name"].as_str()).unwrap_or_default();
+        if Some(name) == compound["name"].as_str() {
+            plan.all = false;
+            continue;
+        }
+        if !available.iter().any(|known| known == name) {
+            return Err(format!("Could not find launch configuration '{name}' in the workspace."));
+        }
+        plan.names.push(name.to_owned());
+    }
+    Ok(plan)
+}
+
+pub fn apply_no_debug(mut config: Value, no_debug: bool) -> Value {
+    if no_debug {
+        config["noDebug"] = Value::from(true);
+    }
+    config
+}
+
+pub fn resolved_has_type(config: &Value) -> bool {
+    config["type"].is_string()
+}
+
+pub fn remember_chosen(chosen: &mut HashMap<String, Value>, resource: &str, debug_type: &str, dynamic_label: Option<&str>) {
+    let mut value = Value::Object(vec![("type".to_owned(), Value::from(debug_type))].into_iter().collect());
+    if let Some(label) = dynamic_label {
+        value["dynamicLabel"] = Value::from(label);
+    }
+    chosen.insert(resource.to_owned(), value);
+}
+
+pub fn select_debugger_picks(candidates: &[(String, String, bool)], dynamic: &[(String, String)], contributed: &[(String, String)], language_label: Option<&str>) -> (Vec<PickRow>, Vec<GuessPick>) {
+    let mut rows = Vec::new();
+    let mut picks = Vec::new();
+    let mut push = |rows: &mut Vec<PickRow>, label: String, pick: GuessPick| {
+        let handle = picks.len();
+        rows.push(PickRow::Item { handle, label });
+        picks.push(pick);
+    };
+    let (suggested, other): (Vec<_>, Vec<_>) = candidates.iter().partition(|(_, _, suggested)| *suggested);
+    if !suggested.is_empty() {
+        rows.push(PickRow::Separator(Some("Suggested".to_owned())));
+        for (debug_type, label, _) in suggested {
+            push(&mut rows, label.clone(), GuessPick::Debugger(debug_type.clone()));
+        }
+    }
+    if !other.is_empty() {
+        if !rows.is_empty() {
+            rows.push(PickRow::Separator(None));
+        }
+        for (debug_type, label, _) in other {
+            push(&mut rows, label.clone(), GuessPick::Debugger(debug_type.clone()));
+        }
+    }
+    if !dynamic.is_empty() {
+        if !rows.is_empty() {
+            rows.push(PickRow::Separator(None));
+        }
+        for (debug_type, label) in dynamic {
+            push(&mut rows, format!("More {label} options..."), GuessPick::Dynamic(debug_type.clone()));
+        }
+    }
+    rows.push(PickRow::Separator(None));
+    let install = match language_label {
+        Some(label) => format!("Install an extension for {label}..."),
+        None => "Install extension...".to_owned(),
+    };
+    push(&mut rows, install, GuessPick::Install);
+    for (command, title) in contributed {
+        push(&mut rows, title.clone(), GuessPick::Command(command.clone()));
+    }
+    (rows, picks)
+}
+
+pub fn guess_debuggers(debuggers: &[Debugger], adapter_types: &[String], language: Option<&str>, when_ok: &[bool], hidden_now: &[bool], early: &[String], used: &[String], providers: &[ConfigurationProvider]) -> Guess {
+    let enabled = |index: usize| when_ok.get(index).copied().unwrap_or(true) && adapter_types.iter().any(|kind| kind == &debuggers[index].debug_type);
+    let interested: Vec<usize> = debuggers.iter().enumerate().filter(|(index, debugger)| enabled(*index) && language.is_some_and(|language| debugger.interested_in_language(language))).map(|(index, _)| index).collect();
+    if interested.len() == 1 {
+        return Guess::Single(debuggers[interested[0]].debug_type.clone());
+    }
+    let mut candidates: Vec<usize> = if interested.is_empty() {
+        debuggers.iter().enumerate().filter(|(index, debugger)| enabled(*index) && (debugger.has_initial_configuration() || providers.iter().any(|provider| provider.debug_type == debugger.debug_type && provider.has_provide))).map(|(index, _)| index).collect()
+    } else {
+        interested
+    };
+    candidates.retain(|index| !hidden_now.get(*index).copied().unwrap_or(false));
+    candidates.sort_by(|first, second| debuggers[*first].label().cmp(debuggers[*second].label()));
+    Guess::Choose(candidates.into_iter().map(|index| {
+        let debugger = &debuggers[index];
+        let suggested = early.iter().any(|id| id == &debugger.extension_id) || used.iter().any(|kind| kind == &debugger.debug_type);
+        (debugger.debug_type.clone(), debugger.label().to_owned(), suggested)
+    }).collect())
+}
+
+pub fn frame_for_focus(thread: &Thread) -> Option<i64> {
+    thread.frames.iter().find(|frame| frame.path().is_some() && !frame.deemphasized()).or(thread.frames.first()).map(|frame| frame.id)
+}
+
+pub fn stopped_thread(session: &Session) -> Option<&Thread> {
+    session.threads.iter().find(|thread| thread.stopped).or(session.threads.first())
+}
