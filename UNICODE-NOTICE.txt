@@ -1,0 +1,3 @@
+Generated data in src/unicode_tables.rt derives from Unicode Character Database 15.1.0 values exposed through Python's standard-library unicodedata module during source preparation. The generated Rattle code has no Python runtime dependency.
+
+Unicode data is distributed under Unicode License v3. The license notice is retained in UNICODE-LICENSE.txt and the official text is available at https://www.unicode.org/license.txt. Version information is at https://www.unicode.org/versions/Unicode15.1.0/.
