@@ -1,0 +1,35 @@
+
+
+use super::*;
+
+fn uri(path: &str) -> Value {
+    crate::json_value::Value::Object(vec![("scheme".to_owned(), crate::json_value::Value::from(("file").clone())), ("authority".to_owned(), crate::json_value::Value::from(("").clone())), ("path".to_owned(), crate::json_value::Value::from((path).clone())), ("query".to_owned(), crate::json_value::Value::from(("").clone())), ("fragment".to_owned(), crate::json_value::Value::from(("").clone()))].into_iter().collect())
+}
+
+fn a_binding_outlives_its_kernel_and_binds_the_next_of_its_id() {
+    let mut kernels = Kernels::default();
+    kernels.add(0, &crate::json_value::Value::Object(vec![("id".to_owned(), crate::json_value::Value::from(("ext/main").clone())), ("notebookType".to_owned(), crate::json_value::Value::from(("nb").clone())), ("label".to_owned(), crate::json_value::Value::from(("Main").clone()))].into_iter().collect()));
+    kernels.add(1, &crate::json_value::Value::Object(vec![("id".to_owned(), crate::json_value::Value::from(("ext/other").clone())), ("notebookType".to_owned(), crate::json_value::Value::from(("nb").clone())), ("label".to_owned(), crate::json_value::Value::from(("Other").clone()))].into_iter().collect()));
+    assert!(kernels.resolve("nb", "file:///a.nb").is_none(), "two kernels, none bound");
+    let associations = kernels.select(Some("ext/main"), "nb", &uri("/a.nb"));
+    assert_eq!(associations, [Association { kernel_handle: 0, notebook: uri("/a.nb"), selected: true }]);
+    assert_eq!(kernels.resolve("nb", "file:///a.nb").map(|kernel| kernel.handle), Some(0));
+    assert_eq!(kernels.remove(0), [Association { kernel_handle: 0, notebook: uri("/a.nb"), selected: false }]);
+    assert_eq!(kernels.resolve("nb", "file:///a.nb").map(|kernel| kernel.handle), Some(1), "the only kernel left");
+    assert_eq!(kernels.add(2, &crate::json_value::Value::Object(vec![("id".to_owned(), crate::json_value::Value::from(("ext/main").clone())), ("notebookType".to_owned(), crate::json_value::Value::from(("nb").clone())), ("label".to_owned(), crate::json_value::Value::from(("Main").clone()))].into_iter().collect())), [Association { kernel_handle: 2, notebook: uri("/a.nb"), selected: true }]);
+    let associations = kernels.select(Some("ext/other"), "nb", &uri("/a.nb"));
+    assert_eq!(associations.len(), 2);
+}
+
+fn other_notebook_types_do_not_match() {
+    let mut kernels = Kernels::default();
+    kernels.add(0, &crate::json_value::Value::Object(vec![("id".to_owned(), crate::json_value::Value::from(("ext/main").clone())), ("notebookType".to_owned(), crate::json_value::Value::from(("other").clone())), ("label".to_owned(), crate::json_value::Value::from(("Main").clone()))].into_iter().collect()));
+    assert!(kernels.resolve("nb", "file:///a.nb").is_none());
+    kernels.add(1, &crate::json_value::Value::Object(vec![("id".to_owned(), crate::json_value::Value::from(("ext/any").clone())), ("notebookType".to_owned(), crate::json_value::Value::from(("*").clone())), ("label".to_owned(), crate::json_value::Value::from(("Any").clone()))].into_iter().collect()));
+    assert_eq!(kernels.resolve("nb", "file:///a.nb").map(|kernel| kernel.handle), Some(1));
+}
+
+pub fn run() {
+    a_binding_outlives_its_kernel_and_binds_the_next_of_its_id();
+    other_notebook_types_do_not_match();
+}
