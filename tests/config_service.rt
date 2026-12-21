@@ -1,0 +1,495 @@
+use std::os::unix::fs::MetadataExt;
+
+    use super::*;
+    
+
+    struct Fixture {
+        root: PathBuf,
+        settings: Settings,
+    }
+
+    impl Drop for Fixture {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.root);
+        }
+    }
+
+    impl Fixture {
+        fn new(name: &str, with_folder: bool) -> Fixture {
+            Fixture::with_workspace(name, |root| with_folder.then(|| Workspace::folder(root.join("folder"))))
+        }
+
+        fn with_workspace(name: &str, workspace: impl FnOnce(&Path) -> Option<Workspace>) -> Fixture {
+            let root = std::env::temp_dir().join(format!("config-service-{name}-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&root);
+            std::fs::create_dir_all(root.join("folder")).unwrap();
+            let mut registry = Registry::core();
+            let setting = Value::Object(vec![("type".to_string(),Value::String("string".to_string())),("default".to_string(),Value::String("isSet".to_string()))].into_iter().collect());
+            let properties = Value::Object(vec![("configurationEditing.service.testSetting".to_string(),setting.clone().into()),("configurationEditing.service.testSettingTwo".to_string(),setting.clone().into()),("configurationEditing.service.applicationSetting".to_string(),Value::Object(vec![("type".to_string(),Value::String("string".to_string())),("default".to_string(),Value::String("isSet".to_string())),("scope".to_string(),Value::String("application".to_string()))].into_iter().collect())),("configurationEditing.service.windowSetting".to_string(),Value::Object(vec![("type".to_string(),Value::String("string".to_string())),("default".to_string(),Value::String("isSet".to_string())),("scope".to_string(),Value::String("window".to_string()))].into_iter().collect())),("configurationEditing.service.languageSetting".to_string(),Value::Object(vec![("type".to_string(),Value::String("string".to_string())),("default".to_string(),Value::String("isSet".to_string())),("scope".to_string(),Value::String("language-overridable".to_string()))].into_iter().collect())),("configurationEditing.service.restrictedSetting".to_string(),Value::Object(vec![("type".to_string(),Value::String("string".to_string())),("default".to_string(),Value::String("isSet".to_string())),("restricted".to_string(),Value::from(true))].into_iter().collect())),("configurationEditing.service.policySetting".to_string(),Value::Object(vec![("type".to_string(),Value::String("string".to_string())),("default".to_string(),Value::String("isSet".to_string())),("policy".to_string(),Value::Object(vec![("name".to_string(),Value::String("configurationEditing.service.policySetting".to_string()))].into_iter().collect()))].into_iter().collect())),("configurationEditing.service.policyObjectSetting".to_string(),Value::Object(vec![("type".to_string(),Value::String("object".to_string())),("default".to_string(),Value::Object(vec![].into_iter().collect())),("policy".to_string(),Value::Object(vec![("name".to_string(),Value::String("configurationEditing.service.policyObjectSetting".to_string()))].into_iter().collect()))].into_iter().collect()))].into_iter().collect());
+            registry.register_configuration("test", &Value::Object(vec![("contributes".to_string(),Value::Object(vec![("configuration".to_string(),Value::Object(vec![("id".to_string(),Value::String("_test".to_string())),("properties".to_string(),properties.clone().into())].into_iter().collect()))].into_iter().collect()))].into_iter().collect()));
+            registry.finish();
+            let settings = Settings::load(registry, root.join("User"), workspace(&root));
+            Fixture { root, settings }
+        }
+
+        fn user(&self, name: &str) -> PathBuf {
+            self.root.join("User").join(name)
+        }
+
+        fn folder(&self, name: &str) -> PathBuf {
+            self.root.join("folder/.vscode").join(name)
+        }
+
+        fn write(&mut self, key: &str, value: Option<Value>, target: Target) -> Result<Change, String> {
+            self.settings.update_value(key, value.as_ref(), target, None, &[])
+        }
+    }
+
+    fn write_file(path: &Path, content: &str) {
+        super::write_file(path, content).unwrap();
+    }
+
+    fn parsed(path: &Path) -> Value {
+        json::parse(&std::fs::read_to_string(path).unwrap(), &mut Vec::new(), ParseOptions::default()).unwrap()
+    }
+
+
+    fn context_keys_follow_a_write() {
+        let mut fixture = Fixture::new("context-keys", false);
+        let key = "config.configurationEditing.service.testSetting";
+        assert_eq!(fixture.settings.configuration.context_keys()[key], Value::String("isSet".to_string()));
+        fixture.write("configurationEditing.service.testSetting", Some(Value::String("written".to_string())), Target::User).unwrap();
+        assert_eq!(fixture.settings.configuration.context_keys()[key], Value::String("written".to_string()));
+    }
+
+    /// A settings.json that exists but is not UTF-8 fails the write and keeps its bytes, never replaced by `{}`.
+
+    fn write_keeps_an_unreadable_settings_file() {
+        let mut fixture = Fixture::new("unreadable-settings", false);
+        let path = fixture.user("settings.json");
+        let latin1 = b"{ // caf\xe9\n  \"editor.fontSize\": 20\n}";
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(&path, latin1).unwrap();
+        assert!(fixture.write("configurationEditing.service.testSetting", Some(Value::String("value".to_string())), Target::User).is_err());
+        assert_eq!(std::fs::read(&path).unwrap(), latin1);
+    }
+
+    /// rscode#498: the workbench asks for the keys several times a frame, so the map is handed out shared, and a write
+    /// drops it with the merged models instead of handing out the keys of the layer before.
+
+    fn context_keys_are_shared_until_a_layer_changes() {
+        let mut fixture = Fixture::new("context-keys-shared", false);
+        let key = "config.configurationEditing.service.testSetting";
+        let keys = fixture.settings.configuration.context_keys();
+        assert!(std::sync::Arc::ptr_eq(&keys, &fixture.settings.configuration.context_keys()), "the same map, not a copy of it");
+        fixture.write("configurationEditing.service.testSetting", Some(Value::String("written".to_string())), Target::User).unwrap();
+        let written = fixture.settings.configuration.context_keys();
+        assert!(!std::sync::Arc::ptr_eq(&keys, &written), "dropped by the write");
+        assert_eq!(written[key], Value::String("written".to_string()));
+        // The same keys as before the write, one value changed.
+        assert_eq!(written.len(), keys.len());
+        assert!(written.keys().all(|name| keys.contains_key(name)));
+        assert_eq!(written.iter().filter(|(name, value)| keys.get(*name) != Some(*value)).map(|(name, _)| name.as_str()).collect::<Vec<_>>(), [key]);
+    }
+
+
+    fn user_settings_are_written_atomically_and_folder_settings_in_place() {
+        
+        let mut fixture = Fixture::new("atomic", true);
+        write_file(&fixture.user("settings.json"), "{}");
+        write_file(&fixture.folder("settings.json"), "{}");
+        let inode = |path: &Path| std::fs::metadata(path).unwrap().ino();
+        let (user, folder) = (inode(&fixture.user("settings.json")), inode(&fixture.folder("settings.json")));
+        fixture.write("configurationEditing.service.testSetting", Some(Value::String("value".to_string())), Target::UserLocal).unwrap();
+        fixture.write("configurationEditing.service.testSetting", Some(Value::String("value".to_string())), Target::Workspace).unwrap();
+        assert_ne!(inode(&fixture.user("settings.json")), user, "renamed over");
+        assert_eq!(inode(&fixture.folder("settings.json")), folder, "written in place");
+        assert!(!fixture.user("settings.json.vsctmp").exists());
+
+        let target = fixture.root.join("linked.json");
+        write_file(&target, "{}");
+        std::fs::remove_file(fixture.user("settings.json")).unwrap();
+        std::os::unix::fs::symlink(&target, fixture.user("settings.json")).unwrap();
+        fixture.write("configurationEditing.service.testSettingTwo", Some(Value::String("value".to_string())), Target::UserLocal).unwrap();
+        assert!(std::fs::symlink_metadata(fixture.user("settings.json")).unwrap().file_type().is_symlink());
+        assert_eq!(parsed(&target)["configurationEditing.service.testSettingTwo"], Value::String("value".to_string()));
+    }
+
+
+    fn error_cases() {
+        let mut fixture = Fixture::new("errors", true);
+        let error = fixture.write("unknown.key", Some(Value::String("value".to_string())), Target::Workspace).unwrap_err();
+        assert_eq!(error, "Unable to write to Workspace Settings because unknown.key is not a registered configuration.");
+        let error = fixture.write("configurationEditing.service.applicationSetting", Some(Value::String("value".to_string())), Target::Workspace).unwrap_err();
+        assert_eq!(error, "Unable to write configurationEditing.service.applicationSetting to Workspace Settings. This setting can be written only into User settings.");
+        let error = fixture.settings.update_value("configurationEditing.service.testSetting", Some(&Value::String("value".to_string())), Target::User, None, &["md".into()]).unwrap_err();
+        assert_eq!(error, "Unable to write to Language Settings because configurationEditing.service.testSetting is not a resource language setting.");
+
+        write_file(&fixture.user("settings.json"), ",,,,,,,,,,,,,,");
+        let error = fixture.write("configurationEditing.service.testSetting", Some(Value::String("value".to_string())), Target::User).unwrap_err();
+        assert_eq!(error, "Unable to write into user settings. Please open the user settings to correct errors/warnings in it and try again.");
+
+        write_file(&fixture.user("tasks.json"), ",,,,,,,,,,,,,,");
+        let error = fixture.write("tasks.version", Some(Value::String("1.0.0".to_string())), Target::User).unwrap_err();
+        assert_eq!(error, "Unable to write into the tasks configuration file. Please open it to correct errors/warnings in it and try again.");
+
+        let mut empty_window = Fixture::new("no-workspace", false);
+        let error = empty_window.write("configurationEditing.service.testSetting", Some(Value::String("value".to_string())), Target::Workspace).unwrap_err();
+        assert_eq!(error, "Unable to write to Workspace Settings because no workspace is opened. Please open a workspace first and try again.");
+    }
+
+
+    fn write_and_remove_settings() {
+        let mut fixture = Fixture::new("settings", true);
+        fixture.write("configurationEditing.service.testSetting", Some(Value::String("value".to_string())), Target::User).unwrap();
+        assert_eq!(parsed(&fixture.user("settings.json")), Value::Object(vec![("configurationEditing.service.testSetting".to_string(),Value::String("value".to_string()))].into_iter().collect()));
+
+        write_file(&fixture.user("settings.json"), r#"{ "my.super.setting": "my.super.value" }"#);
+        fixture.write("configurationEditing.service.testSetting", Some(Value::String("value".to_string())), Target::User).unwrap();
+        assert_eq!(parsed(&fixture.user("settings.json")), Value::Object(vec![("my.super.setting".to_string(),Value::String("my.super.value".to_string())),("configurationEditing.service.testSetting".to_string(),Value::String("value".to_string()))].into_iter().collect()));
+
+        write_file(&fixture.user("settings.json"), r#"{ "my.super.setting": "my.super.value", "configurationEditing.service.testSetting": "value" }"#);
+        fixture.write("configurationEditing.service.testSetting", None, Target::User).unwrap();
+        assert_eq!(parsed(&fixture.user("settings.json")), Value::Object(vec![("my.super.setting".to_string(),Value::String("my.super.value".to_string()))].into_iter().collect()));
+        fixture.write("configurationEditing.service.testSetting", None, Target::User).unwrap();
+        assert_eq!(parsed(&fixture.user("settings.json")), Value::Object(vec![("my.super.setting".to_string(),Value::String("my.super.value".to_string()))].into_iter().collect()));
+    }
+
+
+    fn rscode_wins_over_vscode_and_takes_writes_when_present() {
+        let mut fixture = Fixture::new("rscode", true);
+        let (test, two) = (Some("configurationEditing.service.testSetting"), Some("configurationEditing.service.testSettingTwo"));
+        write_file(&fixture.folder("settings.json"), r#"{ "configurationEditing.service.testSetting": "vscode", "configurationEditing.service.testSettingTwo": "vscode" }"#);
+        fixture.settings.reload_changed_files().unwrap();
+        fixture.write("configurationEditing.service.testSetting", Some(Value::String("written".to_string())), Target::Workspace).unwrap();
+        assert_eq!(parsed(&fixture.folder("settings.json"))["configurationEditing.service.testSetting"], "written", "without .rscode writes go to .vscode");
+
+        let rscode = fixture.root.join("folder/.rscode/settings.json");
+        write_file(&rscode, r#"{ "configurationEditing.service.testSetting": "rscode" }"#);
+        fixture.settings.reload_changed_files().expect("the .rscode file is watched");
+        assert_eq!(fixture.settings.get_value(test, &Overrides::default()), Some(Value::String("rscode".to_string())));
+        assert_eq!(fixture.settings.get_value(two, &Overrides::default()), Some(Value::String("vscode".to_string())));
+
+        fixture.write("configurationEditing.service.testSettingTwo", Some(Value::String("written".to_string())), Target::Workspace).unwrap();
+        assert_eq!(parsed(&rscode)["configurationEditing.service.testSettingTwo"], "written");
+        assert_eq!(fixture.settings.get_value(two, &Overrides::default()), Some(Value::String("written".to_string())));
+    }
+
+
+    fn a_vsrustium_folder_is_read_and_written_until_an_rscode_folder_exists() {
+        let mut fixture = Fixture::new("vsrustium", true);
+        let test = Some("configurationEditing.service.testSetting");
+        let legacy = fixture.root.join("folder/.vsrustium/settings.json");
+        write_file(&legacy, r#"{ "configurationEditing.service.testSetting": "vsrustium" }"#);
+        fixture.settings.reload_changed_files().expect("the .vsrustium file is watched");
+        assert_eq!(fixture.settings.get_value(test, &Overrides::default()), Some(Value::String("vsrustium".to_string())));
+        fixture.write("configurationEditing.service.testSettingTwo", Some(Value::String("written".to_string())), Target::Workspace).unwrap();
+        assert_eq!(parsed(&legacy)["configurationEditing.service.testSettingTwo"], "written");
+
+        write_file(&fixture.root.join("folder/.rscode/settings.json"), r#"{ "configurationEditing.service.testSetting": "rscode" }"#);
+        fixture.settings.reload_changed_files().unwrap();
+        assert_eq!(fixture.settings.get_value(test, &Overrides::default()), Some(Value::String("rscode".to_string())));
+    }
+
+
+    fn write_overridable_settings() {
+        let mut fixture = Fixture::new("overridable", true);
+        let value = Value::Object(vec![("configurationEditing.service.testSetting".to_string(),Value::String("overridden value".to_string()))].into_iter().collect());
+        fixture.write("[language]", Some(value.clone()), Target::User).unwrap();
+        assert_eq!(parsed(&fixture.user("settings.json"))["[language]"], value);
+        fixture.write("[language]", Some(value.clone()), Target::Workspace).unwrap();
+        assert_eq!(parsed(&fixture.folder("settings.json"))["[language]"], value);
+        let resource = fixture.folder("settings.json");
+        fixture.settings.update_value("[language]", Some(&value), Target::WorkspaceFolder, Some(&resource), &[]).unwrap();
+        assert_eq!(parsed(&fixture.folder("settings.json"))["[language]"], value);
+    }
+
+
+    fn write_standalone_settings() {
+        let mut fixture = Fixture::new("standalone", true);
+        fixture.write("tasks.service.testSetting", Some(Value::String("value".to_string())), Target::Workspace).unwrap();
+        assert_eq!(parsed(&fixture.folder("tasks.json"))["service.testSetting"], "value");
+        fixture.write("tasks.service.testSetting", Some(Value::String("value".to_string())), Target::User).unwrap();
+        assert_eq!(parsed(&fixture.user("tasks.json"))["service.testSetting"], "value");
+
+        for (path, target) in [(fixture.folder("tasks.json"), Target::Workspace), (fixture.user("tasks.json"), Target::User), (fixture.user("mcp.json"), Target::User)] {
+            write_file(&path, r#"{ "my.super.setting": "my.super.value" }"#);
+            let key = if path.ends_with("mcp.json") { "mcp.service.testSetting" } else { "tasks.service.testSetting" };
+            fixture.write(key, Some(Value::String("value".to_string())), target).unwrap();
+            assert_eq!(parsed(&path), Value::Object(vec![("my.super.setting".to_string(),Value::String("my.super.value".to_string())),("service.testSetting".to_string(),Value::String("value".to_string()))].into_iter().collect()));
+        }
+
+        let tasks = Value::Object(vec![("version".to_string(),Value::String("1.0.0".to_string())),("tasks".to_string(),Value::Array(vec![Value::Object(vec![("taskName".to_string(),Value::String("myTask".to_string()))].into_iter().collect())]))].into_iter().collect());
+        for (path, target) in [(fixture.folder("tasks.json"), Target::Workspace), (fixture.user("tasks.json"), Target::User)] {
+            for existing in [None, Some(r#"{ "my.super.setting": "my.super.value" }"#), Some(r#"{ "my.super.setting": "#)] {
+                match existing {
+                    Some(content) => write_file(&path, content),
+                    None => std::fs::remove_file(&path).unwrap(),
+                }
+                fixture.write("tasks", Some(tasks.clone()), target).unwrap();
+                assert_eq!(parsed(&path)["version"], "1.0.0");
+                assert_eq!(parsed(&path)["tasks"][0]["taskName"], "myTask");
+            }
+            write_file(&path, "{\n\t\"version\": \"1.0.0\",\n\t\"tasks\": [\n\t\t{\n\t\t\t\"taskName\": \"myTask1\"\n\t\t},\n\t\t{\n\t\t\t\"taskName\": \"myTask2\"\n\t\t}\n\t]\n}");
+            fixture.write("tasks", Some(Value::Object(vec![("version".to_string(),Value::String("1.0.0".to_string())),("tasks".to_string(),Value::Array(vec![Value::Object(vec![("taskName".to_string(),Value::String("myTask1".to_string()))].into_iter().collect())]))].into_iter().collect())), target).unwrap();
+            assert_eq!(std::fs::read_to_string(&path).unwrap(), "{\n\t\"version\": \"1.0.0\",\n\t\"tasks\": [\n\t\t{\n\t\t\t\"taskName\": \"myTask1\"\n\t\t}\n\t]\n}");
+        }
+    }
+
+
+    fn writes_keep_comments_and_layout() {
+        let mut fixture = Fixture::new("layout", false);
+        write_file(&fixture.user("settings.json"), "{\n    // keep me\n    \"a.b\": 1\n}\n");
+        fixture.write("configurationEditing.service.testSetting", Some(Value::String("value".to_string())), Target::User).unwrap();
+        assert_eq!(std::fs::read_to_string(fixture.user("settings.json")).unwrap(), "{\n    // keep me\n    \"a.b\": 1,\n    \"configurationEditing.service.testSetting\": \"value\"\n}\n");
+    }
+
+
+    fn a_new_file_is_indented_with_the_configured_tab_size() {
+        let mut fixture = Fixture::new("tab-size", true);
+        fixture.write("editor.tabSize", Some(Value::from(3)), Target::User).unwrap();
+        fixture.write("configurationEditing.service.testSetting", Some(Value::String("value".to_string())), Target::Workspace).unwrap();
+        assert_eq!(std::fs::read_to_string(fixture.folder("settings.json")).unwrap(), "{\n   \"configurationEditing.service.testSetting\": \"value\"\n}");
+    }
+
+
+    fn values_layer_and_report_changes() {
+        let mut fixture = Fixture::new("layers", true);
+        let get = |settings: &Settings, overrides: &Overrides| settings.get_value(Some("configurationEditing.service.languageSetting"), overrides);
+        assert_eq!(get(&fixture.settings, &Overrides::default()), Some(Value::String("isSet".to_string())));
+
+        let change = fixture.write("configurationEditing.service.languageSetting", Some(Value::String("user".to_string())), Target::User).unwrap();
+        assert_eq!(change.keys, ["configurationEditing.service.languageSetting"]);
+        assert_eq!(get(&fixture.settings, &Overrides::default()), Some(Value::String("user".to_string())));
+
+        fixture.write("configurationEditing.service.languageSetting", Some(Value::String("workspace".to_string())), Target::Workspace).unwrap();
+        assert_eq!(get(&fixture.settings, &Overrides::default()), Some(Value::String("workspace".to_string())));
+
+        let change = fixture.settings.update_value("configurationEditing.service.languageSetting", Some(&Value::String("markdown".to_string())), Target::User, None, &["markdown".into()]).unwrap();
+        assert_eq!(change.overrides, [("markdown".to_string(), vec!["configurationEditing.service.languageSetting".to_string()])]);
+        let markdown = Overrides { resource: None, override_identifier: Some("markdown") };
+        assert_eq!(get(&fixture.settings, &markdown), Some(Value::String("markdown".to_string())), "a user language value beats a workspace value");
+    }
+
+
+    fn a_write_without_target_goes_where_the_key_is_set() {
+        let key = "configurationEditing.service.windowSetting";
+        let mut fixture = Fixture::new("derived", true);
+        fixture.settings.update_value_derived(key, Some(&Value::String("user".to_string()))).unwrap();
+        assert_eq!(parsed(&fixture.user("settings.json"))[key], "user");
+        let change = fixture.settings.update_value_derived(key, Some(&Value::String("isSet".to_string()))).unwrap();
+        assert_eq!(change.keys, [key]);
+        assert_eq!(parsed(&fixture.user("settings.json")), Value::Object(vec![].into_iter().collect()), "the default value removes the user key");
+
+        write_file(&fixture.folder("settings.json"), &Value::Object(vec![(key.to_string(),Value::String("folder".to_string()))].into_iter().collect()).to_string());
+        fixture.settings.reload_changed_files();
+        fixture.settings.update_value_derived(key, Some(&Value::String("workspace".to_string()))).unwrap();
+        assert_eq!(parsed(&fixture.folder("settings.json"))[key], "workspace");
+        assert_eq!(parsed(&fixture.user("settings.json")), Value::Object(vec![].into_iter().collect()), "a key set in the folder is written there");
+        assert!(fixture.settings.update_value_derived(key, Some(&Value::String("workspace".to_string()))).unwrap().keys.is_empty(), "an unchanged value writes nothing");
+    }
+
+
+    fn edits_on_disk_are_reloaded() {
+        let mut fixture = Fixture::new("reload", true);
+        assert!(fixture.settings.reload_changed_files().is_none());
+        write_file(&fixture.user("settings.json"), r#"{ "configurationEditing.service.testSetting": "edited" }"#);
+        let change = fixture.settings.reload_changed_files().expect("the new file is noticed");
+        assert_eq!(change.keys, ["configurationEditing.service.testSetting"]);
+        assert_eq!(fixture.settings.get_value(Some("configurationEditing.service.testSetting"), &Overrides::default()), Some(Value::String("edited".to_string())));
+
+        write_file(&fixture.folder("settings.json"), r#"{ "configurationEditing.service.testSettingTwo": "folder", "configurationEditing.service.applicationSetting": "ignored" }"#);
+        let change = fixture.settings.reload_changed_files().expect("the folder file is noticed");
+        // Upstream compares the raw models, so the ignored key is still reported as changed.
+        assert_eq!(change.keys, ["configurationEditing.service.testSettingTwo", "configurationEditing.service.applicationSetting"]);
+        let application = fixture.settings.get_value(Some("configurationEditing.service.applicationSetting"), &Overrides::default());
+        assert_eq!(application, Some(Value::String("isSet".to_string())), "application settings are not read from a folder");
+        assert!(fixture.settings.reload_changed_files().is_none());
+    }
+
+    /// platform/configuration's configurationService.test.ts cases that read one user settings file.
+
+    fn platform_configuration_service_cases() {
+        let root = std::env::temp_dir().join(format!("config-service-platform-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let load = || {
+            let mut registry = Registry::core();
+            let properties = Value::Object(vec![("configuration.service.testSetting".to_string(),Value::Object(vec![("type".to_string(),Value::String("string".to_string())),("default".to_string(),Value::String("isSet".to_string()))].into_iter().collect())),("lookup.service.testNullSetting".to_string(),Value::Object(vec![("type".to_string(),Value::String("null".to_string()))].into_iter().collect()))].into_iter().collect());
+            registry.register_configuration("test", &Value::Object(vec![("contributes".to_string(),Value::Object(vec![("configuration".to_string(),Value::Object(vec![("id".to_string(),Value::String("_test".to_string())),("properties".to_string(),properties.clone().into())].into_iter().collect()))].into_iter().collect()))].into_iter().collect()));
+            registry.finish();
+            Settings::load(registry, root.join("User"), None)
+        };
+        let settings_file = root.join("User/settings.json");
+        let value = |settings: &Settings, key: &str| settings.get_value(Some(key), &Overrides::default());
+
+        let mut settings = load();
+        assert_eq!(value(&settings, "configuration.service.testSetting"), Some(Value::String("isSet".to_string())), "missing file does not explode, model defaults");
+
+        write_file(&settings_file, r#"{ "foo": "bar", "testworkbench.editor.tabs": true }"#);
+        settings.reload_changed_files().expect("the created file fires a change");
+        assert_eq!(value(&settings, "foo"), Some(Value::String("bar".to_string())));
+        assert_eq!(value(&settings, "testworkbench"), Some(Value::Object(vec![("editor".to_string(),Value::Object(vec![("tabs".to_string(),Value::from(true))].into_iter().collect()))].into_iter().collect())), "config gets flattened");
+
+        write_file(&settings_file, ",,,,");
+        assert!(load().get_value(None, &Overrides::default()).is_some(), "error case does not explode");
+
+        let missing = settings.configuration.inspect("something.missing", &Overrides::default());
+        assert_eq!((missing.value, missing.default_value, missing.user_local.value), (None, None, None));
+
+        write_file(&settings_file, r#"{ "configuration.service.testSetting": "bar" }"#);
+        settings.reload_changed_files().unwrap();
+        let lookup = settings.configuration.inspect("configuration.service.testSetting", &Overrides::default());
+        assert_eq!((lookup.value, lookup.default_value, lookup.user_local.value), (Some(Value::String("bar".to_string())), Some(Value::String("isSet".to_string())), Some(Value::String("bar".to_string()))));
+
+        let null = settings.configuration.inspect("lookup.service.testNullSetting", &Overrides::default());
+        assert_eq!((null.value, null.default_value, null.user_local.value), (Some(Value::Null), Some(Value::Null), None));
+        write_file(&settings_file, r#"{ "lookup.service.testNullSetting": null }"#);
+        settings.reload_changed_files().unwrap();
+        let null = settings.configuration.inspect("lookup.service.testNullSetting", &Overrides::default());
+        assert_eq!((null.value, null.default_value, null.user_local.value), (Some(Value::Null), Some(Value::Null), Some(Value::Null)), "lookup with null");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+
+    fn a_workspace_file_is_the_workspace_layer() {
+        let mut fixture = Fixture::with_workspace("multi-root", |root| {
+            let file = root.join("test.code-workspace");
+            let settings = r#""settings": { "configurationEditing.service.windowSetting": "workspace" }"#;
+            write_file(&file, &format!(r#"{{ "folders": [{{ "path": "folder" }}, {{ "path": "folder2" }}], {settings}, "launch": {{ "version": "0.2.0" }} }}"#));
+            Some(Workspace::from_file(file))
+        });
+        let window = Some("configurationEditing.service.windowSetting");
+        assert_eq!(fixture.settings.get_value(window, &Overrides::default()), Some(Value::String("workspace".to_string())));
+        assert_eq!(fixture.settings.get_value(Some("launch.version"), &Overrides::default()), Some(Value::String("0.2.0".to_string())));
+
+        let folder2 = fixture.root.join("folder2/.vscode/settings.json");
+        write_file(&folder2, r#"{ "configurationEditing.service.windowSetting": "folder", "configurationEditing.service.languageSetting": "folder2" }"#);
+        fixture.settings.reload_changed_files().expect("the second folder's file is noticed");
+        let in_folder2 = Overrides { resource: Some(&folder2), override_identifier: None };
+        assert_eq!(fixture.settings.get_value(window, &in_folder2), Some(Value::String("workspace".to_string())), "window settings are not read from a folder of a workspace");
+        let language = Some("configurationEditing.service.languageSetting");
+        assert_eq!(fixture.settings.get_value(language, &in_folder2), Some(Value::String("folder2".to_string())));
+        assert_eq!(fixture.settings.get_value(language, &Overrides::default()), Some(Value::String("isSet".to_string())));
+
+        fixture.write("configurationEditing.service.testSetting", Some(Value::String("value".to_string())), Target::Workspace).unwrap();
+        fixture.write("tasks.version", Some(Value::String("2.0.0".to_string())), Target::Workspace).unwrap();
+        let file = parsed(&fixture.root.join("test.code-workspace"));
+        assert_eq!(file["settings"]["configurationEditing.service.testSetting"], "value");
+        assert_eq!(file["tasks"]["version"], "2.0.0");
+        assert_eq!(file["folders"][1]["path"], "folder2");
+        assert_eq!(fixture.settings.get_value(Some("configurationEditing.service.testSetting"), &Overrides::default()), Some(Value::String("value".to_string())));
+
+        let resource = fixture.root.join("folder2/a.txt");
+        fixture.settings.update_value("configurationEditing.service.languageSetting", Some(&Value::String("two".to_string())), Target::WorkspaceFolder, Some(&resource), &[]).unwrap();
+        assert_eq!(parsed(&folder2)["configurationEditing.service.languageSetting"], "two");
+        let error = fixture.settings.update_value("configurationEditing.service.testSetting", Some(&Value::String("two".to_string())), Target::WorkspaceFolder, Some(&resource), &[]).unwrap_err();
+        assert_eq!(error, "Unable to write to Folder Settings because configurationEditing.service.testSetting does not support the folder resource scope.");
+    }
+
+
+    fn an_untrusted_window_skips_restricted_and_unregistered_workspace_settings() {
+        let mut fixture = Fixture::new("trust", true);
+        let folder_settings = r#"{ "configurationEditing.service.restrictedSetting": "folder", "configurationEditing.service.testSetting": "folder", "unregistered.setting": "folder" }"#;
+        write_file(&fixture.folder("settings.json"), folder_settings);
+        write_file(&fixture.user("settings.json"), r#"{ "configurationEditing.service.restrictedSetting": "user" }"#);
+        fixture.settings.reload_changed_files();
+        let value = |fixture: &Fixture, key| fixture.settings.get_value(Some(key), &Overrides::default());
+        assert_eq!(value(&fixture, "configurationEditing.service.restrictedSetting"), Some(Value::String("folder".to_string())));
+        assert_eq!(value(&fixture, "unregistered.setting"), Some(Value::String("folder".to_string())));
+
+        let change = fixture.settings.update_workspace_trust(false);
+        assert!(change.keys.contains(&"configurationEditing.service.restrictedSetting".to_owned()));
+        assert!(!change.keys.contains(&"configurationEditing.service.testSetting".to_owned()));
+        assert_eq!(value(&fixture, "configurationEditing.service.restrictedSetting"), Some(Value::String("user".to_string())));
+        assert_eq!(value(&fixture, "unregistered.setting"), None);
+        assert_eq!(value(&fixture, "configurationEditing.service.testSetting"), Some(Value::String("folder".to_string())));
+
+        fixture.settings.update_workspace_trust(true);
+        assert_eq!(value(&fixture, "configurationEditing.service.restrictedSetting"), Some(Value::String("folder".to_string())));
+    }
+
+    /// `FolderConfiguration` of a folder of another scheme: its files as the provider read them, also the workspace
+    /// layer of a folder window, kept across a trust change, never read or watched on the disk at its path.
+
+    fn a_folder_of_another_scheme_takes_its_settings_from_its_provider() {
+        let memfs = |root: &Path| crate::workspace::WorkspaceFolder::new(crate::uri::Uri::parse(&format!("memfs:{}", root.join("folder").to_string_lossy())).unwrap(), "folder".into());
+        let mut fixture = Fixture::with_workspace("provider-folder", |root| Some(Workspace { file: None, folders: vec![memfs(root)], transient: false }));
+        write_file(&fixture.folder("settings.json"), r#"{ "configurationEditing.service.testSetting": "disk" }"#);
+        let folder = fixture.root.join("folder");
+        let value = |fixture: &Fixture| fixture.settings.get_value(Some("configurationEditing.service.testSetting"), &Overrides::default());
+        assert_eq!(value(&fixture), Some(Value::String("isSet".to_string())));
+        let files = HashMap::from([(".vscode/settings.json".to_owned(), r#"{ "configurationEditing.service.testSetting": "provider" }"#.to_owned())]);
+        let change = fixture.settings.set_provider_folder(&folder, files);
+        assert_eq!(change.keys, ["configurationEditing.service.testSetting"]);
+        assert_eq!(value(&fixture), Some(Value::String("provider".to_string())));
+        fixture.settings.update_workspace_trust(true);
+        assert_eq!(value(&fixture), Some(Value::String("provider".to_string())), "read again from the provider's files, not the disk");
+        assert!(fixture.settings.watched_files().iter().all(|file| !file.starts_with(&folder)));
+        assert!(Settings::folder_config_files().contains(&".vscode/settings.json".to_owned()));
+    }
+
+    /// workspace.ts `IWorkspaceFolder` of another scheme: its files are behind its file system provider, so the
+    /// folder at the same path on disk gives no settings layer, no watched files and no settings file to create, when
+    /// the folders are loaded, replaced (`set_workspace`) or changed (`set_workspace_folders`).
+
+    fn a_folder_of_another_scheme_is_not_read_from_the_disk() {
+        use crate::workspace::WorkspaceFolder;
+        let vfs = |root: &Path| WorkspaceFolder::new(crate::uri::Uri::new("vscode-vfs", "github", &crate::uri::Uri::file(&root.join("vfs").to_string_lossy()).path, "", "").unwrap(), "vfs".into());
+        let file = |root: &Path| WorkspaceFolder::file(root.join("folder"), "folder".into());
+        let workspace = |root: &Path| Workspace { file: Some(root.join("w.code-workspace")), folders: vec![vfs(root), file(root)], transient: false };
+        let mut fixture = Fixture::with_workspace("vfs-folder", |root| Some(workspace(root)));
+        let root = fixture.root.clone();
+        std::fs::create_dir_all(root.join("vfs/.vscode")).unwrap();
+        std::fs::write(root.join("vfs/.vscode/settings.json"), r#"{ "files.trimFinalNewlines": true }"#).unwrap();
+        std::fs::create_dir_all(root.join("folder/.vscode")).unwrap();
+        std::fs::write(root.join("folder/.vscode/settings.json"), r#"{ "files.trimFinalNewlines": true }"#).unwrap();
+        let in_vfs = root.join("vfs/a.txt");
+        let read = |settings: &Settings, resource: &Path| settings.get_value(Some("files.trimFinalNewlines"), &Overrides { resource: Some(resource), ..Overrides::default() });
+        let check = |settings: &Settings, when: &str| {
+            assert_eq!(read(settings, &root.join("folder/a.txt")), Some(Value::from(true)), "{when}: the file folder's layer");
+            assert_eq!(read(settings, &in_vfs), Some(Value::from(false)), "{when}: no layer from the disk under the vfs folder's path");
+            assert!(!settings.watched_files().iter().any(|path| path.starts_with(root.join("vfs"))), "{when}: none of its files watched");
+            assert_eq!(settings.create_settings_if_not_exists(Target::WorkspaceFolder, Some(&in_vfs)), None, "{when}: no folder settings file");
+        };
+        fixture.settings = Settings::load(Registry::with_extensions(&[]), root.join("User"), Some(workspace(&root)));
+        check(&fixture.settings, "loaded");
+        fixture.settings = Settings::load(Registry::with_extensions(&[]), root.join("User"), None);
+        fixture.settings.set_workspace(workspace(&root));
+        check(&fixture.settings, "set_workspace");
+        fixture.settings.set_workspace_folders(vec![vfs(&root)]);
+        assert_eq!(read(&fixture.settings, &root.join("folder/a.txt")), Some(Value::from(false)), "a removed file folder's layer goes");
+        fixture.settings.set_workspace_folders(vec![file(&root), vfs(&root)]);
+        check(&fixture.settings, "set_workspace_folders");
+    }
+
+    /// `getWorkspaceFolder(URI.file(path))` keys by scheme: a local file under a folder of another scheme nested in a
+    /// `file` folder still takes the `file` folder's settings, and its folder settings are that folder's.
+
+    fn a_local_file_under_a_nested_folder_of_another_scheme_takes_its_file_folders_settings() {
+        use crate::workspace::WorkspaceFolder;
+        let workspace = |root: &Path| {
+            let vfs = WorkspaceFolder::new(crate::uri::Uri::new("vscode-vfs", "github", &crate::uri::Uri::file(&root.join("folder/vfs").to_string_lossy()).path, "", "").unwrap(), "vfs".into());
+            Workspace { file: Some(root.join("w.code-workspace")), folders: vec![WorkspaceFolder::file(root.join("folder"), "folder".into()), vfs], transient: false }
+        };
+        let mut fixture = Fixture::with_workspace("nested-vfs-folder", |root| Some(workspace(root)));
+        let root = fixture.root.clone();
+        std::fs::create_dir_all(root.join("folder/.vscode")).unwrap();
+        std::fs::write(root.join("folder/.vscode/settings.json"), r#"{ "files.trimFinalNewlines": true }"#).unwrap();
+        fixture.settings = Settings::load(Registry::with_extensions(&[]), root.join("User"), Some(workspace(&root)));
+        let resource = root.join("folder/vfs/a.txt");
+        assert_eq!(fixture.settings.get_value(Some("files.trimFinalNewlines"), &Overrides { resource: Some(&resource), ..Overrides::default() }), Some(Value::from(true)));
+        assert_eq!(fixture.settings.create_settings_if_not_exists(Target::WorkspaceFolder, Some(&resource)), Some(Ok(root.join("folder/.vscode/settings.json"))));
+        // preferences.contribution.ts `_workbench.action.openFolderSettings` of the vfs folder targets that folder, not the
+        // `file` folder around it.
+        let vfs = root.join("folder/vfs");
+        assert_eq!(fixture.settings.create_settings_if_not_exists(Target::WorkspaceFolder, Some(&vfs)), None);
+        let written = fixture.settings.update_value("files.trimFinalNewlines", Some(&Value::from(false)), Target::WorkspaceFolder, Some(&vfs), &[]);
+        assert_eq!(written.err().as_deref(), Some("Unable to write to Folder Settings because no resource is provided."));
+        // A `file` folder at the vfs folder's path too: the shared path is the `file` folder's.
+        let mut both = workspace(&root);
+        both.folders.push(WorkspaceFolder::file(vfs.clone(), "local".into()));
+        fixture.settings = Settings::load(Registry::with_extensions(&[]), root.join("User"), Some(both));
+        assert_eq!(fixture.settings.create_settings_if_not_exists(Target::WorkspaceFolder, Some(&vfs)), Some(Ok(vfs.join(".vscode/settings.json"))));
+    }
+
+pub fn run(){context_keys_follow_a_write();write_keeps_an_unreadable_settings_file();context_keys_are_shared_until_a_layer_changes();user_settings_are_written_atomically_and_folder_settings_in_place();error_cases();write_and_remove_settings();rscode_wins_over_vscode_and_takes_writes_when_present();a_vsrustium_folder_is_read_and_written_until_an_rscode_folder_exists();write_overridable_settings();write_standalone_settings();writes_keep_comments_and_layout();a_new_file_is_indented_with_the_configured_tab_size();values_layer_and_report_changes();a_write_without_target_goes_where_the_key_is_set();edits_on_disk_are_reloaded();platform_configuration_service_cases();a_workspace_file_is_the_workspace_layer();an_untrusted_window_skips_restricted_and_unregistered_workspace_settings();a_folder_of_another_scheme_takes_its_settings_from_its_provider();a_folder_of_another_scheme_is_not_read_from_the_disk();a_local_file_under_a_nested_folder_of_another_scheme_takes_its_file_folders_settings();}

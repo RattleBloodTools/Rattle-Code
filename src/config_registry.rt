@@ -1,0 +1,593 @@
+// Adapted from RSCode: native/crates/config/src/registry.rs
+//! platform/configuration/common/configurationRegistry.ts and the `configuration` and `configurationDefaults`
+//! extension points of workbench/api/common/configurationExtensionPoint.ts: every registered setting with its
+//! schema, scope and default, and the defaults model built from them.
+
+use std::collections::HashMap;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, LazyLock};
+
+use crate::json_value::{Map, Value};
+
+use crate::external_terminal;
+use crate::config_model::{ConfigurationModel, is_override_key};
+
+/// `ConfigurationScope`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Scope {
+    Application = 1,
+    Machine = 2,
+    ApplicationMachine = 3,
+    Window = 4,
+    Resource = 5,
+    LanguageOverridable = 6,
+    MachineOverridable = 7,
+}
+
+impl Scope {
+    fn from_number(value: &Value) -> Option<Scope> {
+        Some(match value.as_u64()? {
+            1 => Scope::Application,
+            2 => Scope::Machine,
+            3 => Scope::ApplicationMachine,
+            4 => Scope::Window,
+            5 => Scope::Resource,
+            6 => Scope::LanguageOverridable,
+            7 => Scope::MachineOverridable,
+            _ => return None,
+        })
+    }
+
+    /// `parseScope`: what an extension's package.json may say; anything else, `application-machine` included, is WINDOW.
+    fn parse(scope: &str) -> Scope {
+        match scope {
+            "application" => Scope::Application,
+            "machine" => Scope::Machine,
+            "resource" => Scope::Resource,
+            "machine-overridable" => Scope::MachineOverridable,
+            "language-overridable" => Scope::LanguageOverridable,
+            _ => Scope::Window,
+        }
+    }
+}
+
+/// `APPLICATION_SCOPES`, `WORKSPACE_SCOPES` and `FOLDER_SCOPES` of workbench/services/configuration/common/configuration.ts.
+pub const APPLICATION_SCOPES: [Scope; 2] = [Scope::Application, Scope::ApplicationMachine];
+pub const PROFILE_SCOPES: [Scope; 5] = [Scope::Machine, Scope::Window, Scope::Resource, Scope::LanguageOverridable, Scope::MachineOverridable];
+pub const WORKSPACE_SCOPES: [Scope; 4] = [Scope::Window, Scope::Resource, Scope::LanguageOverridable, Scope::MachineOverridable];
+pub const FOLDER_SCOPES: [Scope; 3] = [Scope::Resource, Scope::LanguageOverridable, Scope::MachineOverridable];
+
+/// An extension point's `collector.warn` or `collector.error` message.
+#[derive(Clone, Debug, PartialEq)]
+pub enum CollectorMessage {
+    Warning(String),
+    Error(String),
+}
+
+/// `IRegisteredConfigurationPropertySchema`: the schema as registered, plus what the registry derives from it.
+#[derive(Clone, Debug)]
+pub struct Property {
+    pub schema: Arc<Value>,
+    /// WINDOW for `[lang]` properties, whose scope upstream leaves unset.
+    pub scope: Scope,
+    pub restricted: bool,
+    pub default: Value,
+    /// `defaultDefaultValue`: the default before any `configurationDefaults` contribution.
+    default_default: Option<Value>,
+    /// The contributing extension id; `None` for core settings.
+    pub source: Option<String>,
+}
+
+#[derive(Clone, Default)]
+pub struct Registry {
+    keys: Arc<Vec<String>>,
+    properties: Arc<HashMap<String, Property>>,
+    /// `configurationDefaultsOverrides`: the merged value each key's `configurationDefaults` contributions give it.
+    default_overrides: Vec<(String, Value, Option<String>)>,
+    /// `registerOverrideIdentifiers`: the language ids languagesRegistry.ts registers.
+    pub override_identifiers: Vec<String>,
+    /// `getExcludedConfigurationProperties`: the schemas of `included: false` properties, which only policies read.
+    pub excluded: HashMap<String, Arc<Value>>,
+    /// The extensions' `contributes.commands`, id and title, which keybindings.json may name.
+    pub extension_commands: Vec<(String, String)>,
+    /// codeActionsContribution.ts `_allProvidedCodeActionKinds`, for the keybindings schema's `kind` suggestions.
+    pub code_action_kinds: Vec<String>,
+    /// inlineCompletions.contribution.ts: `inlineCompletionProviderGetMatcher` of every inline completion provider.
+    pub inline_completion_providers: Vec<String>,
+    /// The extensions' `contributes.colors`, `semanticTokenTypes` and `semanticTokenModifiers` entries and their
+    /// debuggers, which the workbench-colors, token-styling and launch schemas list.
+    pub colors: Vec<Value>,
+    pub semantic_token_types: Vec<Value>,
+    pub semantic_token_modifiers: Vec<Value>,
+    pub debuggers: Vec<crate::debuggers::Debugger>,
+    /// The `configuration` and `configurationDefaults` points' collector messages, by extension id.
+    pub messages: Vec<(String, CollectorMessage)>,
+    /// Cached `default_model()` for the immutable empty-extensions core registry; cleared on any mutation.
+    cached_default_model: Option<Arc<ConfigurationModel>>,
+    /// Cached `config.*` context keys for `cached_default_model`.
+    cached_context_keys: Option<Arc<HashMap<String, Value>>>,
+}
+
+/// The core settings of VS Code 1.147.0 as its registry holds them, dumped with port/tools/generate/dump-settings.
+const CORE_SETTINGS: &str = include_str!("settings-data/core-settings.json");
+/// The core settings a `stable` build registers differently (`product.quality` gates their default or `included`),
+/// dumped with port/tools/generate/dump-settings; null for one it does not register.
+const STABLE_SETTINGS: &str = include_str!("settings-data/core-settings-stable.json");
+/// RSCode's own settings, in the same shape.
+const PORT_SETTINGS: &str = include_str!("settings-data/port-settings.json");
+
+static STABLE_QUALITY: AtomicBool = AtomicBool::new(false);
+
+/// The product is a `stable` build: every `Registry::core` after this registers the stable settings.
+pub fn use_stable_quality() {
+    STABLE_QUALITY.store(true, Ordering::Relaxed);
+}
+
+impl Registry {
+    /// The core settings and the language defaults of editor/common/languages/modesRegistry.ts.
+    pub fn core() -> Registry {
+        Registry::core_of_quality(STABLE_QUALITY.load(Ordering::Relaxed))
+    }
+
+    fn core_of_quality(stable: bool) -> Registry {
+        static CORE_OSS: LazyLock<Registry> = LazyLock::new(|| Registry::build_core(false));
+        static CORE_STABLE: LazyLock<Registry> = LazyLock::new(|| Registry::build_core(true));
+        if stable { CORE_STABLE.clone() } else { CORE_OSS.clone() }
+    }
+
+    fn build_core(stable: bool) -> Registry {
+        let mut registry = Registry::default();
+        let Value::Object(mut settings) = crate::json_value::parse_strict(CORE_SETTINGS).expect("core-settings.json is JSON") else {
+            unreachable!("core-settings.json holds an object")
+        };
+        if stable {
+            let Value::Object(stable_settings) = crate::json_value::parse_strict(STABLE_SETTINGS).expect("core-settings-stable.json is JSON") else {
+                unreachable!("core-settings-stable.json holds an object")
+            };
+            for (key, schema) in stable_settings {
+                match schema {
+                    Value::Null => settings.remove(&key),
+                    schema => settings.insert(key, schema),
+                };
+            }
+        }
+        let Value::Object(port) = crate::json_value::parse_strict(PORT_SETTINGS).expect("port-settings.json is JSON") else {
+            unreachable!("port-settings.json holds an object")
+        };
+        settings.extend(port);
+        if false {
+            settings.extend(windows_settings());
+        }
+        if !false {
+            settings.extend(windows_and_linux_settings());
+        }
+        // externalTerminal.contribution.ts: the external terminal settings default to the platform's terminal.
+        for (key, default) in [
+            ("terminal.external.windowsExec", external_terminal::default_windows_terminal()),
+            ("terminal.external.osxExec", external_terminal::DEFAULT_TERMINAL_OSX.to_owned()),
+            ("terminal.external.linuxExec", external_terminal::default_linux_terminal()),
+        ] {
+            if let Some(Value::Object(schema)) = settings.get_mut(key) {
+                schema.insert("default".into(), Value::String(default));
+            }
+        }
+        for (key, schema) in settings {
+            if schema["included"] == false {
+                registry.excluded.insert(key, Arc::new(schema));
+                continue;
+            }
+            let scope = Scope::from_number(&schema["scope"]).unwrap_or(Scope::Window);
+            let restricted = schema["restricted"].as_bool().unwrap_or(false);
+            let default = schema.get("default").cloned();
+            registry.insert(key, Property { scope, restricted, default: Value::Null, default_default: default, source: None, schema: Arc::new(schema) });
+        }
+        // Port addition (port/notes.md "Update feed"): upstream's channel is the build's quality, so it is the default.
+        let channel = if stable { "latest" } else { "pre-release" };
+        let schema = crate::json_value::Value::Object(vec![("type".to_owned(), crate::json_value::Value::from(("string").clone())), ("enum".to_owned(), crate::json_value::Value::Array(vec![crate::json_value::Value::from(("latest").clone()), crate::json_value::Value::from(("pre-release").clone())])), ("default".to_owned(), crate::json_value::Value::from((channel).clone())), ("scope".to_owned(), crate::json_value::Value::from((1).clone())), ("description".to_owned(), crate::json_value::Value::from(("Configure which releases you receive updates from. The updates are fetched from the GitHub releases of RSCode.").clone())), ("enumDescriptions".to_owned(), crate::json_value::Value::Array(vec![crate::json_value::Value::from(("Receive only releases that are not marked as pre-release.").clone()), crate::json_value::Value::from(("Receive pre-releases too, and any newer release.").clone())])), ("tags".to_owned(), crate::json_value::Value::Array(vec![crate::json_value::Value::from(("usesOnlineServices").clone())])), ("section".to_owned(), crate::json_value::Value::Object(vec![("id".to_owned(), crate::json_value::Value::from(("update").clone())), ("title".to_owned(), crate::json_value::Value::from(("Update").clone())), ("order".to_owned(), crate::json_value::Value::from((15).clone()))].into_iter().collect())), ("restricted".to_owned(), crate::json_value::Value::from((false).clone()))].into_iter().collect());
+        registry.insert("update.releaseChannel".into(), Property { scope: Scope::Application, restricted: false, default: Value::Null, default_default: Some(crate::json_value::Value::from((channel).clone())), source: None, schema: Arc::new(schema) });
+        registry.register_defaults(
+            &crate::json_value::Value::Object(vec![("[plaintext]".to_owned(), crate::json_value::Value::Object(vec![("editor.unicodeHighlight.ambiguousCharacters".to_owned(), crate::json_value::Value::from((false).clone())), ("editor.unicodeHighlight.invisibleCharacters".to_owned(), crate::json_value::Value::from((false).clone()))].into_iter().collect())), ("[go]".to_owned(), crate::json_value::Value::Object(vec![("editor.insertSpaces".to_owned(), crate::json_value::Value::from((false).clone()))].into_iter().collect())), ("[makefile]".to_owned(), crate::json_value::Value::Object(vec![("editor.insertSpaces".to_owned(), crate::json_value::Value::from((false).clone()))].into_iter().collect())), ("[shellscript]".to_owned(), crate::json_value::Value::Object(vec![("files.eol".to_owned(), crate::json_value::Value::from(("\n").clone()))].into_iter().collect())), ("[yaml]".to_owned(), crate::json_value::Value::Object(vec![("editor.insertSpaces".to_owned(), crate::json_value::Value::from((true).clone())), ("editor.tabSize".to_owned(), crate::json_value::Value::from((2).clone()))].into_iter().collect()))].into_iter().collect()),
+            None,
+        );
+        registry
+    }
+
+    /// The core settings plus what each extension (id, package.json) contributes, defaults resolved.
+    pub fn with_extensions(extensions: &[(&str, &Value)]) -> Registry {
+        if extensions.is_empty() {
+            static EMPTY_OSS: LazyLock<Registry> = LazyLock::new(|| Registry::build_with_extensions(false, &[]));
+            static EMPTY_STABLE: LazyLock<Registry> = LazyLock::new(|| Registry::build_with_extensions(true, &[]));
+            return if STABLE_QUALITY.load(Ordering::Relaxed) { EMPTY_STABLE.clone() } else { EMPTY_OSS.clone() };
+        }
+        Registry::build_with_extensions(STABLE_QUALITY.load(Ordering::Relaxed), extensions)
+    }
+
+    fn build_with_extensions(stable: bool, extensions: &[(&str, &Value)]) -> Registry {
+        let mut registry = Registry::core_of_quality(stable);
+        for (id, description) in extensions {
+            registry.register_configuration(id, description);
+        }
+        for (id, description) in extensions {
+            registry.register_configuration_defaults(id, description);
+        }
+        // The core plaintext language (modesRegistry.ts), then each `contributes.languages` id.
+        registry.override_identifiers.push("plaintext".into());
+        for (_, description) in extensions {
+            for language in description["contributes"]["languages"].as_array().into_iter().flatten() {
+                if let Some(id) = language["id"].as_str().filter(|id| !registry.override_identifiers.iter().any(|known| known == id)) {
+                    registry.override_identifiers.push(id.into());
+                }
+            }
+        }
+        for (_, description) in extensions {
+            for command in description["contributes"]["commands"].as_array().into_iter().flatten() {
+                let title = command["title"].as_str().or(command["title"]["value"].as_str()).unwrap_or_default();
+                if let Some(id) = command["command"].as_str() {
+                    registry.extension_commands.push((id.into(), title.into()));
+                }
+            }
+        }
+        for (_, description) in extensions {
+            let contributes = &description["contributes"];
+            registry.colors.extend(contributes["colors"].as_array().into_iter().flatten().cloned());
+            registry.semantic_token_types.extend(contributes["semanticTokenTypes"].as_array().into_iter().flatten().cloned());
+            registry.semantic_token_modifiers.extend(contributes["semanticTokenModifiers"].as_array().into_iter().flatten().cloned());
+        }
+        registry.debuggers = crate::debuggers::debuggers(extensions);
+        registry.list_folding_range_providers(extensions);
+        registry.list_default_formatters(extensions, &[]);
+        registry.finish();
+        if extensions.is_empty() {
+            let model = registry.default_model();
+            let mut keys = HashMap::new();
+            crate::config_configuration::insert_context_keys("config", &model.contents, &mut keys);
+            registry.cached_default_model = Some(Arc::new(model));
+            registry.cached_context_keys = Some(Arc::new(keys));
+        }
+        registry
+    }
+
+    /// formatActionsMultiple.ts `_updateConfigValues`: `editor.defaultFormatter` offers None, then the extensions with
+    /// code: the ones with a registered formatter first, then Formatters or Programming Languages, each group by name.
+    pub fn list_default_formatters(&mut self, extensions: &[(&str, &Value)], formatter_ids: &[String]) {
+        let Some(property) = Arc::make_mut(&mut self.properties).get_mut("editor.defaultFormatter") else { return };
+        let mut with_code: Vec<_> = extensions.iter().filter(|(_, description)| description.get("main").is_some() || description.get("browser").is_some()).collect();
+        let is_boosted = |description: &Value| description["categories"].as_array().is_some_and(|categories| categories.iter().any(|category| *category == "Formatters" || *category == "Programming Languages"));
+        let has_formatter = |id: &str| formatter_ids.iter().any(|formatter| formatter.eq_ignore_ascii_case(id));
+        with_code.sort_by_key(|(id, description)| (!has_formatter(id), !is_boosted(description), description["name"].as_str().unwrap_or_default().to_lowercase()));
+        let mut ids = vec![Value::Null];
+        let mut labels = vec![crate::json_value::Value::from(("None").clone())];
+        let mut descriptions = vec![crate::json_value::Value::from(("None").clone())];
+        for (id, description) in with_code {
+            ids.push(crate::json_value::Value::from((id).clone()));
+            labels.push(crate::json_value::Value::from((description["displayName"].as_str().unwrap_or_default()).clone()));
+            descriptions.push(crate::json_value::Value::from((description["description"].as_str().unwrap_or_default()).clone()));
+        }
+        let schema = Arc::make_mut(&mut property.schema);
+        schema["enum"] = Value::Array(ids);
+        schema["enumItemLabels"] = Value::Array(labels);
+        schema["markdownEnumDescriptions"] = Value::Array(descriptions);
+    }
+
+    /// codeActionsContribution.ts `updateConfigurationSchema`: each provided `source` kind gets its own property in
+    /// `editor.codeActionsOnSave` and `notebook.codeActionsOnSave`; properties once added stay.
+    pub fn list_code_actions_on_save(&mut self, source_kinds: &[&str]) {
+        for kind in source_kinds {
+            let description = format!("Controls whether '{kind}' actions should be run on file save.");
+            if let Some(property) = Arc::make_mut(&mut self.properties).get_mut("editor.codeActionsOnSave")
+                && property.schema["properties"].get(*kind).is_none()
+            {
+                Arc::make_mut(&mut property.schema)["properties"][*kind] = crate::json_value::Value::Object(vec![("type".to_owned(), crate::json_value::Value::from(("string").clone())), ("enum".to_owned(), crate::json_value::Value::Array(vec![crate::json_value::Value::from(("always").clone()), crate::json_value::Value::from(("explicit").clone()), crate::json_value::Value::from(("never").clone()), crate::json_value::Value::from((true).clone()), crate::json_value::Value::from((false).clone())])), ("enumDescriptions".to_owned(), crate::json_value::Value::Array(vec![crate::json_value::Value::from(("Triggers Code Actions on explicit saves and auto saves triggered by window or focus changes.").clone()), crate::json_value::Value::from(("Triggers Code Actions only when explicitly saved").clone()), crate::json_value::Value::from(("Never triggers Code Actions on save").clone()), crate::json_value::Value::from(("Triggers Code Actions only when explicitly saved. This value will be deprecated in favor of \"explicit\".").clone()), crate::json_value::Value::from(("Never triggers Code Actions on save. This value will be deprecated in favor of \"never\".").clone())])), ("default".to_owned(), crate::json_value::Value::from(("explicit").clone())), ("description".to_owned(), crate::json_value::Value::from((description).clone()))].into_iter().collect());
+            }
+            if let Some(property) = Arc::make_mut(&mut self.properties).get_mut("notebook.codeActionsOnSave")
+                && property.schema["properties"].get(*kind).is_none()
+            {
+                Arc::make_mut(&mut property.schema)["properties"][*kind] = crate::json_value::Value::Object(vec![("type".to_owned(), crate::json_value::Value::Array(vec![crate::json_value::Value::from(("string").clone()), crate::json_value::Value::from(("boolean").clone())])), ("enum".to_owned(), crate::json_value::Value::Array(vec![crate::json_value::Value::from(("explicit").clone()), crate::json_value::Value::from(("never").clone()), crate::json_value::Value::from((true).clone()), crate::json_value::Value::from((false).clone())])), ("enumDescriptions".to_owned(), crate::json_value::Value::Array(vec![crate::json_value::Value::from(("Triggers Code Actions only when explicitly saved.").clone()), crate::json_value::Value::from(("Never triggers Code Actions on save.").clone()), crate::json_value::Value::from(("Triggers Code Actions only when explicitly saved. This value will be deprecated in favor of \"explicit\".").clone()), crate::json_value::Value::from(("Triggers Code Actions only when explicitly saved. This value will be deprecated in favor of \"never\".").clone())])), ("default".to_owned(), crate::json_value::Value::from(("explicit").clone())), ("description".to_owned(), crate::json_value::Value::from((description).clone()))].into_iter().collect());
+            }
+        }
+    }
+
+    /// folding.contribution.ts `_updateConfigValues`: `editor.defaultFoldingRangeProvider` offers All, then the
+    /// extensions with code, Programming Languages first, each group by name.
+    fn list_folding_range_providers(&mut self, extensions: &[(&str, &Value)]) {
+        let Some(property) = Arc::make_mut(&mut self.properties).get_mut("editor.defaultFoldingRangeProvider") else { return };
+        let mut with_code: Vec<_> = extensions.iter().filter(|(_, description)| description.get("main").is_some() || description.get("browser").is_some()).collect();
+        let is_language = |description: &Value| description["categories"].as_array().is_some_and(|categories| categories.iter().any(|category| *category == "Programming Languages"));
+        with_code.sort_by_key(|(_, description)| (!is_language(description), description["name"].as_str().unwrap_or_default().to_lowercase()));
+        let mut ids = vec![Value::Null];
+        let mut labels = vec![crate::json_value::Value::from(("All").clone())];
+        let mut descriptions = vec![crate::json_value::Value::from(("All active folding range providers").clone())];
+        for (id, description) in with_code {
+            ids.push(crate::json_value::Value::from((id).clone()));
+            labels.push(crate::json_value::Value::from((description["displayName"].as_str().unwrap_or_default()).clone()));
+            descriptions.push(crate::json_value::Value::from((description["description"].as_str().unwrap_or_default()).clone()));
+        }
+        let schema = Arc::make_mut(&mut property.schema);
+        schema["enum"] = Value::Array(ids);
+        schema["enumItemLabels"] = Value::Array(labels);
+        schema["markdownEnumDescriptions"] = Value::Array(descriptions);
+    }
+
+    /// The `configuration` contribution of one extension's package.json (`configurationExtPoint` handler).
+    pub fn register_configuration(&mut self, extension_id: &str, description: &Value) {
+        let display_name = description["displayName"].as_str();
+        let restricted: Vec<&str> = match &description["capabilities"]["untrustedWorkspaces"] {
+            limited if limited["supported"] == "limited" => limited["restrictedConfigurations"].as_array().into_iter().flatten().filter_map(Value::as_str).collect(),
+            _ => Vec::new(),
+        };
+        let nodes = match &description["contributes"]["configuration"] {
+            Value::Array(nodes) => nodes.iter().collect(),
+            node @ Value::Object(_) => vec![node],
+            _ => Vec::new(),
+        };
+        for node in nodes {
+            if js_truthy(&node["title"]) && !node["title"].is_string() {
+                self.messages.push((extension_id.to_owned(), CollectorMessage::Error("'configuration.title' must be a string".into())));
+            }
+            let section = crate::json_value::Value::Object(vec![("id".to_owned(), crate::json_value::Value::from((node["id"].as_str().unwrap_or(extension_id)).clone())), ("title".to_owned(), crate::json_value::Value::from((node["title"].as_str().or(display_name).unwrap_or(extension_id)).clone())), ("order".to_owned(), crate::json_value::Value::from((node["order"]).clone())), ("extensionInfo".to_owned(), crate::json_value::Value::Object(vec![("id".to_owned(), crate::json_value::Value::from((extension_id).clone())), ("displayName".to_owned(), crate::json_value::Value::from((display_name).clone()))].into_iter().collect()))].into_iter().collect());
+            self.register_properties(extension_id, description, node, &section, &restricted);
+        }
+    }
+
+    /// configurationExtensionPoint.ts `validateProperties` of a node and its `allOf` nodes, then the registration of
+    /// the properties that pass.
+    fn register_properties(&mut self, extension_id: &str, description: &Value, node: &Value, section: &Value, restricted: &[&str]) {
+        let mut report = |message| self.messages.push((extension_id.to_owned(), message));
+        let properties = &node["properties"];
+        if js_truthy(properties) && !properties.is_object() && !properties.is_array() {
+            report(CollectorMessage::Error("'configuration.properties' must be an object".into()));
+        }
+        let proposed = description["enabledApiProposals"].as_array().is_some_and(|proposals| proposals.iter().any(|proposal| *proposal == "agentsWindowConfiguration"));
+        let mut accepted = Vec::new();
+        for (key, schema) in properties.as_object().into_iter().flatten() {
+            // configurationRegistry.ts `validateProperty`; a key seen earlier in this delta is registered already.
+            let invalid = if key.trim().is_empty() {
+                Some("Cannot register an empty property".to_owned())
+            } else if is_override_key(key) {
+                Some(format!("Cannot register '{key}'. This matches property pattern '\\[.*\\]$' for describing language specific editor settings. Use 'configurationDefaults' contribution."))
+            } else if self.properties.contains_key(key) || accepted.iter().any(|(accepted, _)| accepted == key) {
+                Some(format!("Cannot register '{key}'. This property is already registered."))
+            } else if js_truthy(&schema["policy"]) && js_truthy(&schema["policyReference"]) {
+                Some(format!("Cannot register '{key}'. A setting must not declare both 'policy' and 'policyReference'."))
+            } else {
+                None
+            };
+            if let Some(message) = invalid {
+                report(CollectorMessage::Warning(message));
+                continue;
+            }
+            if !schema.is_object() {
+                report(CollectorMessage::Error(format!("configuration.properties property '{key}' must be an object")));
+                continue;
+            }
+            if js_truthy(&schema["agentsWindow"]) && !proposed {
+                report(CollectorMessage::Error(format!("Extension '{extension_id}' CANNOT use 'agentsWindow' property on configuration '{key}' without enabling the 'agentsWindowConfiguration' API proposal.")));
+            }
+            if js_truthy(&schema["agentHost"]) {
+                report(CollectorMessage::Error(format!("Extension '{extension_id}' CANNOT use the 'agentHost' property on configuration '{key}'.")));
+            }
+            // 1.151.0 (#352790): only core settings can let a named layout define them; the property is deleted.
+            let schema = match js_truthy(&schema["layoutOverridable"]) {
+                true => {
+                    report(CollectorMessage::Error(format!("Extension '{extension_id}' CANNOT use the 'layoutOverridable' property on configuration '{key}'.")));
+                    let mut schema = schema.clone();
+                    schema.as_object_mut().expect("checked to be an object").remove("layoutOverridable");
+                    std::borrow::Cow::Owned(schema)
+                }
+                false => std::borrow::Cow::Borrowed(schema),
+            };
+            accepted.push((key.clone(), schema));
+        }
+        let sub_nodes = &node["allOf"];
+        if js_truthy(sub_nodes) {
+            report(CollectorMessage::Error("'configuration.allOf' is deprecated and should no longer be used. Instead, pass multiple configuration sections as an array to the 'configuration' contribution point.".into()));
+        }
+        for (key, schema) in accepted {
+            // `included: false` goes to the excluded properties, which only policies and experiments read.
+            if schema["included"] == false {
+                self.excluded.insert(key, Arc::new(schema.into_owned()));
+                continue;
+            }
+            let mut schema = schema.into_owned();
+            schema["section"] = section.clone();
+            let scope = schema["scope"].as_str().map_or(Scope::Window, Scope::parse);
+            let restricted = schema["restricted"].as_bool().unwrap_or_else(|| restricted.contains(&key.as_str()));
+            let default = schema.get("default").cloned();
+            self.insert(key, Property { scope, restricted, default: Value::Null, default_default: default, source: Some(extension_id.to_owned()), schema: Arc::new(schema) });
+        }
+        for sub_node in sub_nodes.as_array().into_iter().flatten() {
+            self.register_properties(extension_id, description, sub_node, section, restricted);
+        }
+    }
+
+    /// The `configurationDefaults` contribution of one extension (`defaultConfigurationExtPoint` handler).
+    pub fn register_configuration_defaults(&mut self, extension_id: &str, description: &Value) {
+        let Some(overrides) = description["contributes"]["configurationDefaults"].as_object() else { return };
+        const ALLOWED: [Scope; 4] = [Scope::MachineOverridable, Scope::Window, Scope::Resource, Scope::LanguageOverridable];
+        let mut allowed = Map::new();
+        for (key, value) in overrides {
+            let property = self.properties.get(key);
+            if property.is_some_and(|p| p.schema["disallowConfigurationDefault"] == true) {
+                self.messages.push((extension_id.to_owned(), CollectorMessage::Warning(format!("Cannot register configuration defaults for '{key}'. This setting does not allow contributing configuration defaults."))));
+                continue;
+            }
+            if !is_override_key(key) && property.is_some_and(|p| !ALLOWED.contains(&p.scope)) {
+                self.messages.push((extension_id.to_owned(), CollectorMessage::Warning(format!("Cannot register configuration defaults for '{key}'. Only defaults for machine-overridable, window, resource and language overridable scoped settings are supported."))));
+                continue;
+            }
+            allowed.insert(key.clone(), value.clone());
+        }
+        self.register_defaults(&Value::Object(allowed), Some(extension_id));
+    }
+
+    /// `doRegisterDefaultConfigurations`: `[lang]` blocks merge key by key, object settings merge their keys, the rest replace.
+    fn register_defaults(&mut self, overrides: &Value, source: Option<&str>) {
+        for (key, value) in overrides.as_object().into_iter().flatten() {
+            let existing = self.default_overrides.iter().position(|(k, _, _)| k == key);
+            let previous = existing.map(|index| self.default_overrides[index].1.clone());
+            let merged = if is_override_key(key) {
+                let mut merged = previous.and_then(|p| p.as_object().cloned()).unwrap_or_default();
+                for (property, property_value) in value.as_object().into_iter().flatten() {
+                    if let (Some(Value::Object(base)), Value::Object(add)) = (merged.get_mut(property), property_value) {
+                        base.extend(add.clone());
+                        continue;
+                    }
+                    merged.insert(property.clone(), property_value.clone());
+                }
+                Value::Object(merged)
+            } else {
+                let property = self.properties.get(key);
+                let existing_default = previous.or_else(|| property.and_then(|p| p.default_default.clone()));
+                let is_object_setting = value.is_object()
+                    && match property {
+                        Some(property) => property.schema["type"] == "object",
+                        None => existing_default.as_ref().is_none_or(Value::is_object),
+                    };
+                match (is_object_setting, existing_default) {
+                    (true, Some(Value::Object(mut base))) => {
+                        base.extend(value.as_object().cloned().unwrap_or_default());
+                        Value::Object(base)
+                    }
+                    _ => value.clone(),
+                }
+            };
+            let entry = (key.clone(), merged, source.map(str::to_owned));
+            match existing {
+                Some(index) => self.default_overrides[index] = entry,
+                None => self.default_overrides.push(entry),
+            }
+        }
+    }
+
+    /// Core properties as a workbench contribution registers them, for tests of what only core settings may declare.
+        pub(crate) fn register_core_properties(&mut self, properties: &Value) {
+        for (key, schema) in properties.as_object().into_iter().flatten() {
+            let default = schema.get("default").cloned();
+            self.insert(key.clone(), Property { scope: Scope::Window, restricted: false, default: Value::Null, default_default: default, source: None, schema: Arc::new(schema.clone()) });
+        }
+    }
+
+    fn insert(&mut self, key: String, property: Property) {
+        self.cached_default_model = None;
+        self.cached_context_keys = None;
+        if !self.properties.contains_key(&key) {
+            Arc::make_mut(&mut self.keys).push(key.clone());
+        }
+        Arc::make_mut(&mut self.properties).insert(key, property);
+    }
+
+    /// Resolves every default (`updatePropertyDefaultValue`) and adds a `[lang]` property per language default
+    /// (`updateDefaultOverrideProperty`). Call once all contributions are in.
+    pub fn finish(&mut self) {
+        self.cached_default_model = None;
+        self.cached_context_keys = None;
+        for (key, value, source) in self.default_overrides.clone() {
+            if is_override_key(&key) {
+                // `getLanguageTagSettingPlainKey`: `[a][b]` reads `a, b`.
+                let plain_key = key.strip_prefix('[').and_then(|key| key.strip_suffix(']')).expect("an override key").replace("][", ", ");
+                let schema = crate::json_value::Value::Object(vec![("type".to_owned(), crate::json_value::Value::from(("object").clone())), ("default".to_owned(), crate::json_value::Value::from((value).clone())), ("description".to_owned(), crate::json_value::Value::from((format!("Configure settings to be overridden for {plain_key}.")).clone())), ("$ref".to_owned(), crate::json_value::Value::from(("vscode://schemas/settings/resourceLanguage").clone())), ("section".to_owned(), crate::json_value::Value::Object(vec![("id".to_owned(), crate::json_value::Value::from(("defaultOverrides").clone())), ("title".to_owned(), crate::json_value::Value::from(("Default Language Configuration Overrides").clone()))].into_iter().collect()))].into_iter().collect());
+                self.insert(key, Property { schema: Arc::new(schema), scope: Scope::Window, restricted: false, default: Value::Null, default_default: Some(value), source });
+            }
+        }
+        let properties = Arc::make_mut(&mut self.properties);
+        for property in properties.values_mut() {
+            property.default = property.default_default.clone().unwrap_or_else(|| default_for_type(&property.schema["type"]));
+        }
+        for (key, value, source) in &self.default_overrides {
+            let Some(property) = properties.get_mut(key) else { continue };
+            if is_override_key(key) || property.schema["disallowConfigurationDefault"] != true || source.is_none() {
+                property.default = value.clone();
+            }
+        }
+    }
+
+    pub fn property(&self, key: &str) -> Option<&Property> {
+        self.properties.get(key)
+    }
+
+    /// configuration.ts `isLayoutOverridableSetting` (1.151.0): a named layout can define the setting's value.
+    pub fn is_layout_overridable(&self, key: &str) -> bool {
+        self.properties.get(key).is_some_and(|property| property.schema["layoutOverridable"] == true)
+    }
+
+    /// Registered keys in registration order.
+    pub fn keys(&self) -> &[String] {
+        &self.keys
+    }
+
+    /// `DefaultConfiguration.configurationModel`: every property's default, `[lang]` defaults as overrides.
+    pub fn default_model(&self) -> ConfigurationModel {
+        if let Some(model) = &self.cached_default_model {
+            return (**model).clone();
+        }
+        // configurations.ts resetConfigurationModel uses Object.keys. insert already keeps this list unique.
+        ConfigurationModel::from_unique_keys(&self.keys, |key| self.properties[key].default.clone())
+    }
+
+    /// Precomputed `config.*` context keys for `default_model()`, when cached.
+    pub(crate) fn cached_context_keys(&self) -> Option<Arc<HashMap<String, Value>>> {
+        self.cached_context_keys.clone()
+    }
+
+    /// `getScopes()`: what `$initializeConfiguration` sends as `configurationScopes` in a development build.
+    pub fn scopes(&self) -> Value {
+        let mut scopes: Vec<Value> = self
+            .keys
+            .iter()
+            .map(|key| match is_override_key(key) {
+                true => crate::json_value::Value::Array(vec![crate::json_value::Value::from((key).clone()), crate::json_value::Value::Null]),
+                false => crate::json_value::Value::Array(vec![crate::json_value::Value::from((key).clone()), crate::json_value::Value::from((self.properties[key].scope as u8).clone())]),
+            })
+            .collect();
+        scopes.push(crate::json_value::Value::Array(vec![crate::json_value::Value::from(("launch").clone()), crate::json_value::Value::from((Scope::Resource as u8).clone())]));
+        scopes.push(crate::json_value::Value::Array(vec![crate::json_value::Value::from(("task").clone()), crate::json_value::Value::from((Scope::Resource as u8).clone())]));
+        Value::Array(scopes)
+    }
+}
+
+/// workbench/common/configuration.ts `DynamicWorkbenchSecurityConfiguration`: the UNC settings it registers on
+/// Windows only, so the macOS dump in core-settings.json has none.
+fn windows_settings() -> Map {
+    let section = crate::json_value::Value::Object(vec![("id".to_owned(), crate::json_value::Value::from(("security").clone())), ("title".to_owned(), crate::json_value::Value::from(("Security").clone())), ("order".to_owned(), crate::json_value::Value::from((7).clone()))].into_iter().collect());
+    let Value::Object(settings) = crate::json_value::Value::Object(vec![("security.allowedUNCHosts".to_owned(), crate::json_value::Value::Object(vec![("type".to_owned(), crate::json_value::Value::from(("array").clone())), ("items".to_owned(), crate::json_value::Value::Object(vec![("type".to_owned(), crate::json_value::Value::from(("string").clone())), ("pattern".to_owned(), crate::json_value::Value::from(("^[^\\\\]+$").clone())), ("patternErrorMessage".to_owned(), crate::json_value::Value::from(("UNC host names must not contain backslashes.").clone()))].into_iter().collect())), ("default".to_owned(), crate::json_value::Value::Array(vec![])), ("markdownDescription".to_owned(), crate::json_value::Value::from(("A set of UNC host names (without leading or trailing backslash, for example `192.168.0.1` or `my-server`) to allow without user confirmation. If a UNC host is being accessed that is not allowed via this setting or has not been acknowledged via user confirmation, an error will occur and the operation stopped. A restart is required when changing this setting. Find out more about this setting at https://aka.ms/vscode-windows-unc.").clone())), ("scope".to_owned(), crate::json_value::Value::from((3).clone())), ("section".to_owned(), crate::json_value::Value::from((section).clone())), ("restricted".to_owned(), crate::json_value::Value::from((false).clone()))].into_iter().collect())), ("security.restrictUNCAccess".to_owned(), crate::json_value::Value::Object(vec![("type".to_owned(), crate::json_value::Value::from(("boolean").clone())), ("default".to_owned(), crate::json_value::Value::from((true).clone())), ("markdownDescription".to_owned(), crate::json_value::Value::from(("If enabled, only allows access to UNC host names that are allowed by the `#security.allowedUNCHosts#` setting or after user confirmation. Find out more about this setting at https://aka.ms/vscode-windows-unc.").clone())), ("scope".to_owned(), crate::json_value::Value::from((3).clone())), ("section".to_owned(), crate::json_value::Value::from((section).clone())), ("restricted".to_owned(), crate::json_value::Value::from((false).clone()))].into_iter().collect()))].into_iter().collect()) else {
+        unreachable!("an object literal")
+    };
+    settings
+}
+
+/// electron-browser/desktop.contribution.ts: `window.controlsStyle` is `included: !isMacintosh`, so the macOS dump in
+/// core-settings.json has none.
+fn windows_and_linux_settings() -> Map {
+    let Value::Object(settings) = crate::json_value::Value::Object(vec![("window.controlsStyle".to_owned(), crate::json_value::Value::Object(vec![("type".to_owned(), crate::json_value::Value::from(("string").clone())), ("enum".to_owned(), crate::json_value::Value::Array(vec![crate::json_value::Value::from(("native").clone()), crate::json_value::Value::from(("custom").clone()), crate::json_value::Value::from(("hidden").clone())])), ("default".to_owned(), crate::json_value::Value::from(("native").clone())), ("scope".to_owned(), crate::json_value::Value::from((1).clone())), ("description".to_owned(), crate::json_value::Value::from(("Adjust the appearance of the window controls to be native by the OS, custom drawn or hidden. Changes require a full restart to apply.").clone())), ("section".to_owned(), crate::json_value::Value::Object(vec![("id".to_owned(), crate::json_value::Value::from(("window").clone())), ("title".to_owned(), crate::json_value::Value::from(("Window").clone())), ("order".to_owned(), crate::json_value::Value::from((8).clone()))].into_iter().collect())), ("restricted".to_owned(), crate::json_value::Value::from((false).clone()))].into_iter().collect()))].into_iter().collect()) else {
+        unreachable!("an object literal")
+    };
+    settings
+}
+
+/// `getDefaultValue(type)`.
+fn js_truthy(value: &Value) -> bool {
+    match value {
+        Value::Null | Value::Bool(false) => false,
+        Value::Number(number) => number.as_f64() != Some(0.),
+        Value::String(text) => !text.is_empty(),
+        _ => true,
+    }
+}
+
+fn default_for_type(type_: &Value) -> Value {
+    let first = match type_ {
+        Value::Array(types) => types.first().and_then(Value::as_str),
+        other => other.as_str(),
+    };
+    match first {
+        Some("boolean") => crate::json_value::Value::from((false).clone()),
+        Some("integer" | "number") => crate::json_value::Value::from((0).clone()),
+        Some("string") => crate::json_value::Value::from(("").clone()),
+        Some("array") => crate::json_value::Value::Array(vec![]),
+        Some("object") => crate::json_value::Value::Object(crate::json_value::Map::new()),
+        _ => Value::Null,
+    }
+}
+
+/// The default-override cases of platform/configuration/test/common/configurationRegistry.test.ts, fed through
+/// package.json contributions. The policy and hidden-experiment cases are left out: the port has no policies.

@@ -1,0 +1,202 @@
+//! Bounded native search NFA for the context-key regular-expression subset.
+//! Unsupported constructs are rejected. Captures are available through the bounded prioritized matcher below; no backreferences or lookaround.
+//! A match keeps two lists of NFA states rather than retaining a path-by-state matrix.
+use std::sync::Arc;
+#[derive(Clone, Debug)]
+enum Test { Literal(char), Class { ranges: Vec<(char,char)>, invert: bool }, Any(bool), Never }
+impl Test {
+    fn matches(&self,c:char,ignore_case:bool)->bool {
+        match self {
+            Self::Literal(d)=>*d==c || (ignore_case && fold(*d)==fold(c)),
+            Self::Class{ranges,invert}=> {
+                let found=ranges.iter().any(|(a,b)| *a<=c && c<=*b || (ignore_case && folded_in(c,*a,*b)));
+                found != *invert
+            },
+            Self::Any(newlines)=>*newlines || !is_line_end(c), Self::Never=>false,
+        }
+    }
+}
+fn is_line_end(c:char)->bool{matches!(c,'\n'|'\r'|'\u{2028}'|'\u{2029}')}
+fn fold(c:char)->char {
+    let cp=c as u32;
+    let table=crate::unicode_tables::FOLD;
+    match table.binary_search_by_key(&cp,|p|p.0) {Ok(i)=>char::from_u32(table[i].1).unwrap(),Err(_)=>c}
+}
+fn folded_in(c:char,a:char,b:char)->bool {
+    let d=fold(c);
+    if a<=d && d<=b {return true;}
+    if a.is_ascii() && b.is_ascii() {return a<=d.to_ascii_uppercase() && d.to_ascii_uppercase()<=b;}
+    let table=crate::unicode_tables::FOLD;
+    let mut i=table.partition_point(|p|p.0 < a as u32);
+    while i<table.len() && table[i].0<=b as u32 {if table[i].1==d as u32 {return true;} i+=1;}
+    false
+}
+#[derive(Clone, Debug)]
+enum Inst { Match, Consume(Test,usize), Split(usize,usize), Jump(usize), Assert(bool,usize), WordBoundary(bool,usize), Save(usize,usize), Anchor(u8,usize) }
+#[derive(Clone, Debug)]
+pub struct ContextRegex { code: Arc<Vec<Inst>>, start:usize, ignore_case:bool, multiline:bool, groups:usize }
+#[derive(Clone, Debug)]
+enum Expr { Empty, Char(Test), Seq(Vec<Expr>), Alt(Vec<Expr>), Repeat(Box<Expr>,bool,bool), Optional(Box<Expr>,bool), Group(usize,Box<Expr>), Anchor(u8), Assert(bool), WordBoundary(bool) }
+struct Parser { chars:Vec<char>, pos:usize, dotall:bool, groups:usize }
+impl Parser {
+    fn peek(&self)->Option<char>{self.chars.get(self.pos).copied()}
+    fn take(&mut self)->Option<char>{let c=self.peek()?;self.pos+=1;Some(c)}
+    fn eat(&mut self,c:char)->bool{if self.peek()==Some(c){self.pos+=1;true}else{false}}
+    fn alt(&mut self,depth:usize)->Option<Expr>{
+        if depth>128{return None;}
+        let mut choices=vec![self.seq(depth)?];while self.eat('|'){choices.push(self.seq(depth)?);}
+        Some(if choices.len()==1{choices.pop().unwrap()}else{Expr::Alt(choices)})
+    }
+    fn seq(&mut self,depth:usize)->Option<Expr>{
+        let mut items=Vec::new();while let Some(c)=self.peek(){if c==')'||c=='|'{break;} let mut atom=self.atom(depth)?;
+            if self.eat('*'){let lazy=self.eat('?');atom=Expr::Repeat(Box::new(atom),false,lazy);}
+            else if self.eat('+'){let lazy=self.eat('?');atom=Expr::Repeat(Box::new(atom),true,lazy);}
+            else if self.eat('?'){let lazy=self.eat('?');atom=Expr::Optional(Box::new(atom),lazy);}
+            items.push(atom);
+        }
+        Some(if items.is_empty(){Expr::Empty}else if items.len()==1{items.pop().unwrap()}else{Expr::Seq(items)})
+    }
+    fn atom(&mut self,depth:usize)->Option<Expr>{
+        match self.take()? {
+            '('=>{let group=if self.eat('?'){if self.eat('!'){return if self.eat(')'){Some(Expr::Char(Test::Never))}else{None};}if !self.eat(':'){return None;}None}else{self.groups+=1;Some(self.groups)};let e=self.alt(depth+1)?;if !self.eat(')'){return None;}Some(match group{Some(i)=>Expr::Group(i,Box::new(e)),None=>e})},
+            '['=>self.class().map(Expr::Char),
+            '\\'=>{if self.eat('b'){Some(Expr::WordBoundary(true))}else if self.eat('B'){Some(Expr::WordBoundary(false))}else if self.eat('A'){Some(Expr::Anchor(0))}else if self.eat('z'){Some(Expr::Anchor(1))}else if self.eat('G'){Some(Expr::Anchor(2))}else{self.escape().map(Expr::Char)}},
+            '.'=>Some(Expr::Char(Test::Any(self.dotall))),
+            '^'=>Some(Expr::Assert(true)), '$'=>Some(Expr::Assert(false)),
+            '*'|'+'|'?'|'{'|'}'=>None,
+            c=>Some(Expr::Char(Test::Literal(c))),
+        }
+    }
+    fn escape(&mut self)->Option<Test>{
+        let c=self.take()?;
+        let (ranges,invert)=match c {
+            'd'|'D'=>(vec![('0','9')],c=='D'),
+            'w'|'W'=>(vec![('0','9'),('a','z'),('A','Z'),('_','_')],c=='W'),
+            's'|'S'=>(vec![('\t','\r'),(' ',' '),('\u{a0}','\u{a0}'),('\u{1680}','\u{1680}'),('\u{2000}','\u{200a}'),('\u{2028}','\u{2029}'),('\u{202f}','\u{202f}'),('\u{205f}','\u{205f}'),('\u{3000}','\u{3000}'),('\u{feff}','\u{feff}')],c=='S'),
+            'n'=>return Some(Test::Literal('\n')), 'r'=>return Some(Test::Literal('\r')), 't'=>return Some(Test::Literal('\t')),
+            c if !c.is_ascii_alphanumeric()=>return Some(Test::Literal(c)),
+            _=>return None,
+        };
+        Some(Test::Class{ranges,invert})
+    }
+    fn class_char(&mut self)->Option<char>{let c=self.take()?;if c=='\\'{ match self.escape()? { Test::Literal(c)=>Some(c),_=>None } }else{Some(c)}}
+    fn class(&mut self)->Option<Test>{
+        let invert=self.eat('^');let mut ranges=Vec::new();
+        while self.peek()!=Some(']') {
+            // Positive character-class escapes are unions with the surrounding class.
+            if self.peek()==Some('\\') && self.chars.get(self.pos+1).is_some_and(|c| matches!(c,'d'|'s'|'w')) {
+                self.pos+=1;
+                let Test::Class{ranges:members,invert:false}=self.escape()? else{return None;};
+                ranges.extend(members);
+                continue;
+            }
+            let a=self.class_char()?;
+            let b=if self.peek()==Some('-') && self.chars.get(self.pos+1)!=Some(&']') {self.pos+=1;self.class_char()?}else{a};
+            if a>b{return None;} ranges.push((a,b));
+        }
+        self.pos+=1;if ranges.is_empty(){return None;}
+        Some(Test::Class{ranges,invert})
+    }
+}
+fn add(code:&mut Vec<Inst>,i:Inst)->usize{let n=code.len();code.push(i);n}
+fn emit(e:Expr,next:usize,code:&mut Vec<Inst>)->usize {
+    match e {
+        Expr::Empty=>next,
+        Expr::Anchor(kind)=>add(code,Inst::Anchor(kind,next)),
+        Expr::Assert(start)=>add(code,Inst::Assert(start,next)),
+        Expr::WordBoundary(yes)=>add(code,Inst::WordBoundary(yes,next)),
+        Expr::Optional(e,lazy)=>{let a=emit(*e,next,code);add(code,if lazy{Inst::Split(next,a)}else{Inst::Split(a,next)})},
+        Expr::Group(i,e)=>{let end=add(code,Inst::Save(2*i+1,next));let a=emit(*e,end,code);add(code,Inst::Save(2*i,a))},
+        Expr::Char(t)=>add(code,Inst::Consume(t,next)),
+        Expr::Seq(items)=>items.into_iter().rev().fold(next,|n,e|emit(e,n,code)),
+        Expr::Alt(items)=>{let mut it=items.into_iter();let mut start=emit(it.next().unwrap(),next,code);for e in it{let a=emit(e,next,code);start=add(code,Inst::Split(start,a));}start},
+        Expr::Repeat(e,at_least_one,lazy)=>{let branch=add(code,Inst::Jump(next));let a=emit(*e,branch,code);code[branch]=if lazy{Inst::Split(next,a)}else{Inst::Split(a,next)};if at_least_one{a}else{branch}},
+    }
+}
+fn closure(code:&[Inst],start:usize,seen:&mut [bool],out:&mut Vec<usize>,stack:&mut Vec<usize>,bol:bool,eol:bool,word_boundary:bool,absolute_start:bool,absolute_end:bool){
+    stack.push(start);while let Some(i)=stack.pop(){if seen[i]{continue;}seen[i]=true;match &code[i]{Inst::Split(a,b)=>{stack.push(*a);stack.push(*b);},Inst::Jump(a)|Inst::Save(_,a)=>stack.push(*a),Inst::Assert(first,a)=>{if if *first{bol}else{eol}{stack.push(*a);}},Inst::WordBoundary(yes,a)=>{if *yes==word_boundary{stack.push(*a);}},Inst::Anchor(kind,a)=>{if if *kind==1{absolute_end}else{absolute_start}{stack.push(*a);}},_=>out.push(i)}}
+}
+impl ContextRegex {
+    pub fn new(source:&str,ignore_case:bool,multiline:bool,dotall:bool)->Option<Self>{
+        if source.len()>8192{return None;}let mut p=Parser{chars:source.chars().collect(),pos:0,dotall,groups:0};let e=p.alt(0)?;if p.peek().is_some(){return None;}
+        let mut code=vec![Inst::Match];let start=emit(e,0,&mut code);Some(Self{code:Arc::new(code),start,ignore_case,multiline,groups:p.groups})
+    }
+    pub fn is_match(&self,text:&str)->bool {
+        let code=&self.code;let mut seen=vec![false;code.len()];let mut active=Vec::new();let mut next=Vec::new();let mut stack=Vec::new();let mut chars=text.chars().peekable();let mut bol=true;
+        let word=|c:char| c.is_ascii_alphanumeric()||c=='_';
+        let eol=chars.peek().is_none() || (self.multiline && chars.peek().is_some_and(|c|is_line_end(*c)));
+        closure(code,self.start,&mut seen,&mut active,&mut stack,bol,eol,chars.peek().is_some_and(|c|word(*c)),true,chars.peek().is_none());
+        if active.contains(&0){return true;}
+        while let Some(c)=chars.next(){bol=self.multiline && is_line_end(c);let eol=chars.peek().is_none() || (self.multiline && chars.peek().is_some_and(|c|is_line_end(*c)));let boundary=word(c)!=chars.peek().is_some_and(|n|word(*n));seen.fill(false);for i in active.drain(..){if let Inst::Consume(t,to)=&code[i]{if t.matches(c,self.ignore_case){closure(code,*to,&mut seen,&mut next,&mut stack,bol,eol,boundary,false,chars.peek().is_none());}}}closure(code,self.start,&mut seen,&mut next,&mut stack,bol,eol,boundary,false,chars.peek().is_none());std::mem::swap(&mut active,&mut next);if active.contains(&0){return true;}}
+        false
+    }
+}
+
+/// A capture match uses UTF-8 byte ranges. Group zero is the complete match.
+/// Unlike the boolean matcher, this API preserves ordered alternative and greedy/lazy priority.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CaptureMatch {
+    pub groups: Vec<Option<(usize,usize)>>,
+}
+impl CaptureMatch {
+    pub fn range(&self, index:usize)->Option<(usize,usize)> { self.groups.get(index).copied().flatten() }
+    pub fn at<'a>(&self,text:&'a str,index:usize)->Option<&'a str> { let (a,b)=self.range(index)?;text.get(a..b) }
+}
+#[derive(Clone,Copy,Debug,PartialEq,Eq)]
+pub enum CaptureError { InvalidOffset, Budget }
+#[derive(Clone)]
+struct CaptureState { instruction:usize, offset:usize, slots:Vec<Option<usize>> }
+impl ContextRegex {
+    /// Find the first prioritized match at or after a UTF-8 boundary. No exponential
+    /// backtracking: each (instruction, byte offset) is visited only once. Captures
+    /// cannot affect control flow in the supported grammar. Explicit bounds protect
+    /// the caller from large input × pattern products; exhaustion is not "no match".
+    pub fn captures_from(&self,text:&str,from:usize)->Result<Option<CaptureMatch>,CaptureError> {
+        if from>text.len() || !text.is_char_boundary(from){return Err(CaptureError::InvalidOffset);}
+        if self.groups>64{return Err(CaptureError::Budget);}
+        let mut seen=std::collections::HashSet::new();
+        let mut stack=Vec::new();
+        let word=|c:char|c.is_ascii_alphanumeric()||c=='_';
+        for start in text[from..].char_indices().map(|(i,_)|from+i).chain(std::iter::once(text.len())) {
+            let mut slots=vec![None;2*(self.groups+1)];slots[0]=Some(start);
+            stack.push(CaptureState{instruction:self.start,offset:start,slots});
+            while let Some(mut state)=stack.pop(){
+                if !seen.insert((state.instruction,state.offset)){continue;}
+                if seen.len()>250_000 || stack.len().saturating_mul(self.groups+1)>250_000 {return Err(CaptureError::Budget);}
+                let at=state.offset;
+                let next_char=text[at..].chars().next();
+                let prior=text[..at].chars().next_back();
+                match &self.code[state.instruction] {
+                    Inst::Match=>{
+                        state.slots[1]=Some(at);
+                        let groups=state.slots.chunks(2).map(|pair|pair[0].zip(pair[1]).filter(|(a,b)|a<=b)).collect();
+                        return Ok(Some(CaptureMatch{groups}));
+                    }
+                    Inst::Consume(test,next)=>{
+                        let Some(c)=next_char else{continue};
+                        if !test.matches(c,self.ignore_case){continue;}
+                        state.instruction=*next;state.offset+=c.len_utf8();
+                    }
+                    Inst::Split(a,b)=>{
+                        let mut fallback=state.clone();fallback.instruction=*b;stack.push(fallback);state.instruction=*a;
+                    }
+                    Inst::Jump(next)=>state.instruction=*next,
+                    Inst::Save(slot,next)=>{state.slots[*slot]=Some(at);state.instruction=*next;}
+                    Inst::Anchor(kind,next)=>{
+                        let yes=match *kind{0=>at==0,1=>at==text.len(),_=>at==from};
+                        if !yes{continue;}state.instruction=*next;
+                    }
+                    Inst::Assert(first,next)=>{
+                        let yes=if *first{at==0 || self.multiline&&prior.is_some_and(is_line_end)}else{at==text.len() || self.multiline&&next_char.is_some_and(is_line_end)};
+                        if !yes{continue;}state.instruction=*next;
+                    }
+                    Inst::WordBoundary(yes,next)=>{
+                        if (prior.is_some_and(word)!=next_char.is_some_and(word))!=*yes{continue;}state.instruction=*next;
+                    }
+                }
+                stack.push(state);
+            }
+        }
+        Ok(None)
+    }
+}

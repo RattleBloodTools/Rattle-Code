@@ -1,0 +1,10 @@
+use super::*;
+pub fn run() {
+    assert_eq!(KEY_CODES.len(), 132);
+    assert_eq!(EVENT_KEY_CODES.len(), KEY_CODES.len());
+    assert_eq!(KEY_CODES[0].0, "unknown");
+    assert_eq!(KEY_CODES[31].0, "A");
+    assert_eq!(EVENT_KEY_CODES[31], 65);
+    for (name, index) in SCAN_CODES { assert!(!name.is_empty()); assert!(index < KEY_CODES.len()); }
+    assert_eq!(NATIVE_WINDOWS_KEY_CODES.len(),172);
+}
