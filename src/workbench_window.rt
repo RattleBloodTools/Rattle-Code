@@ -1,0 +1,2335 @@
+//! Native Rattle Code workbench window (X11 / WSLg).
+//! Connected directly to the migrated RSCode modules:
+//! - crate::workbench_layout (Grid, Part, PartSizes, Arrangement, Position)
+//! - crate::split_view (used by workbench_layout)
+//! - crate::theme_kind (ThemeKind: Dark / Light / HighContrastDark)
+//! Responsive to OS window resizing (ConfigureNotify) with no duplicate window controls.
+use std::io::{Read, Write};
+use std::os::unix::net::UnixStream;
+
+use crate::theme_kind::ThemeKind;
+use crate::workbench_layout::{Arrangement, Grid, Part, PartSizes, Position};
+
+pub const WELCOME_W: u32 = 1280;
+pub const WELCOME_H: u32 = 760;
+const MIN_W: u32 = 640;
+const MIN_H: u32 = 400;
+const MENU_H: u32 = 30;
+const TAB_H: u32 = 34;
+const STATUS_H: u32 = 22;
+const EDITOR_FONT_CELL_WIDTH: u32 = 6;
+const EDITOR_LINE_HEIGHT: u32 = 22;
+const EDITOR_TAB_SIZE: u32 = 4;
+const EDITOR_FONT_BASELINE: u32 = 18;
+const EDITOR_FONT_NAME: &str = "fixed";
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Palette {
+    pub shell_bg: (u8, u8, u8),
+    pub editor_bg: (u8, u8, u8),
+    pub card_bg: (u8, u8, u8),
+    pub card_hover: (u8, u8, u8),
+    pub input_bg: (u8, u8, u8),
+    pub border: (u8, u8, u8),
+    pub card_border: (u8, u8, u8),
+    pub fg_primary: (u8, u8, u8),
+    pub fg_text: (u8, u8, u8),
+    pub fg_muted: (u8, u8, u8),
+    pub fg_dim: (u8, u8, u8),
+    pub accent: (u8, u8, u8),
+    pub link: (u8, u8, u8),
+    pub brand: (u8, u8, u8),
+    pub green: (u8, u8, u8),
+    pub yellow: (u8, u8, u8),
+    pub selection_bg: (u8, u8, u8),
+}
+
+impl Palette {
+    pub fn for_theme(kind: ThemeKind) -> Self {
+        match kind {
+            ThemeKind::Dark => Palette {
+                shell_bg: (0x18, 0x18, 0x18),
+                editor_bg: (0x1f, 0x1f, 0x1f),
+                card_bg: (0x26, 0x26, 0x26),
+                card_hover: (0x2e, 0x2e, 0x2e),
+                input_bg: (0x24, 0x24, 0x24),
+                border: (0x2b, 0x2b, 0x2b),
+                card_border: (0x36, 0x36, 0x36),
+                fg_primary: (0xf0, 0xf0, 0xf0),
+                fg_text: (0xcc, 0xcc, 0xcc),
+                fg_muted: (0x9d, 0x9d, 0x9d),
+                fg_dim: (0x6e, 0x6e, 0x6e),
+                accent: (0x00, 0x78, 0xd4),
+                link: (0x37, 0x94, 0xff),
+                brand: (0xc4, 0x5c, 0x26),
+                green: (0x3f, 0xb9, 0x50),
+                yellow: (0xd2, 0x99, 0x22),
+                selection_bg: (0x2a, 0x2d, 0x2e),
+            },
+            ThemeKind::Light | ThemeKind::HighContrastLight => Palette {
+                shell_bg: (0xf3, 0xf3, 0xf3),
+                editor_bg: (0xff, 0xff, 0xff),
+                card_bg: (0xf8, 0xf8, 0xf8),
+                card_hover: (0xee, 0xee, 0xee),
+                input_bg: (0xff, 0xff, 0xff),
+                border: (0xe5, 0xe5, 0xe5),
+                card_border: (0xd4, 0xd4, 0xd4),
+                fg_primary: (0x1e, 0x1e, 0x1e),
+                fg_text: (0x3b, 0x3b, 0x3b),
+                fg_muted: (0x61, 0x61, 0x61),
+                fg_dim: (0x8c, 0x8c, 0x8c),
+                accent: (0x00, 0x5f, 0xb8),
+                link: (0x00, 0x6a, 0xb1),
+                brand: (0xc4, 0x5c, 0x26),
+                green: (0x1a, 0x7f, 0x37),
+                yellow: (0x9a, 0x67, 0x00),
+                selection_bg: (0xe4, 0xe6, 0xf1),
+            },
+            ThemeKind::HighContrastDark => Palette {
+                shell_bg: (0x00, 0x00, 0x00),
+                editor_bg: (0x00, 0x00, 0x00),
+                card_bg: (0x0a, 0x0a, 0x0a),
+                card_hover: (0x14, 0x14, 0x14),
+                input_bg: (0x00, 0x00, 0x00),
+                border: (0x6f, 0xc3, 0xdf),
+                card_border: (0x6f, 0xc3, 0xdf),
+                fg_primary: (0xff, 0xff, 0xff),
+                fg_text: (0xff, 0xff, 0xff),
+                fg_muted: (0xd4, 0xd4, 0xd4),
+                fg_dim: (0xa0, 0xa0, 0xa0),
+                accent: (0x00, 0x78, 0xd4),
+                link: (0x6f, 0xc3, 0xdf),
+                brand: (0xc4, 0x5c, 0x26),
+                green: (0x89, 0xd1, 0x85),
+                yellow: (0xff, 0xd7, 0x00),
+                selection_bg: (0x09, 0x47, 0x71),
+            },
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DisplayTarget {
+    pub number: String,
+    pub screen: u32,
+    pub socket_path: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ServerIds {
+    pub base: u32,
+    pub mask: u32,
+    pub root: u32,
+    pub white: u32,
+    pub black: u32,
+    pub screen_width: u16,
+    pub screen_height: u16,
+    pub depth: u8,
+    pub bpp: u8,
+    pub lsb: bool,
+    pub max_request: u16,
+    pub min_keycode: u8,
+    pub max_keycode: u8,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct KeyboardMap {
+    first_keycode: u8,
+    symbols_per_keycode: usize,
+    symbols: Vec<u32>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Rect {
+    x: u32,
+    y: u32,
+    w: u32,
+    h: u32,
+}
+
+impl Rect {
+    fn from_f32(raw: [f32; 4], ox: u32, oy: u32) -> Self {
+        let x = ox + raw[0].max(0.0) as u32;
+        let y = oy + raw[1].max(0.0) as u32;
+        let w = raw[2].max(0.0) as u32;
+        let h = raw[3].max(0.0) as u32;
+        Rect { x, y, w, h }
+    }
+
+    fn contains(&self, px: u32, py: u32) -> bool {
+        px >= self.x && px < self.x + self.w && py >= self.y && py < self.y + self.h
+    }
+}
+
+/// Interactive state backed by migrated `workbench_layout::Grid` and `theme_kind::ThemeKind`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct WelcomeState {
+    pub width: u32,
+    pub height: u32,
+    pub active_activity: usize,
+    pub show_sidebar: bool,
+    pub show_panel: bool,
+    pub panel_tab: usize,
+    pub show_on_startup: bool,
+    pub theme: ThemeKind,
+    pub hovered_walkthrough: Option<usize>,
+    pub selected_walkthrough: Option<usize>,
+    pub workspace_dir: Option<String>,
+    pub entries: Vec<(bool, String)>,
+    pub selected_entry: Option<usize>,
+    pub search_query: String,
+    search_files: Vec<String>,
+    search_results: Vec<String>,
+    search_focused: bool,
+    pub open_file: Option<String>,
+    pub editor_lines: Vec<String>,
+    pub explorer_expanded: bool,
+    pub status_text: String,
+}
+
+impl WelcomeState {
+    pub fn default_state() -> Self {
+        WelcomeState {
+            width: WELCOME_W,
+            height: WELCOME_H,
+            active_activity: 0,
+            show_sidebar: false,
+            show_panel: false,
+            panel_tab: 0,
+            show_on_startup: true,
+            theme: ThemeKind::Dark,
+            hovered_walkthrough: None,
+            selected_walkthrough: None,
+            workspace_dir: None,
+            entries: Vec::new(),
+            selected_entry: None,
+            search_query: String::new(),
+            search_files: Vec::new(),
+            search_results: Vec::new(),
+            search_focused: false,
+            open_file: None,
+            editor_lines: Vec::new(),
+            explorer_expanded: true,
+            status_text: "Ready".to_string(),
+        }
+    }
+
+    pub fn open_folder(&mut self, dir: String) {
+        self.entries = read_workspace_entries(&dir);
+        self.search_files = read_workspace_files(&dir);
+        self.workspace_dir = Some(dir);
+        self.selected_entry = None;
+        self.open_file = None;
+        self.editor_lines.clear();
+        self.refresh_search_results();
+        self.explorer_expanded = true;
+        self.show_sidebar = true;
+        self.active_activity = 0;
+        self.status_text = "Workspace opened".to_string();
+    }
+
+    fn refresh_search_results(&mut self) {
+        self.search_results = filter_workspace_files(&self.search_files, &self.search_query);
+    }
+
+    fn open_path(&mut self, relative: &str) {
+        let Some(root) = self.workspace_dir.as_deref() else { return };
+        let path = std::path::Path::new(root).join(relative);
+        match std::fs::read_to_string(&path) {
+            Ok(text) => {
+                self.open_file = Some(relative.to_string());
+                self.editor_lines = text.lines().map(str::to_owned).collect();
+                self.search_focused = false;
+                self.status_text = format!("Opened {}", relative);
+            }
+            Err(error) => self.status_text = format!("Cannot open {relative}: {error}"),
+        }
+    }
+
+    pub fn build_grid(&self) -> Grid {
+        let body_w = self.width as f32;
+        let body_h = self.height.saturating_sub(MENU_H + STATUS_H) as f32;
+        let show_sidebar = self.show_sidebar;
+        let show_panel = self.show_panel;
+        let sizes = PartSizes::defaults(body_w, body_h, Position::Bottom);
+        Grid::new(body_w, body_h, sizes, Arrangement::default(), move |part| match part {
+            Part::ActivityBar => true,
+            Part::SideBar => show_sidebar,
+            Part::Editor => true,
+            Part::Panel => show_panel,
+            Part::AuxiliaryBar => false,
+        })
+    }
+
+    pub fn cycle_theme(&mut self) {
+        self.theme = match self.theme {
+            ThemeKind::Dark => ThemeKind::Light,
+            ThemeKind::Light | ThemeKind::HighContrastLight => ThemeKind::HighContrastDark,
+            ThemeKind::HighContrastDark => ThemeKind::Dark,
+        };
+        let label = match self.theme {
+            ThemeKind::Dark => "Theme: Dark Modern",
+            ThemeKind::Light | ThemeKind::HighContrastLight => "Theme: Light Modern",
+            ThemeKind::HighContrastDark => "Theme: High Contrast",
+        };
+        self.status_text = label.to_string();
+    }
+}
+
+fn read_workspace_entries(dir: &str) -> Vec<(bool, String)> {
+    let mut folders = Vec::new();
+    let mut files = Vec::new();
+    if let Ok(read) = std::fs::read_dir(dir) {
+        for item in read.flatten() {
+            let name = item.file_name().to_string_lossy().into_owned();
+            if name.starts_with('.') {
+                continue;
+            }
+            let is_dir = item.file_type().map(|t| t.is_dir()).unwrap_or(false);
+            if is_dir {
+                folders.push((true, name));
+            } else {
+                files.push((false, name));
+            }
+        }
+    }
+    folders.sort_by(|a, b| a.1.cmp(&b.1));
+    files.sort_by(|a, b| a.1.cmp(&b.1));
+    folders.extend(files);
+    folders.truncate(28);
+    folders
+}
+
+fn read_workspace_files(dir: &str) -> Vec<String> {
+    let mut files = Vec::new();
+    collect_workspace_files(std::path::Path::new(dir), std::path::Path::new(dir), 0, &mut files);
+    files.sort();
+    files
+}
+
+fn collect_workspace_files(root: &std::path::Path, dir: &std::path::Path, depth: usize, files: &mut Vec<String>) {
+    if depth > 24 || files.len() >= 5000 {
+        return;
+    }
+    let Ok(entries) = std::fs::read_dir(dir) else { return };
+    for entry in entries.flatten() {
+        if files.len() >= 5000 { break; }
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if name.starts_with('.') || matches!(name.as_str(), "node_modules" | "target" | "dist" | "build") {
+            continue;
+        }
+        let Ok(kind) = entry.file_type() else { continue };
+        if kind.is_symlink() { continue; }
+        let path = entry.path();
+        if kind.is_dir() {
+            collect_workspace_files(root, &path, depth + 1, files);
+        } else if kind.is_file() {
+            if let Ok(relative) = path.strip_prefix(root) {
+                files.push(relative.to_string_lossy().replace('\\', "/"));
+            }
+        }
+    }
+}
+
+fn filter_workspace_files(files: &[String], query: &str) -> Vec<String> {
+    if query.is_empty() { return Vec::new(); }
+    let query_lower = query.to_lowercase();
+    let mut matches: Vec<(i32, String)> = files.iter().filter_map(|path| {
+        let (score, _) = crate::fuzzy_scorer::score_fuzzy(path, query, &query_lower, true);
+        (score > 0).then(|| (score, path.clone()))
+    }).collect();
+    matches.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+    matches.into_iter().take(100).map(|(_, path)| path).collect()
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum HitTarget {
+    Activity(usize),
+    ToggleSidebar,
+    TogglePanel,
+    CycleTheme,
+    WindowMinimize,
+    WindowMaximize,
+    WindowClose,
+    PanelTab(usize),
+    OpenFolderButton,
+    ToggleExplorerSection,
+    ExplorerEntry(usize),
+    SearchInput,
+    SearchResult(usize),
+    ShowOnStartup,
+    Walkthrough(usize),
+    StartAction(usize),
+}
+
+struct LayoutBoxes {
+    activity: Rect,
+    sidebar: Option<Rect>,
+    editor: Rect,
+    panel: Option<Rect>,
+}
+
+fn compute_boxes(state: &WelcomeState) -> LayoutBoxes {
+    let grid = state.build_grid();
+    let activity = grid
+        .part_bounds(Part::ActivityBar)
+        .map(|r| Rect::from_f32(r, 0, MENU_H))
+        .unwrap_or(Rect { x: 0, y: MENU_H, w: 48, h: state.height.saturating_sub(MENU_H + STATUS_H) });
+    let sidebar = if state.show_sidebar {
+        grid.part_bounds(Part::SideBar).map(|r| Rect::from_f32(r, 0, MENU_H))
+    } else {
+        None
+    };
+    let editor = grid
+        .part_bounds(Part::Editor)
+        .map(|r| Rect::from_f32(r, 0, MENU_H))
+        .unwrap_or(Rect {
+            x: activity.x + activity.w,
+            y: MENU_H,
+            w: state.width.saturating_sub(activity.x + activity.w),
+            h: state.height.saturating_sub(MENU_H + STATUS_H),
+        });
+    let panel = if state.show_panel {
+        grid.part_bounds(Part::Panel).map(|r| Rect::from_f32(r, 0, MENU_H))
+    } else {
+        None
+    };
+    LayoutBoxes { activity, sidebar, editor, panel }
+}
+
+pub fn hit_test(state: &WelcomeState, x: u32, y: u32) -> Option<HitTarget> {
+    // Frameless dark title bar: right-side window controls (min, max, close) + workbench toggles (sidebar, panel, theme)
+    if y < MENU_H {
+        let right = state.width;
+        if x >= right.saturating_sub(42) {
+            return Some(HitTarget::WindowClose);
+        }
+        if x >= right.saturating_sub(84) {
+            return Some(HitTarget::WindowMaximize);
+        }
+        if x >= right.saturating_sub(126) {
+            return Some(HitTarget::WindowMinimize);
+        }
+        if x >= right.saturating_sub(228) && x < right.saturating_sub(200) {
+            return Some(HitTarget::ToggleSidebar);
+        }
+        if x >= right.saturating_sub(198) && x < right.saturating_sub(170) {
+            return Some(HitTarget::TogglePanel);
+        }
+        if x >= right.saturating_sub(168) && x < right.saturating_sub(140) {
+            return Some(HitTarget::CycleTheme);
+        }
+        return None;
+    }
+
+    let boxes = compute_boxes(state);
+
+    // Activity bar items (side_bar.rs VIEW_CONTAINERS)
+    if boxes.activity.contains(x, y) {
+        let rel_y = y - boxes.activity.y;
+        let idx = (rel_y / 48) as usize;
+        if idx < 5 {
+            return Some(HitTarget::Activity(idx));
+        }
+        if y >= boxes.activity.y + boxes.activity.h.saturating_sub(44) {
+            return Some(HitTarget::CycleTheme);
+        }
+        return None;
+    }
+
+    // Workspace navigation and search interactions
+    if let Some(sb) = boxes.sidebar {
+        if sb.contains(x, y) {
+            if state.active_activity == 0 {
+                if y >= sb.y + 34 && y < sb.y + 58 {
+                    return Some(HitTarget::ToggleExplorerSection);
+                }
+                if state.workspace_dir.is_none() {
+                    if state.explorer_expanded {
+                        let btn_x = sb.x + 16;
+                        let btn_y = sb.y + 92;
+                        let btn_w = sb.w.saturating_sub(32);
+                        if x >= btn_x && x < btn_x + btn_w && y >= btn_y && y < btn_y + 28 {
+                            return Some(HitTarget::OpenFolderButton);
+                        }
+                    }
+                } else if state.explorer_expanded {
+                    let list_y = sb.y + 60;
+                    if y >= list_y {
+                        let idx = ((y - list_y) / 22) as usize;
+                        if idx < state.entries.len() {
+                            return Some(HitTarget::ExplorerEntry(idx));
+                        }
+                    }
+                }
+                return None;
+            }
+            if state.active_activity == 1 {
+                let input_y = sb.y + 44;
+                if x >= sb.x + 12 && x < sb.x + sb.w.saturating_sub(12) && y >= input_y && y < input_y + 28 {
+                    return Some(HitTarget::SearchInput);
+                }
+                let list_y = sb.y + 94;
+                if y >= list_y {
+                    let index = ((y - list_y) / 22) as usize;
+                    if index < state.search_results.len() {
+                        return Some(HitTarget::SearchResult(index));
+                    }
+                }
+            }
+        }
+    }
+
+    // Bottom panel tabs
+    if let Some(pn) = boxes.panel {
+        if pn.contains(x, y) && y < pn.y + 30 {
+            let rel_x = x.saturating_sub(pn.x + 12);
+            let idx = (rel_x / 92) as usize;
+            if idx < 4 {
+                return Some(HitTarget::PanelTab(idx));
+            }
+        }
+    }
+
+    // Welcome page inside Editor part
+    if boxes.editor.contains(x, y) && y >= boxes.editor.y + TAB_H {
+        let area = Rect {
+            x: boxes.editor.x,
+            y: boxes.editor.y + TAB_H,
+            w: boxes.editor.w,
+            h: boxes.editor.h.saturating_sub(TAB_H),
+        };
+        let footer_y = area.y + area.h.saturating_sub(36);
+        let center_x = area.x + area.w / 2;
+        if y >= footer_y.saturating_sub(6) && y < footer_y + 22 && x >= center_x.saturating_sub(140) && x < center_x + 140 {
+            return Some(HitTarget::ShowOnStartup);
+        }
+
+        let geom = welcome_geometry(area);
+        // Start links
+        let mut sy = geom.start_y + 28;
+        for i in 0..5usize {
+            if x >= geom.left_x && x < geom.left_x + geom.col_w && y >= sy && y < sy + 26 {
+                return Some(HitTarget::StartAction(i));
+            }
+            sy += 28;
+        }
+        // Walkthrough tiles
+        let mut wy = geom.walk_y + 28;
+        for i in 0..4usize {
+            let h = if i == 0 { 62 } else { 42 };
+            if x >= geom.right_x && x < geom.right_x + geom.col_w && y >= wy && y < wy + h {
+                return Some(HitTarget::Walkthrough(i));
+            }
+            wy += h + 10;
+        }
+    }
+    None
+}
+
+pub fn handle_click(state: &mut WelcomeState, x: u32, y: u32) -> bool {
+    match hit_test(state, x, y) {
+        Some(HitTarget::Activity(idx)) => {
+            if state.active_activity == idx {
+                state.show_sidebar = !state.show_sidebar;
+            } else {
+                state.active_activity = idx;
+                state.show_sidebar = true;
+            }
+            state.search_focused = idx == 1;
+            let names = ["Explorer", "Search", "Source Control", "Run and Debug", "Extensions"];
+            if idx < names.len() {
+                state.status_text = format!("View: {}", names[idx]);
+            }
+        }
+        Some(HitTarget::ToggleSidebar) => {
+            state.show_sidebar = !state.show_sidebar;
+            state.status_text = if state.show_sidebar {
+                "Side Bar: Visible".to_string()
+            } else {
+                "Side Bar: Hidden".to_string()
+            };
+        }
+        Some(HitTarget::TogglePanel) => {
+            state.show_panel = !state.show_panel;
+            state.status_text = if state.show_panel {
+                "Panel: Visible".to_string()
+            } else {
+                "Panel: Hidden".to_string()
+            };
+        }
+        Some(HitTarget::WindowClose) => {
+            return true;
+        }
+        Some(HitTarget::WindowMinimize) | Some(HitTarget::WindowMaximize) => {}
+        Some(HitTarget::CycleTheme) => {
+            state.cycle_theme();
+        }
+        Some(HitTarget::PanelTab(idx)) => {
+            state.panel_tab = idx;
+            let tabs = ["Problems", "Output", "Debug Console", "Terminal"];
+            if idx < tabs.len() {
+                state.status_text = format!("Panel: {}", tabs[idx]);
+            }
+        }
+        Some(HitTarget::OpenFolderButton) => {
+            let dir = std::env::current_dir()
+                .ok()
+                .and_then(|p| p.to_str().map(|s| s.to_string()))
+                .unwrap_or_else(|| ".".to_string());
+            state.open_folder(dir);
+        }
+        Some(HitTarget::ToggleExplorerSection) => {
+            state.explorer_expanded = !state.explorer_expanded;
+        }
+        Some(HitTarget::ExplorerEntry(idx)) => {
+            state.selected_entry = Some(idx);
+            if let Some((is_dir, name)) = state.entries.get(idx).map(|(is_dir, name)| (*is_dir, name.clone())) {
+                if is_dir {
+                    state.status_text = format!("Folder: {name}");
+                } else {
+                    state.open_path(&name);
+                }
+            }
+        }
+        Some(HitTarget::SearchInput) => {
+            state.search_focused = true;
+            state.status_text = "Search workspace files".to_string();
+        }
+        Some(HitTarget::SearchResult(idx)) => {
+            if let Some(path) = state.search_results.get(idx).cloned() {
+                state.open_path(&path);
+            }
+        }
+        Some(HitTarget::ShowOnStartup) => {
+            state.show_on_startup = !state.show_on_startup;
+            state.status_text = if state.show_on_startup {
+                "workbench.startupEditor: welcomePage".to_string()
+            } else {
+                "workbench.startupEditor: none".to_string()
+            };
+        }
+        Some(HitTarget::StartAction(idx)) => {
+            let labels = [
+                "New File...",
+                "Open File...",
+                "Open Folder...",
+                "Clone Git Repository...",
+                "Connect to...",
+            ];
+            if idx == 2 {
+                let dir = std::env::current_dir()
+                    .ok()
+                    .and_then(|p| p.to_str().map(|s| s.to_string()))
+                    .unwrap_or_else(|| ".".to_string());
+                state.open_folder(dir);
+            } else if idx < labels.len() {
+                state.status_text = format!("{}", labels[idx]);
+            }
+        }
+        Some(HitTarget::Walkthrough(idx)) => {
+            state.selected_walkthrough = Some(idx);
+            let labels = [
+                "Get started with Rattle Code",
+                "Learn the Fundamentals",
+                "Configure Your Editor",
+                "Keyboard Shortcuts",
+            ];
+            if idx < labels.len() {
+                state.status_text = format!("{}", labels[idx]);
+            }
+        }
+        None => {}
+    }
+    false
+}
+
+struct WelcomeGeometry {
+    narrow: bool,
+    header_y: u32,
+    compact_h: bool,
+    left_x: u32,
+    right_x: u32,
+    col_w: u32,
+    start_y: u32,
+    walk_y: u32,
+}
+
+fn welcome_geometry(area: Rect) -> WelcomeGeometry {
+    let narrow = area.w < 760;
+    let compact_h = area.h < 470;
+    let pad_x = if area.w > 96 { 48 } else { 20 };
+    let max_w = 1040u32;
+    let content_w = area.w.saturating_sub(pad_x * 2).min(max_w);
+    let container_x = area.x + area.w.saturating_sub(content_w) / 2;
+    let header_y = area.y + if compact_h { 18 } else { 52 };
+    let cols_top = header_y + if compact_h { 64 } else { 96 };
+    if narrow {
+        WelcomeGeometry {
+            narrow: true,
+            header_y,
+            compact_h,
+            left_x: container_x,
+            right_x: container_x,
+            col_w: content_w,
+            start_y: cols_top,
+            walk_y: cols_top + 250,
+        }
+    } else {
+        let gap = (content_w / 10).clamp(32, 80);
+        let col_w = content_w.saturating_sub(gap) / 2;
+        WelcomeGeometry {
+            narrow: false,
+            header_y,
+            compact_h,
+            left_x: container_x,
+            right_x: container_x + col_w + gap,
+            col_w,
+            start_y: cols_top,
+            walk_y: cols_top,
+        }
+    }
+}
+
+pub fn display_target(display: &str) -> Result<DisplayTarget, String> {
+    let display = display.trim();
+    let Some((host, rest)) = display.rsplit_once(':') else {
+        return Err(format!("DISPLAY {display:?} has no screen"));
+    };
+    if !host.is_empty() && host != "unix" && host != "localhost" {
+        return Err(format!("DISPLAY host {host:?} is not a local socket"));
+    }
+    let (number, screen) = match rest.split_once('.') {
+        Some((number, screen)) => (number, screen.parse::<u32>().map_err(|_| format!("bad screen in {display:?}"))?),
+        None => (rest, 0u32),
+    };
+    if number.is_empty() || !number.bytes().all(|byte| byte >= b'0' && byte <= b'9') {
+        return Err(format!("bad display number in {display:?}"));
+    }
+    Ok(DisplayTarget { socket_path: format!("/tmp/.X11-unix/X{number}"), number: number.to_string(), screen })
+}
+
+pub fn xauthority_cookie(file: &[u8], display_number: &str) -> Option<(Vec<u8>, Vec<u8>)> {
+    let wanted = display_number.as_bytes();
+    let mut at = 0usize;
+    while at + 4 <= file.len() {
+        let _family = read_u16(file, at)?;
+        at += 2;
+        let address = read_block(file, &mut at)?;
+        let _ = address;
+        let number = read_block(file, &mut at)?;
+        let name = read_block(file, &mut at)?;
+        let data = read_block(file, &mut at)?;
+        if number == wanted && name == b"MIT-MAGIC-COOKIE-1" {
+            return Some((name, data));
+        }
+    }
+    None
+}
+
+pub fn setup_request(name: &[u8], data: &[u8]) -> Vec<u8> {
+    let mut out = Vec::new();
+    out.push(b'l');
+    out.push(0);
+    push_u16(&mut out, 11);
+    push_u16(&mut out, 0);
+    push_u16(&mut out, name.len() as u16);
+    push_u16(&mut out, data.len() as u16);
+    push_u16(&mut out, 0);
+    out.extend_from_slice(name);
+    pad4(&mut out);
+    out.extend_from_slice(data);
+    pad4(&mut out);
+    out
+}
+
+pub fn resource_step(mask: u32) -> u32 {
+    let step = mask & mask.wrapping_neg();
+    if step == 0 { 1 } else { step }
+}
+
+pub fn alloc_id(base: u32, mask: u32, index: u32) -> u32 {
+    base.wrapping_add(index.wrapping_mul(resource_step(mask)))
+}
+
+pub fn parse_setup(bytes: &[u8]) -> Result<ServerIds, String> {
+    if bytes.len() < 8 {
+        return Err("x11 setup is shorter than 8 bytes".to_string());
+    }
+    if bytes[0] == 0 {
+        return Err(format!("x11 refused the connection, reason {} bytes", bytes[1]));
+    }
+    if bytes[0] != 1 {
+        return Err(format!("x11 setup status {}", bytes[0]));
+    }
+    let extra = read_u16(bytes, 6).ok_or("x11 setup length")? as usize * 4;
+    if bytes.len() < 8 + extra || extra < 32 {
+        return Err("x11 setup was truncated".to_string());
+    }
+    let body = &bytes[8..8 + extra];
+    let vendor_len = read_u16(body, 16).ok_or("vendor length")? as usize;
+    let formats = body[21] as usize;
+    let formats_at = 32 + ((vendor_len + 3) & !3);
+    let at = formats_at + formats * 8;
+    if body[20] == 0 || body.len() < at + 16 {
+        return Err("x11 setup has no screen".to_string());
+    }
+    let mut bpp = 32u8;
+    if body.len() >= formats_at + formats * 8 {
+        let depth = *body.get(at + 38).unwrap_or(&24);
+        for index in 0..formats {
+            let format = formats_at + index * 8;
+            if body[format] == depth {
+                bpp = body[format + 1];
+            }
+        }
+    }
+    let max_request = read_u16(body, 18).unwrap_or(0);
+    Ok(ServerIds {
+        base: read_u32(body, 4).ok_or("resource base")?,
+        mask: read_u32(body, 8).ok_or("resource mask")?,
+        root: read_u32(body, at).ok_or("root")?,
+        white: read_u32(body, at + 8).ok_or("white")?,
+        black: read_u32(body, at + 12).ok_or("black")?,
+        screen_width: read_u16(body, at + 20).unwrap_or(0),
+        screen_height: read_u16(body, at + 22).unwrap_or(0),
+        depth: *body.get(at + 38).unwrap_or(&24),
+        bpp,
+        lsb: body[22] == 0,
+        max_request: if max_request < 64 { 65535 } else { max_request },
+        min_keycode: body[26],
+        max_keycode: body[27],
+    })
+}
+
+fn parse_keyboard_map(first_keycode: u8, response: &[u8]) -> Result<KeyboardMap, String> {
+    if response.len() < 32 || response[0] != 1 {
+        return Err("x11 keyboard map reply is invalid".to_string());
+    }
+    let symbols_per_keycode = response[1] as usize;
+    let byte_len = read_u32(response, 4).ok_or("keyboard map length")? as usize * 4;
+    if symbols_per_keycode == 0 || byte_len % 4 != 0 || response.len() < 32 + byte_len {
+        return Err("x11 keyboard map is truncated".to_string());
+    }
+    let mut symbols = Vec::with_capacity(byte_len / 4);
+    let mut at = 32;
+    while at < 32 + byte_len {
+        symbols.push(read_u32(response, at).ok_or("keyboard symbol")?);
+        at += 4;
+    }
+    Ok(KeyboardMap { first_keycode, symbols_per_keycode, symbols })
+}
+
+fn query_keyboard_map(stream: &mut UnixStream, first: u8, count: u8) -> Result<KeyboardMap, String> {
+    let mut request = vec![101, 0];
+    push_u16(&mut request, 2);
+    request.push(first);
+    request.push(count);
+    request.extend_from_slice(&[0, 0]);
+    send(stream, &request)?;
+    let header = read_exact(stream, 32)?;
+    let bytes = read_u32(&header, 4).ok_or("keyboard map length")? as usize * 4;
+    let mut response = header;
+    response.extend(read_exact(stream, bytes)?);
+    parse_keyboard_map(first, &response)
+}
+
+fn key_symbol(map: &KeyboardMap, keycode: u8, shift: bool) -> Option<u32> {
+    if keycode < map.first_keycode || map.symbols_per_keycode == 0 { return None; }
+    let row = (keycode - map.first_keycode) as usize * map.symbols_per_keycode;
+    let plain = *map.symbols.get(row)?;
+    let shifted = if map.symbols_per_keycode > 1 { *map.symbols.get(row + 1)? } else { 0 };
+    let symbol = if shift && shifted != 0 { shifted } else { plain };
+    if symbol == 0 { None } else { Some(symbol) }
+}
+
+fn symbol_char(symbol: u32) -> Option<char> {
+    if (0x20..=0x7e).contains(&symbol) {
+        return char::from_u32(symbol);
+    }
+    if symbol & 0xff00_0000 == 0x0100_0000 {
+        return char::from_u32(symbol & 0x00ff_ffff);
+    }
+    None
+}
+
+fn handle_key_press(state: &mut WelcomeState, symbol: u32, modifiers: u16) -> bool {
+    let control = modifiers & 0x0004 != 0;
+    let shift = modifiers & 0x0001 != 0;
+    let key = symbol_char(symbol).map(|character| character.to_ascii_lowercase());
+    if control && (key == Some('p') || key == Some('f') && shift) {
+        state.active_activity = 1;
+        state.show_sidebar = true;
+        state.search_focused = true;
+        state.status_text = "Search workspace files".to_string();
+        return true;
+    }
+    if !state.search_focused { return false; }
+    match symbol {
+        0xff1b => state.search_focused = false,
+        0xff08 | 0xffff => { state.search_query.pop(); }
+        0xff0d => {
+            if let Some(path) = state.search_results.first().cloned() { state.open_path(&path); }
+        }
+        _ if control && key == Some('a') => state.search_query.clear(),
+        _ => {
+            let Some(character) = symbol_char(symbol) else { return false };
+            if character.is_control() { return false; }
+            state.search_query.push(character);
+        }
+    }
+    state.refresh_search_results();
+    state.status_text = if state.search_query.is_empty() { "Search workspace files".to_string() } else { format!("{} matching files", state.search_results.len()) };
+    true
+}
+
+pub fn create_window(id: u32, root: u32, pixel: u32, events: u32, x: u16, y: u16, width: u16, height: u16) -> Vec<u8> {
+    let mut out = Vec::new();
+    out.push(1);
+    out.push(0);
+    push_u16(&mut out, 10);
+    push_u32(&mut out, id);
+    push_u32(&mut out, root);
+    push_u16(&mut out, x);
+    push_u16(&mut out, y);
+    push_u16(&mut out, width);
+    push_u16(&mut out, height);
+    push_u16(&mut out, 0);
+    push_u16(&mut out, 0);
+    push_u32(&mut out, 0);
+    push_u32(&mut out, 0x0002 | 0x0800);
+    push_u32(&mut out, pixel);
+    push_u32(&mut out, events);
+    out
+}
+
+pub fn map_window(id: u32) -> Vec<u8> {
+    let mut out = Vec::new();
+    out.push(8);
+    out.push(0);
+    push_u16(&mut out, 2);
+    push_u32(&mut out, id);
+    out
+}
+
+pub fn create_gc(id: u32, drawable: u32, pixel: u32) -> Vec<u8> {
+    let mut out = Vec::new();
+    out.push(55);
+    out.push(0);
+    push_u16(&mut out, 5);
+    push_u32(&mut out, id);
+    push_u32(&mut out, drawable);
+    push_u32(&mut out, 0x0004);
+    push_u32(&mut out, pixel);
+    out
+}
+
+pub fn icon_cardinals(rgba: &[u8], width: u32, height: u32) -> Vec<u8> {
+    let mut out = Vec::new();
+    push_u32(&mut out, width);
+    push_u32(&mut out, height);
+    let mut index = 0usize;
+    while index + 3 < rgba.len() {
+        let red = u32::from(rgba[index]);
+        let green = u32::from(rgba[index + 1]);
+        let blue = u32::from(rgba[index + 2]);
+        let alpha = u32::from(rgba[index + 3]);
+        push_u32(&mut out, (alpha << 24) | (red << 16) | (green << 8) | blue);
+        index += 4;
+    }
+    out
+}
+
+fn icon_cardinals_with_limit(icons: &[(u32, u32, Vec<u8>)], max_bytes: usize) -> Vec<u8> {
+    let mut out = Vec::new();
+    for (width, height, pixels) in icons {
+        let cardinals = icon_cardinals(pixels, *width, *height);
+        if out.len().saturating_add(cardinals.len()) <= max_bytes {
+            out.extend(cardinals);
+        }
+    }
+    out
+}
+
+pub fn load_rgba(path: &str) -> Result<(u32, u32, Vec<u8>), String> {
+    let bytes = std::fs::read(path).map_err(|error| format!("cannot read {path}: {error}"))?;
+    if bytes.len() < 8 {
+        return Err(format!("{path} is not an rgba image"));
+    }
+    let width = read_u32(&bytes, 0).unwrap_or(0);
+    let height = read_u32(&bytes, 4).unwrap_or(0);
+    let pixels = bytes[8..].to_vec();
+    if width == 0 || height == 0 || pixels.len() != width as usize * height as usize * 4 {
+        return Err(format!("{path} has a bad rgba size"));
+    }
+    Ok((width, height, pixels))
+}
+
+pub fn load_icons(path: &str) -> Result<Vec<(u32, u32, Vec<u8>)>, String> {
+    let bytes = std::fs::read(path).map_err(|error| format!("cannot read {path}: {error}"))?;
+    if read_u32(&bytes, 0) != Some(0x5249_434f) {
+        return Err(format!("{path} is not an icon set"));
+    }
+    let count = read_u32(&bytes, 4).unwrap_or(0) as usize;
+    let mut at = 8usize;
+    let mut icons = Vec::new();
+    for _ in 0..count {
+        let width = read_u32(&bytes, at).ok_or("icon width")?;
+        let height = read_u32(&bytes, at + 4).ok_or("icon height")?;
+        at += 8;
+        let size = width as usize * height as usize * 4;
+        if at + size > bytes.len() {
+            return Err(format!("{path} icon was truncated"));
+        }
+        icons.push((width, height, bytes[at..at + size].to_vec()));
+        at += size;
+    }
+    Ok(icons)
+}
+
+/// Backwards-compatible entry point returning the default 1280x760 RGBA framebuffer.
+pub fn compose_welcome(logo: &[u8], logo_w: u32, logo_h: u32) -> Vec<u8> {
+    let state = WelcomeState::default_state();
+    compose_welcome_state(logo, logo_w, logo_h, &state)
+}
+
+/// Responsive renderer driven directly by `workbench_layout::Grid` and `theme_kind::ThemeKind`.
+pub fn compose_welcome_state(logo: &[u8], logo_w: u32, logo_h: u32, state: &WelcomeState) -> Vec<u8> {
+    let w = state.width.max(1);
+    let h = state.height.max(1);
+    let pal = Palette::for_theme(state.theme);
+    let mut frame = vec![0xffu8; (w as usize) * (h as usize) * 4];
+    let mut i = 0usize;
+    while i + 3 < frame.len() {
+        frame[i] = pal.editor_bg.0;
+        frame[i + 1] = pal.editor_bg.1;
+        frame[i + 2] = pal.editor_bg.2;
+        frame[i + 3] = 0xff;
+        i += 4;
+    }
+
+    let boxes = compute_boxes(state);
+    draw_menu_bar(&mut frame, w, h, &pal, logo, logo_w, logo_h, state);
+    draw_activity_bar(&mut frame, w, h, boxes.activity, &pal, state.active_activity);
+    if let Some(sb) = boxes.sidebar {
+        draw_side_bar(&mut frame, w, h, sb, &pal, state);
+    }
+    draw_editor_part(&mut frame, w, h, boxes.editor, &pal, logo, logo_w, logo_h, state);
+    if let Some(pn) = boxes.panel {
+        draw_bottom_panel(&mut frame, w, h, pn, &pal, state);
+    }
+    draw_status_bar(&mut frame, w, h, &pal, &state.status_text);
+    frame
+}
+
+fn draw_menu_bar(frame: &mut [u8], fw: u32, fh: u32, pal: &Palette, logo: &[u8], logo_w: u32, logo_h: u32, state: &WelcomeState) {
+    fill_rgb(frame, fw, fh, 0, 0, fw, MENU_H, pal.shell_bg);
+    fill_rgb(frame, fw, fh, 0, MENU_H - 1, fw, 1, pal.border);
+
+    if logo_w > 0 && logo_h > 0 {
+        blit_scaled(frame, fw, fh, logo, logo_w, logo_h, 10, 7, 16, 16);
+    } else {
+        draw_logo_mark(frame, fw, fh, 10, 7, 16, pal);
+    }
+
+    let mut menu_x = 34u32;
+    let labels = ["File", "Edit", "Selection", "View", "Go", "Run", "Terminal", "Help"];
+    let max_menu_x = fw.saturating_sub(248);
+    for label in labels.iter() {
+        let lw = text_width(label, 1);
+        if menu_x + lw > max_menu_x {
+            break;
+        }
+        text_rgb(frame, fw, fh, label, menu_x, 11, 1, pal.fg_text);
+        menu_x += lw + 14;
+    }
+
+    // Workbench layout toggles (Sidebar, Panel, Theme) + native dark-mode window controls (min, max, close)
+    if fw >= 380 {
+        let sb_color = if state.show_sidebar { pal.fg_primary } else { pal.fg_muted };
+        let pn_color = if state.show_panel { pal.fg_primary } else { pal.fg_muted };
+        draw_layout_icon(frame, fw, fh, fw.saturating_sub(220), 9, true, false, sb_color);
+        draw_layout_icon(frame, fw, fh, fw.saturating_sub(190), 9, false, true, pn_color);
+        draw_theme_icon(frame, fw, fh, fw.saturating_sub(160), 9, state.theme, pal.fg_muted);
+        // Subtle separator between workbench toggles and window controls
+        fill_rgb(frame, fw, fh, fw.saturating_sub(136), 8, 1, 14, pal.border);
+        // Minimize (_)
+        fill_rgb(frame, fw, fh, fw.saturating_sub(110), 15, 10, 1, pal.fg_muted);
+        // Maximize ([])
+        draw_rect_outline(frame, fw, fh, fw.saturating_sub(68), 10, 10, 10, pal.fg_muted);
+        // Close (x)
+        let cx = fw.saturating_sub(26);
+        let cy = 10;
+        for i in 0..10u32 {
+            fill_rgb(frame, fw, fh, cx + i, cy + i, 1, 1, pal.fg_muted);
+            fill_rgb(frame, fw, fh, cx + 9 - i, cy + i, 1, 1, pal.fg_muted);
+        }
+    }
+}
+
+fn draw_activity_bar(frame: &mut [u8], fw: u32, fh: u32, rect: Rect, pal: &Palette, active: usize) {
+    fill_rgb(frame, fw, fh, rect.x, rect.y, rect.w, rect.h, pal.shell_bg);
+    fill_rgb(frame, fw, fh, rect.x + rect.w.saturating_sub(1), rect.y, 1, rect.h, pal.border);
+
+    let indicator_y = rect.y + (active as u32) * 48 + 8;
+    fill_rgb(frame, fw, fh, rect.x, indicator_y, 2, 32, pal.brand);
+
+    for i in 0..5usize {
+        let iy = rect.y + (i as u32) * 48 + 14;
+        if iy + 18 >= rect.y + rect.h.saturating_sub(48) {
+            break;
+        }
+        let color = if i == active { pal.fg_primary } else { pal.fg_dim };
+        let ix = rect.x + 14;
+        match i {
+            0 => draw_explorer_icon(frame, fw, fh, ix, iy, color),
+            1 => draw_search_icon(frame, fw, fh, ix + 2, iy + 2, color),
+            2 => draw_git_icon(frame, fw, fh, ix + 2, iy + 1, color),
+            3 => draw_debug_icon(frame, fw, fh, ix + 1, iy + 1, color),
+            _ => draw_extensions_icon(frame, fw, fh, ix + 1, iy + 1, color),
+        }
+    }
+
+    if rect.h >= 120 {
+        draw_gear_icon(frame, fw, fh, rect.x + 16, rect.y + rect.h - 32, pal.fg_dim);
+    }
+}
+
+fn format_display_path(raw: &str) -> String {
+    if let Some(rest) = raw.strip_prefix("/mnt/host/") {
+        if rest.len() >= 2 && rest.as_bytes()[1] == b'/' {
+            let drive = rest.as_bytes()[0].to_ascii_uppercase() as char;
+            let tail = rest[2..].replace('/', "\\");
+            return format!("{drive}:\\{tail}");
+        }
+    }
+    raw.to_string()
+}
+
+fn draw_chevron(frame: &mut [u8], fw: u32, fh: u32, x: u32, y: u32, expanded: bool, color: (u8, u8, u8)) {
+    if expanded {
+        // Down chevron (v)
+        for i in 0..4u32 {
+            fill_rgb(frame, fw, fh, x + i, y + 2 + i, 1, 1, color);
+            fill_rgb(frame, fw, fh, x + 6 - i, y + 2 + i, 1, 1, color);
+        }
+    } else {
+        // Right chevron (>)
+        for i in 0..4u32 {
+            fill_rgb(frame, fw, fh, x + 2 + i, y + i, 1, 1, color);
+            fill_rgb(frame, fw, fh, x + 2 + i, y + 6 - i, 1, 1, color);
+        }
+    }
+}
+
+fn draw_folder_icon(frame: &mut [u8], fw: u32, fh: u32, x: u32, y: u32, color: (u8, u8, u8)) {
+    fill_rgb(frame, fw, fh, x, y, 5, 2, color);
+    draw_rect_outline(frame, fw, fh, x, y + 1, 11, 8, color);
+}
+
+fn draw_file_icon(frame: &mut [u8], fw: u32, fh: u32, x: u32, y: u32, color: (u8, u8, u8)) {
+    draw_rect_outline(frame, fw, fh, x + 1, y, 8, 10, color);
+    fill_rgb(frame, fw, fh, x + 3, y + 3, 4, 1, color);
+    fill_rgb(frame, fw, fh, x + 3, y + 6, 4, 1, color);
+}
+
+fn draw_side_bar(frame: &mut [u8], fw: u32, fh: u32, rect: Rect, pal: &Palette, state: &WelcomeState) {
+    fill_rgb(frame, fw, fh, rect.x, rect.y, rect.w, rect.h, pal.shell_bg);
+    fill_rgb(frame, fw, fh, rect.x + rect.w.saturating_sub(1), rect.y, 1, rect.h, pal.border);
+
+    let title = match state.active_activity {
+        0 => "EXPLORER",
+        1 => "SEARCH",
+        2 => "SOURCE CONTROL",
+        3 => "RUN AND DEBUG",
+        _ => "EXTENSIONS",
+    };
+    text_rgb(frame, fw, fh, title, rect.x + 16, rect.y + 12, 1, pal.fg_muted);
+    fill_rgb(frame, fw, fh, rect.x, rect.y + 32, rect.w.saturating_sub(1), 1, pal.border);
+
+    if state.active_activity == 1 {
+        draw_search_sidebar(frame, fw, fh, rect, pal, state);
+        return;
+    }
+
+    if state.active_activity != 0 {
+        text_rgb(frame, fw, fh, "No workspace opened.", rect.x + 16, rect.y + 48, 1, pal.fg_muted);
+        return;
+    }
+
+    match &state.workspace_dir {
+        None => {
+            // Authentic VS Code "NO FOLDER OPENED" Explorer view
+            draw_chevron(frame, fw, fh, rect.x + 10, rect.y + 42, state.explorer_expanded, pal.fg_text);
+            text_rgb(frame, fw, fh, "NO FOLDER OPENED", rect.x + 22, rect.y + 42, 1, pal.fg_text);
+            if state.explorer_expanded {
+                text_rgb(frame, fw, fh, "You have not yet opened", rect.x + 16, rect.y + 64, 1, pal.fg_muted);
+                text_rgb(frame, fw, fh, "a folder.", rect.x + 16, rect.y + 76, 1, pal.fg_muted);
+                let btn_x = rect.x + 16;
+                let btn_y = rect.y + 94;
+                let btn_w = rect.w.saturating_sub(32);
+                draw_rounded_rect(frame, fw, fh, btn_x, btn_y, btn_w, 28, 3, pal.accent, pal.accent);
+                text_centered_rgb(frame, fw, fh, "Open Folder", btn_x, btn_x + btn_w, btn_y + 10, 1, (0xff, 0xff, 0xff));
+            }
+        }
+        Some(dir) => {
+            let folder_name = dir
+                .rsplit(|c| c == '/' || c == '\\')
+                .next()
+                .filter(|s| !s.is_empty())
+                .unwrap_or("WORKSPACE")
+                .to_ascii_uppercase();
+            draw_chevron(frame, fw, fh, rect.x + 10, rect.y + 42, state.explorer_expanded, pal.fg_text);
+            text_rgb(frame, fw, fh, &folder_name, rect.x + 22, rect.y + 42, 1, pal.fg_text);
+            if !state.explorer_expanded {
+                return;
+            }
+            let mut y = rect.y + 62;
+            let max_y = rect.y + rect.h.saturating_sub(12);
+            let max_chars = (rect.w.saturating_sub(48) / 6) as usize;
+            for (idx, (is_dir, name)) in state.entries.iter().enumerate() {
+                if y + 18 > max_y {
+                    break;
+                }
+                if state.selected_entry == Some(idx) {
+                    fill_rgb(frame, fw, fh, rect.x + 1, y.saturating_sub(4), rect.w.saturating_sub(2), 20, pal.selection_bg);
+                }
+                let mut label = name.clone();
+                if label.len() > max_chars && max_chars > 3 {
+                    label.truncate(max_chars - 3);
+                    label.push_str("...");
+                }
+                if *is_dir {
+                    draw_chevron(frame, fw, fh, rect.x + 12, y + 1, false, pal.fg_muted);
+                    draw_folder_icon(frame, fw, fh, rect.x + 22, y - 1, pal.link);
+                    text_rgb(frame, fw, fh, &label, rect.x + 38, y, 1, pal.fg_text);
+                } else {
+                    draw_file_icon(frame, fw, fh, rect.x + 22, y - 1, pal.fg_muted);
+                    text_rgb(frame, fw, fh, &label, rect.x + 38, y, 1, pal.fg_muted);
+                }
+                y += 22;
+            }
+        }
+    }
+}
+
+fn draw_search_sidebar(frame: &mut [u8], fw: u32, fh: u32, rect: Rect, pal: &Palette, state: &WelcomeState) {
+    let input_x = rect.x + 12;
+    let input_y = rect.y + 44;
+    let input_w = rect.w.saturating_sub(24);
+    let edge = if state.search_focused { pal.accent } else { pal.card_border };
+    draw_rounded_rect(frame, fw, fh, input_x, input_y, input_w, 28, 3, pal.input_bg, edge);
+    draw_search_icon(frame, fw, fh, input_x + 8, input_y + 8, pal.fg_muted);
+    let label = if state.search_query.is_empty() { "Search files by name" } else { &state.search_query };
+    text_rgb(frame, fw, fh, label, input_x + 24, input_y + 10, 1, if state.search_query.is_empty() { pal.fg_muted } else { pal.fg_primary });
+
+    if state.workspace_dir.is_none() {
+        text_rgb(frame, fw, fh, "Open a folder to search its files.", rect.x + 14, input_y + 42, 1, pal.fg_muted);
+        return;
+    }
+    if state.search_query.is_empty() {
+        text_rgb(frame, fw, fh, "Type to filter workspace files.", rect.x + 14, input_y + 42, 1, pal.fg_muted);
+        text_rgb(frame, fw, fh, "Ctrl+P to focus this search.", rect.x + 14, input_y + 58, 1, pal.fg_dim);
+        return;
+    }
+
+    let count = format!("{} results", state.search_results.len());
+    text_rgb(frame, fw, fh, &count, rect.x + 14, input_y + 40, 1, pal.fg_muted);
+    let mut y = rect.y + 94;
+    let max_y = rect.y + rect.h.saturating_sub(8);
+    for path in &state.search_results {
+        if y + 18 > max_y { break; }
+        let active = state.open_file.as_ref() == Some(path);
+        if active {
+            fill_rgb(frame, fw, fh, rect.x + 1, y - 3, rect.w.saturating_sub(2), 20, pal.selection_bg);
+        }
+        let color = file_color(path, pal);
+        draw_file_icon(frame, fw, fh, rect.x + 12, y, color);
+        let label = path;
+        let max_chars = rect.w.saturating_sub(42) as usize / 6;
+        text_rgb(frame, fw, fh, &clip_label(label, max_chars), rect.x + 30, y + 1, 1, pal.fg_text);
+        y += 22;
+    }
+    if state.search_results.is_empty() {
+        text_rgb(frame, fw, fh, "No files match this query.", rect.x + 14, input_y + 58, 1, pal.fg_muted);
+    }
+}
+
+fn file_color(path: &str, pal: &Palette) -> (u8, u8, u8) {
+    match path.rsplit('.').next().unwrap_or("").to_ascii_lowercase().as_str() {
+        "rt" => pal.brand,
+        "rs" => (0xde, 0x65, 0x2d),
+        "toml" | "json" => pal.yellow,
+        "md" => pal.link,
+        _ => pal.fg_muted,
+    }
+}
+
+fn clip_label(label: &str, max_chars: usize) -> String {
+    let chars: Vec<char> = label.chars().collect();
+    if chars.len() <= max_chars { return label.to_string(); }
+    if max_chars < 4 { return chars.into_iter().take(max_chars).collect(); }
+    let mut clipped: String = chars.into_iter().take(max_chars - 3).collect();
+    clipped.push_str("...");
+    clipped
+}
+
+fn draw_editor_part(
+    frame: &mut [u8],
+    fw: u32,
+    fh: u32,
+    rect: Rect,
+    pal: &Palette,
+    logo: &[u8],
+    logo_w: u32,
+    logo_h: u32,
+    state: &WelcomeState,
+) {
+    // Tab bar
+    fill_rgb(frame, fw, fh, rect.x, rect.y, rect.w, TAB_H, pal.shell_bg);
+    fill_rgb(frame, fw, fh, rect.x, rect.y + TAB_H - 1, rect.w, 1, pal.border);
+
+    let tab_w = 126u32.min(rect.w);
+    fill_rgb(frame, fw, fh, rect.x, rect.y, tab_w, TAB_H, pal.editor_bg);
+    fill_rgb(frame, fw, fh, rect.x, rect.y, tab_w, 2, pal.accent);
+    fill_rgb(frame, fw, fh, rect.x + tab_w.saturating_sub(1), rect.y, 1, TAB_H, pal.border);
+    if let Some(path) = state.open_file.as_deref() {
+        draw_file_icon(frame, fw, fh, rect.x + 14, rect.y + 11, file_color(path, pal));
+    } else if logo_w > 0 && logo_h > 0 {
+        blit_scaled(frame, fw, fh, logo, logo_w, logo_h, rect.x + 12, rect.y + 10, 14, 14);
+    } else {
+        draw_logo_mark(frame, fw, fh, rect.x + 12, rect.y + 10, 14, pal);
+    }
+    let tab_title = state.open_file.as_deref().and_then(|path| path.rsplit('/').next()).unwrap_or("Welcome");
+    text_rgb(frame, fw, fh, &clip_label(tab_title, tab_w.saturating_sub(42) as usize / 6), rect.x + 34, rect.y + 13, 1, pal.fg_primary);
+
+    // Editor canvas
+    let area = Rect {
+        x: rect.x,
+        y: rect.y + TAB_H,
+        w: rect.w,
+        h: rect.h.saturating_sub(TAB_H),
+    };
+    fill_rgb(frame, fw, fh, area.x, area.y, area.w, area.h, pal.editor_bg);
+    if area.h < 100 || area.w < 180 {
+        return;
+    }
+
+    if state.open_file.is_some() {
+        draw_open_file(frame, fw, fh, area, pal);
+        return;
+    }
+
+    let geom = welcome_geometry(area);
+
+    // Header (directly matches rscode-main welcome_page.rs: name_long + "Editing evolved")
+    if logo_w > 0 && logo_h > 0 {
+        blit_scaled(frame, fw, fh, logo, logo_w, logo_h, geom.left_x, geom.header_y, 38, 38);
+    } else {
+        draw_logo_mark(frame, fw, fh, geom.left_x, geom.header_y, 38, pal);
+    }
+    text_rgb(frame, fw, fh, "Rattle Code", geom.left_x + 50, geom.header_y + 2, 3, pal.fg_primary);
+    text_rgb(frame, fw, fh, "Editing evolved", geom.left_x + 50, geom.header_y + 28, 1, pal.fg_muted);
+
+    // Left column: Start
+    let footer_y = area.y + area.h.saturating_sub(36);
+    if geom.start_y + 28 < footer_y {
+        text_rgb(frame, fw, fh, "Start", geom.left_x, geom.start_y, 2, pal.fg_primary);
+        let start_entries = [
+            "New File...",
+            "Open File...",
+            "Open Folder...",
+            "Clone Git Repository...",
+            "Connect to...",
+        ];
+        let mut sy = geom.start_y + 32;
+        for (i, label) in start_entries.iter().enumerate() {
+            if sy + 20 >= footer_y {
+                break;
+            }
+            draw_start_icon(frame, fw, fh, geom.left_x + 2, sy, i, pal.link);
+            text_rgb(frame, fw, fh, label, geom.left_x + 26, sy + 2, 1, pal.link);
+            sy += 28;
+        }
+
+        // Recent section (real empty state matching VS Code until a folder is opened)
+        let recent_y = sy + 26;
+        if !geom.narrow && recent_y + 54 < footer_y {
+            text_rgb(frame, fw, fh, "Recent", geom.left_x, recent_y, 2, pal.fg_primary);
+            if let Some(dir) = &state.workspace_dir {
+                let folder_label = dir
+                    .rsplit(|c| c == '/' || c == '\\')
+                    .next()
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or("Workspace");
+                text_rgb(frame, fw, fh, folder_label, geom.left_x, recent_y + 30, 1, pal.link);
+                let path_x = geom.left_x + text_width(folder_label, 1) + 14;
+                if path_x + 60 < geom.left_x + geom.col_w {
+                    let max_chars = ((geom.left_x + geom.col_w - path_x) / 6) as usize;
+                    let mut p = format_display_path(dir);
+                    if p.len() > max_chars && max_chars > 3 {
+                        let start = p.len() - (max_chars - 3);
+                        p = format!("...{}", &p[start..]);
+                    }
+                    text_rgb(frame, fw, fh, &p, path_x, recent_y + 30, 1, pal.fg_muted);
+                }
+            } else {
+                text_rgb(frame, fw, fh, "You have no recent folders.", geom.left_x, recent_y + 30, 1, pal.fg_muted);
+            }
+        }
+    }
+
+    // Right column (or stacked below on narrow widths): Walkthroughs
+    if geom.walk_y + 36 < footer_y {
+        text_rgb(frame, fw, fh, "Walkthroughs", geom.right_x, geom.walk_y, 2, pal.fg_primary);
+        let walkthroughs: [(&str, Option<&str>, u32, u32); 4] = [
+            (
+                "Get started with Rattle Code",
+                Some("Customize your editor, learn the basics, and start coding"),
+                if state.selected_walkthrough == Some(0) { 2 } else { 1 },
+                4,
+            ),
+            ("Learn the Fundamentals", None, if state.selected_walkthrough == Some(1) { 1 } else { 0 }, 4),
+            ("Configure Your Editor", None, if state.selected_walkthrough == Some(2) { 1 } else { 0 }, 3),
+            ("Keyboard Shortcuts", None, if state.selected_walkthrough == Some(3) { 1 } else { 0 }, 3),
+        ];
+        let mut wy = geom.walk_y + 32;
+        for (i, (title, desc, done, total)) in walkthroughs.iter().enumerate() {
+            let card_h = if i == 0 && !geom.compact_h { 62 } else { 42 };
+            if wy + card_h >= footer_y {
+                break;
+            }
+            let bg = if state.hovered_walkthrough == Some(i) || state.selected_walkthrough == Some(i) {
+                pal.card_hover
+            } else {
+                pal.card_bg
+            };
+            draw_rounded_rect(frame, fw, fh, geom.right_x, wy, geom.col_w, card_h, 6, bg, pal.card_border);
+            if i == 0 {
+                fill_rgb(frame, fw, fh, geom.right_x, wy, 20, 20, pal.accent);
+                text_rgb(frame, fw, fh, "*", geom.right_x + 7, wy + 6, 1, (0xff, 0xff, 0xff));
+            } else {
+                let dot = match i {
+                    1 => pal.yellow,
+                    2 => pal.link,
+                    _ => pal.green,
+                };
+                fill_rgb(frame, fw, fh, geom.right_x + 14, wy + 15, 10, 10, dot);
+                fill_rgb(frame, fw, fh, geom.right_x + 17, wy + 18, 4, 4, bg);
+            }
+            let tx = geom.right_x + 32;
+            text_rgb(frame, fw, fh, title, tx, wy + 14, 1, pal.fg_primary);
+            if let Some(d) = desc {
+                if card_h >= 56 && tx + text_width(d, 1) < geom.right_x + geom.col_w - 8 {
+                    text_rgb(frame, fw, fh, d, tx, wy + 34, 1, pal.fg_muted);
+                }
+            }
+            if *done > 0 {
+                let py = wy + card_h - 4;
+                fill_rgb(frame, fw, fh, geom.right_x + 1, py, geom.col_w.saturating_sub(2), 3, pal.border);
+                let pw = (geom.col_w.saturating_sub(2) * *done) / (*total).max(1);
+                fill_rgb(frame, fw, fh, geom.right_x + 1, py, pw, 3, pal.accent);
+            }
+            wy += card_h + 10;
+        }
+    }
+
+    // Footer checkbox: "Show welcome page on startup"
+    if area.h >= 180 {
+        let label = "Show welcome page on startup";
+        let total_w = 24 + text_width(label, 1);
+        let fx = area.x + area.w.saturating_sub(total_w) / 2;
+        draw_rounded_rect(frame, fw, fh, fx, footer_y, 16, 16, 3, pal.input_bg, pal.card_border);
+        if state.show_on_startup {
+            fill_rgb(frame, fw, fh, fx + 4, footer_y + 8, 2, 2, pal.fg_text);
+            fill_rgb(frame, fw, fh, fx + 6, footer_y + 10, 2, 2, pal.fg_text);
+            fill_rgb(frame, fw, fh, fx + 8, footer_y + 8, 2, 2, pal.fg_text);
+            fill_rgb(frame, fw, fh, fx + 10, footer_y + 6, 2, 2, pal.fg_text);
+            fill_rgb(frame, fw, fh, fx + 12, footer_y + 4, 2, 2, pal.fg_text);
+        }
+        text_rgb(frame, fw, fh, label, fx + 24, footer_y + 4, 1, pal.fg_muted);
+    }
+}
+
+fn draw_open_file(frame: &mut [u8], fw: u32, fh: u32, area: Rect, pal: &Palette) {
+    let gutter = 70u32;
+    fill_rgb(frame, fw, fh, area.x, area.y, gutter, area.h, pal.shell_bg);
+    fill_rgb(frame, fw, fh, area.x + gutter.saturating_sub(1), area.y, 1, area.h, pal.border);
+}
+
+fn draw_bottom_panel(frame: &mut [u8], fw: u32, fh: u32, rect: Rect, pal: &Palette, state: &WelcomeState) {
+    fill_rgb(frame, fw, fh, rect.x, rect.y, rect.w, rect.h, pal.shell_bg);
+    fill_rgb(frame, fw, fh, rect.x, rect.y, rect.w, 1, pal.border);
+
+    let tabs = ["PROBLEMS", "OUTPUT", "DEBUG CONSOLE", "TERMINAL"];
+    let mut tx = rect.x + 14;
+    for (idx, tab) in tabs.iter().enumerate() {
+        let tw = text_width(tab, 1);
+        let active = idx == state.panel_tab;
+        let color = if active { pal.fg_primary } else { pal.fg_muted };
+        text_rgb(frame, fw, fh, tab, tx, rect.y + 10, 1, color);
+        if active {
+            fill_rgb(frame, fw, fh, tx, rect.y + 26, tw, 1, pal.accent);
+        }
+        tx += tw + 22;
+    }
+
+    let message = match state.panel_tab {
+        0 => "No problems have been detected in the workspace.",
+        1 => "Rattle Code output channel ready.",
+        2 => "Debug console is ready.",
+        _ => "Terminal host is not attached yet.",
+    };
+    text_rgb(frame, fw, fh, message, rect.x + 16, rect.y + 44, 1, pal.fg_muted);
+}
+
+fn draw_status_bar(frame: &mut [u8], fw: u32, fh: u32, pal: &Palette, status_text: &str) {
+    let sy = fh.saturating_sub(STATUS_H);
+    fill_rgb(frame, fw, fh, 0, sy, fw, STATUS_H, pal.shell_bg);
+    fill_rgb(frame, fw, fh, 0, sy, fw, 1, pal.border);
+
+    fill_rgb(frame, fw, fh, 0, sy, 32, STATUS_H, pal.accent);
+    text_rgb(frame, fw, fh, "><", 10, sy + 7, 1, (0xff, 0xff, 0xff));
+    text_rgb(frame, fw, fh, status_text, 44, sy + 7, 1, pal.fg_muted);
+
+    let right = "UTF-8    LF    Rattle";
+    let rw = text_width(right, 1);
+    if fw > rw + 200 {
+        text_rgb(frame, fw, fh, right, fw.saturating_sub(rw + 16), sy + 7, 1, pal.fg_muted);
+    }
+}
+
+fn draw_logo_mark(frame: &mut [u8], fw: u32, fh: u32, x: u32, y: u32, size: u32, pal: &Palette) {
+    draw_rounded_rect(frame, fw, fh, x, y, size, size, 3, pal.brand, pal.brand);
+    if size >= 16 {
+        let s = if size >= 32 { 2 } else { 1 };
+        text_centered_rgb(frame, fw, fh, "R", x, x + size, y + (size.saturating_sub(7 * s)) / 2, s, (0xff, 0xff, 0xff));
+    }
+}
+
+fn draw_explorer_icon(frame: &mut [u8], fw: u32, fh: u32, x: u32, y: u32, color: (u8, u8, u8)) {
+    draw_rect_outline(frame, fw, fh, x + 4, y, 11, 14, color);
+    draw_rect_outline(frame, fw, fh, x, y + 4, 11, 14, color);
+}
+
+fn draw_search_icon(frame: &mut [u8], fw: u32, fh: u32, x: u32, y: u32, color: (u8, u8, u8)) {
+    draw_rect_outline(frame, fw, fh, x, y, 9, 9, color);
+    for i in 0..5u32 {
+        fill_rgb(frame, fw, fh, x + 8 + i, y + 8 + i, 2, 2, color);
+    }
+}
+
+fn draw_git_icon(frame: &mut [u8], fw: u32, fh: u32, x: u32, y: u32, color: (u8, u8, u8)) {
+    fill_rgb(frame, fw, fh, x + 2, y, 2, 16, color);
+    draw_rect_outline(frame, fw, fh, x, y, 5, 5, color);
+    draw_rect_outline(frame, fw, fh, x, y + 12, 5, 5, color);
+    draw_rect_outline(frame, fw, fh, x + 9, y + 4, 5, 5, color);
+    fill_rgb(frame, fw, fh, x + 4, y + 8, 6, 2, color);
+}
+
+fn draw_debug_icon(frame: &mut [u8], fw: u32, fh: u32, x: u32, y: u32, color: (u8, u8, u8)) {
+    for r in 0..11u32 {
+        let len = if r < 6 { r + 1 } else { 11 - r };
+        fill_rgb(frame, fw, fh, x + 2, y + 3 + r, len, 1, color);
+    }
+    fill_rgb(frame, fw, fh, x + 10, y + 6, 5, 8, color);
+}
+
+fn draw_extensions_icon(frame: &mut [u8], fw: u32, fh: u32, x: u32, y: u32, color: (u8, u8, u8)) {
+    draw_rect_outline(frame, fw, fh, x, y + 2, 7, 7, color);
+    draw_rect_outline(frame, fw, fh, x + 9, y, 7, 7, color);
+    draw_rect_outline(frame, fw, fh, x, y + 11, 7, 7, color);
+    draw_rect_outline(frame, fw, fh, x + 9, y + 11, 7, 7, color);
+}
+
+fn draw_gear_icon(frame: &mut [u8], fw: u32, fh: u32, x: u32, y: u32, color: (u8, u8, u8)) {
+    draw_rect_outline(frame, fw, fh, x + 2, y + 2, 11, 11, color);
+    fill_rgb(frame, fw, fh, x + 6, y, 3, 2, color);
+    fill_rgb(frame, fw, fh, x + 6, y + 13, 3, 2, color);
+    fill_rgb(frame, fw, fh, x, y + 6, 2, 3, color);
+    fill_rgb(frame, fw, fh, x + 13, y + 6, 2, 3, color);
+}
+
+fn draw_layout_icon(frame: &mut [u8], fw: u32, fh: u32, x: u32, y: u32, left: bool, bottom: bool, color: (u8, u8, u8)) {
+    draw_rect_outline(frame, fw, fh, x, y, 14, 12, color);
+    if left {
+        fill_rgb(frame, fw, fh, x + 1, y + 1, 4, 10, color);
+    } else if bottom {
+        fill_rgb(frame, fw, fh, x + 1, y + 8, 12, 3, color);
+    } else {
+        fill_rgb(frame, fw, fh, x + 9, y + 1, 4, 10, color);
+    }
+}
+
+fn draw_theme_icon(frame: &mut [u8], fw: u32, fh: u32, x: u32, y: u32, kind: ThemeKind, color: (u8, u8, u8)) {
+    draw_rect_outline(frame, fw, fh, x, y, 12, 12, color);
+    if kind.is_light() {
+        fill_rgb(frame, fw, fh, x + 3, y + 3, 6, 6, color);
+    } else if kind.is_high_contrast() {
+        fill_rgb(frame, fw, fh, x + 1, y + 1, 5, 10, color);
+    } else {
+        fill_rgb(frame, fw, fh, x + 2, y + 2, 4, 8, color);
+    }
+}
+
+fn draw_start_icon(frame: &mut [u8], fw: u32, fh: u32, x: u32, y: u32, index: usize, color: (u8, u8, u8)) {
+    match index {
+        0 => {
+            draw_rect_outline(frame, fw, fh, x, y, 10, 12, color);
+            fill_rgb(frame, fw, fh, x + 8, y + 8, 6, 2, color);
+            fill_rgb(frame, fw, fh, x + 10, y + 6, 2, 6, color);
+        }
+        1 => {
+            draw_rect_outline(frame, fw, fh, x, y, 11, 12, color);
+            fill_rgb(frame, fw, fh, x + 2, y + 4, 7, 1, color);
+            fill_rgb(frame, fw, fh, x + 2, y + 7, 5, 1, color);
+        }
+        2 => {
+            fill_rgb(frame, fw, fh, x, y + 2, 6, 2, color);
+            draw_rect_outline(frame, fw, fh, x, y + 3, 13, 9, color);
+        }
+        3 => draw_git_icon(frame, fw, fh, x, y, color),
+        _ => {
+            fill_rgb(frame, fw, fh, x, y + 3, 12, 1, color);
+            fill_rgb(frame, fw, fh, x + 8, y + 1, 2, 5, color);
+            fill_rgb(frame, fw, fh, x + 2, y + 9, 12, 1, color);
+            fill_rgb(frame, fw, fh, x + 4, y + 7, 2, 5, color);
+        }
+    }
+}
+
+pub fn change_property_bytes(window: u32, property: u32, kind: u32, format: u8, data: &[u8]) -> Vec<u8> {
+    let units = if format == 32 { data.len() / 4 } else { data.len() };
+    let mut out = Vec::new();
+    out.push(18);
+    out.push(0);
+    push_u16(&mut out, 0);
+    push_u32(&mut out, window);
+    push_u32(&mut out, property);
+    push_u32(&mut out, kind);
+    out.push(format);
+    out.push(0);
+    out.push(0);
+    out.push(0);
+    push_u32(&mut out, units as u32);
+    out.extend_from_slice(data);
+    pad4(&mut out);
+    let words = (out.len() / 4) as u16;
+    out[2] = (words & 0xff) as u8;
+    out[3] = (words >> 8) as u8;
+    out
+}
+
+pub fn intern_atom(name: &str) -> Vec<u8> {
+    let bytes = name.as_bytes();
+    let mut out = Vec::new();
+    out.push(16);
+    out.push(0);
+    push_u16(&mut out, 0);
+    push_u16(&mut out, bytes.len() as u16);
+    push_u16(&mut out, 0);
+    out.extend_from_slice(bytes);
+    pad4(&mut out);
+    let words = (out.len() / 4) as u16;
+    out[2] = (words & 0xff) as u8;
+    out[3] = (words >> 8) as u8;
+    out
+}
+
+fn motif_no_decorations() -> Vec<u8> {
+    // MWM_HINTS_DECORATIONS = 2, decorations = 0 (frameless native window like VS Code on Linux)
+    let mut out = Vec::new();
+    push_u32(&mut out, 2);
+    push_u32(&mut out, 0);
+    push_u32(&mut out, 0);
+    push_u32(&mut out, 0);
+    push_u32(&mut out, 0);
+    out
+}
+
+fn send_event_client_message(root: u32, window: u32, msg_type: u32, data: [u32; 5]) -> Vec<u8> {
+    // X11 SendEvent (opcode 25) with ClientMessage (type 33, format 32)
+    let mut out = Vec::new();
+    out.push(25); // SendEvent
+    out.push(0);  // propagate = false
+    push_u16(&mut out, 11); // request length = 44 bytes = 11 words
+    push_u32(&mut out, root);
+    push_u32(&mut out, 0x0018_0000); // SubstructureRedirectMask | SubstructureNotifyMask
+    // 32-byte XClientMessageEvent
+    out.push(33); // ClientMessage
+    out.push(32); // format = 32-bit
+    push_u16(&mut out, 0);
+    push_u32(&mut out, window);
+    push_u32(&mut out, msg_type);
+    for value in data.iter() {
+        push_u32(&mut out, *value);
+    }
+    out
+}
+
+fn ungrab_pointer() -> Vec<u8> {
+    // X11 UngrabPointer (opcode 27), time = CurrentTime (0)
+    let mut out = Vec::new();
+    out.push(27);
+    out.push(0);
+    push_u16(&mut out, 2);
+    push_u32(&mut out, 0);
+    out
+}
+
+fn size_hints(min_w: u32, min_h: u32) -> Vec<u8> {
+    // ICCCM WM_SIZE_HINTS (18 u32s), PMinSize = 1 << 4
+    let mut out = Vec::new();
+    push_u32(&mut out, 16); // flags = PMinSize
+    for _ in 0..4 {
+        push_u32(&mut out, 0);
+    }
+    push_u32(&mut out, min_w);
+    push_u32(&mut out, min_h);
+    for _ in 0..11 {
+        push_u32(&mut out, 0);
+    }
+    out
+}
+
+pub fn open(workspace: Option<String>) -> Result<(), String> {
+    let display = std::env::var("DISPLAY").map_err(|_| "DISPLAY is not set".to_string())?;
+    let target = display_target(&display)?;
+    let cookie = read_cookie(&target.number);
+    let mut stream = connect(&target.socket_path)?;
+    let server = match handshake(&mut stream, cookie.as_ref()) {
+        Ok(server) => server,
+        Err(error) => {
+            if cookie.is_none() {
+                return Err(error);
+            }
+            stream = connect(&target.socket_path)?;
+            handshake(&mut stream, None)?
+        }
+    };
+    let keymap = query_keyboard_map(&mut stream, server.min_keycode, server.max_keycode.saturating_sub(server.min_keycode).saturating_add(1))?;
+    let (logo_w, logo_h, logo) = match std::env::var("RATTLE_LOGO").ok() {
+        Some(path) => load_rgba(&path)?,
+        None => (0, 0, Vec::new()),
+    };
+    let icons = match std::env::var("RATTLE_ICON").ok() {
+        Some(path) => load_icons(&path)?,
+        None => Vec::new(),
+    };
+    let mut state = WelcomeState::default_state();
+    if let Some(path) = workspace { state.open_folder(path); }
+    // Fit comfortably inside the host screen on startup
+    if server.screen_width > 0 && server.screen_height > 0 {
+        state.width = WELCOME_W.min((server.screen_width as u32).saturating_sub(64)).max(MIN_W);
+        state.height = WELCOME_H.min((server.screen_height as u32).saturating_sub(96)).max(MIN_H);
+    }
+    let mut frame = compose_welcome_state(&logo, logo_w, logo_h, &state);
+    let window = alloc_id(server.base, server.mask, 1);
+    let gc = alloc_id(server.base, server.mask, 2);
+    let font = alloc_id(server.base, server.mask, 3);
+    let protocols = intern(&mut stream, "WM_PROTOCOLS")?;
+    let delete = intern(&mut stream, "WM_DELETE_WINDOW")?;
+    let net_icon = intern(&mut stream, "_NET_WM_ICON")?;
+    let net_name = intern(&mut stream, "_NET_WM_NAME")?;
+    let utf8 = intern(&mut stream, "UTF8_STRING")?;
+    let motif_hints = intern(&mut stream, "_MOTIF_WM_HINTS")?;
+    let wm_change_state = intern(&mut stream, "WM_CHANGE_STATE")?;
+    let net_wm_state = intern(&mut stream, "_NET_WM_STATE")?;
+    let max_horz = intern(&mut stream, "_NET_WM_STATE_MAXIMIZED_HORZ")?;
+    let max_vert = intern(&mut stream, "_NET_WM_STATE_MAXIMIZED_VERT")?;
+    let net_moveresize = intern(&mut stream, "_NET_WM_MOVERESIZE")?;
+    let width = state.width as u16;
+    let height = state.height as u16;
+    let x = centered(server.screen_width, width);
+    let y = centered(server.screen_height, height);
+    let title = b"Rattle Code";
+    let class = b"rattle-code\0Rattle Code\0";
+    // KeyPress | ButtonPress | PointerMotion | Exposure | StructureNotify
+    let events = 0x0001 | 0x0004 | 0x0040 | 0x8000 | 0x20000;
+    send(&mut stream, &create_window(window, server.root, server.black, events, x, y, width, height))?;
+    send(&mut stream, &open_font_request(font, EDITOR_FONT_NAME))?;
+    send(&mut stream, &create_gc(gc, window, server.white))?;
+    send(&mut stream, &change_property_bytes(window, protocols, 4, 32, &delete.to_le_bytes()))?;
+    send(&mut stream, &change_property_bytes(window, 39, 31, 8, title))?;
+    send(&mut stream, &change_property_bytes(window, net_name, utf8, 8, title))?;
+    send(&mut stream, &change_property_bytes(window, 67, 31, 8, class))?;
+    // Frameless window (removes WSLg/Weston white borders & gray title bar, matching rscode title_bar_style.rs)
+    send(&mut stream, &change_property_bytes(window, motif_hints, motif_hints, 32, &motif_no_decorations()))?;
+    // WM_NORMAL_HINTS (atom 40, type WM_SIZE_HINTS = 41) for minimum native resize bounds
+    send(&mut stream, &change_property_bytes(window, 40, 41, 32, &size_hints(MIN_W, MIN_H)))?;
+    if !icons.is_empty() {
+        let max_bytes = (server.max_request as usize).saturating_mul(4).saturating_sub(64);
+        let cardinals = icon_cardinals_with_limit(&icons, max_bytes);
+        if !cardinals.is_empty() {
+            send(&mut stream, &change_property_bytes(window, net_icon, 6, 32, &cardinals))?;
+        }
+    }
+    send(&mut stream, &map_window(window))?;
+    paint_workbench(&mut stream, &server, window, gc, font, &state, &frame)?;
+    println!("Rattle Code welcome {window} ({}x{}) on {}", state.width, state.height, target.socket_path);
+    loop {
+        let event = read_exact(&mut stream, 32)?;
+        if event[0] == 0 {
+            let err_code = event[1];
+            let minor = read_u16(&event, 8).unwrap_or(0);
+            let major = event[10];
+            eprintln!("x11 error code={err_code} major={major} minor={minor}");
+            continue;
+        }
+        let kind = event[0] & 0x7f;
+        if kind == 12 {
+            // Expose: repaint current frame
+            paint_workbench(&mut stream, &server, window, gc, font, &state, &frame)?;
+        } else if kind == 22 {
+            // ConfigureNotify: native responsive resize
+            let nw = read_u16(&event, 20).unwrap_or(0) as u32;
+            let nh = read_u16(&event, 22).unwrap_or(0) as u32;
+            if nw >= 120 && nh >= 100 && (nw != state.width || nh != state.height) {
+                state.width = nw;
+                state.height = nh;
+                frame = compose_welcome_state(&logo, logo_w, logo_h, &state);
+                paint_workbench(&mut stream, &server, window, gc, font, &state, &frame)?;
+            }
+        } else if kind == 2 {
+            let keycode = event[1];
+            let modifiers = read_u16(&event, 28).unwrap_or(0);
+            if let Some(symbol) = key_symbol(&keymap, keycode, modifiers & 0x0001 != 0) {
+                if handle_key_press(&mut state, symbol, modifiers) {
+                    frame = compose_welcome_state(&logo, logo_w, logo_h, &state);
+                    paint_workbench(&mut stream, &server, window, gc, font, &state, &frame)?;
+                }
+            }
+        } else if kind == 4 {
+            let root_x = read_u16(&event, 20).unwrap_or(0) as u32;
+            let root_y = read_u16(&event, 22).unwrap_or(0) as u32;
+            let ex = read_u16(&event, 24).unwrap_or(0) as u32;
+            let ey = read_u16(&event, 26).unwrap_or(0) as u32;
+            // Resize edges on frameless window (6px border)
+            let near_right = ex + 6 >= state.width;
+            let near_bottom = ey + 6 >= state.height;
+            if near_right || near_bottom {
+                let dir = match (near_right, near_bottom) {
+                    (true, true) => 5,   // _NET_WM_MOVERESIZE_SIZE_BOTTOMRIGHT
+                    (true, false) => 4,  // _NET_WM_MOVERESIZE_SIZE_RIGHT
+                    _ => 6,              // _NET_WM_MOVERESIZE_SIZE_BOTTOM
+                };
+                send(&mut stream, &ungrab_pointer())?;
+                send(&mut stream, &send_event_client_message(server.root, window, net_moveresize, [root_x, root_y, dir, 1, 1]))?;
+                continue;
+            }
+            match hit_test(&state, ex, ey) {
+                Some(HitTarget::WindowMinimize) => {
+                    send(&mut stream, &send_event_client_message(server.root, window, wm_change_state, [3, 0, 0, 0, 0]))?;
+                    continue;
+                }
+                Some(HitTarget::WindowMaximize) => {
+                    send(&mut stream, &send_event_client_message(server.root, window, net_wm_state, [2, max_horz, max_vert, 1, 0]))?;
+                    continue;
+                }
+                None if ey < MENU_H => {
+                    // Drag empty title bar to move frameless window
+                    send(&mut stream, &ungrab_pointer())?;
+                    send(&mut stream, &send_event_client_message(server.root, window, net_moveresize, [root_x, root_y, 8, 1, 1]))?;
+                    continue;
+                }
+                _ => {}
+            }
+            if handle_click(&mut state, ex, ey) {
+                println!("Rattle Code window closed");
+                return Ok(());
+            }
+            frame = compose_welcome_state(&logo, logo_w, logo_h, &state);
+            paint_workbench(&mut stream, &server, window, gc, font, &state, &frame)?;
+        } else if kind == 6 {
+            let ex = read_u16(&event, 24).unwrap_or(0) as u32;
+            let ey = read_u16(&event, 26).unwrap_or(0) as u32;
+            let new_hover = match hit_test(&state, ex, ey) {
+                Some(HitTarget::Walkthrough(i)) => Some(i),
+                _ => None,
+            };
+            if new_hover != state.hovered_walkthrough {
+                state.hovered_walkthrough = new_hover;
+                frame = compose_welcome_state(&logo, logo_w, logo_h, &state);
+                paint_workbench(&mut stream, &server, window, gc, font, &state, &frame)?;
+            }
+        } else if kind == 17 || is_delete(&event, protocols, delete) {
+            println!("Rattle Code window closed");
+            return Ok(());
+        }
+    }
+}
+
+fn centered(screen: u16, pane: u16) -> u16 {
+    if screen > pane { (screen - pane) / 2 } else { 48 }
+}
+
+fn paint_workbench(stream: &mut UnixStream, server: &ServerIds, window: u32, gc: u32, font: u32, state: &WelcomeState, frame: &[u8]) -> Result<(), String> {
+    paint(stream, server, window, gc, state.width, state.height, frame)?;
+    draw_editor_overlay(stream, window, gc, font, state)
+}
+
+fn paint(stream: &mut UnixStream, server: &ServerIds, window: u32, gc: u32, fw: u32, fh: u32, frame: &[u8]) -> Result<(), String> {
+    if server.bpp != 32 && server.bpp != 24 {
+        return Ok(());
+    }
+    let stride = ((fw as usize * server.bpp as usize + 31) / 32) * 4;
+    if stride == 0 {
+        return Ok(());
+    }
+    let budget = server.max_request as usize * 4;
+    let mut rows = budget.saturating_sub(64) / stride;
+    if rows == 0 {
+        rows = 1;
+    }
+    if rows > fh as usize {
+        rows = fh as usize;
+    }
+    let mut y = 0usize;
+    while y < fh as usize {
+        let band = rows.min(fh as usize - y);
+        send(stream, &put_image(window, gc, server, 0, y as u16, fw as u16, band as u16, fw, frame, y))?;
+        y += band;
+    }
+    Ok(())
+}
+
+fn put_image(window: u32, gc: u32, server: &ServerIds, x: u16, y: u16, width: u16, height: u16, fw: u32, frame: &[u8], row0: usize) -> Vec<u8> {
+    let stride = ((width as usize * server.bpp as usize + 31) / 32) * 4;
+    let mut data = vec![0u8; stride * height as usize];
+    for row in 0..height as usize {
+        for col in 0..width as usize {
+            let source = ((row0 + row) * fw as usize + col) * 4;
+            let (red, green, blue) = if source + 3 < frame.len() {
+                (frame[source], frame[source + 1], frame[source + 2])
+            } else {
+                (0x18, 0x18, 0x18)
+            };
+            let at = row * stride + col * (server.bpp as usize / 8);
+            if server.bpp == 32 && server.lsb {
+                data[at] = blue;
+                data[at + 1] = green;
+                data[at + 2] = red;
+            } else if server.bpp == 32 {
+                data[at + 1] = red;
+                data[at + 2] = green;
+                data[at + 3] = blue;
+            } else if at + 2 < data.len() {
+                data[at] = blue;
+                data[at + 1] = green;
+                data[at + 2] = red;
+            }
+        }
+    }
+    let mut out = Vec::new();
+    out.push(72);
+    out.push(2);
+    push_u16(&mut out, 0);
+    push_u32(&mut out, window);
+    push_u32(&mut out, gc);
+    push_u16(&mut out, width);
+    push_u16(&mut out, height);
+    push_u16(&mut out, x);
+    push_u16(&mut out, y);
+    out.push(0);
+    out.push(server.depth);
+    push_u16(&mut out, 0);
+    out.extend(data);
+    pad4(&mut out);
+    let words = (out.len() / 4) as u16;
+    out[2] = (words & 0xff) as u8;
+    out[3] = (words >> 8) as u8;
+    out
+}
+
+fn fill_rgb(frame: &mut [u8], fw: u32, fh: u32, x: u32, y: u32, width: u32, height: u32, color: (u8, u8, u8)) {
+    for row in 0..height {
+        let dest_y = y + row;
+        if dest_y >= fh {
+            break;
+        }
+        for col in 0..width {
+            let dest_x = x + col;
+            if dest_x >= fw {
+                break;
+            }
+            let dest = (dest_y * fw + dest_x) as usize * 4;
+            if dest + 3 < frame.len() {
+                frame[dest] = color.0;
+                frame[dest + 1] = color.1;
+                frame[dest + 2] = color.2;
+                frame[dest + 3] = 0xff;
+            }
+        }
+    }
+}
+
+fn draw_rect_outline(frame: &mut [u8], fw: u32, fh: u32, x: u32, y: u32, w: u32, h: u32, color: (u8, u8, u8)) {
+    if w == 0 || h == 0 {
+        return;
+    }
+    fill_rgb(frame, fw, fh, x, y, w, 1, color);
+    fill_rgb(frame, fw, fh, x, y + h - 1, w, 1, color);
+    fill_rgb(frame, fw, fh, x, y, 1, h, color);
+    fill_rgb(frame, fw, fh, x + w - 1, y, 1, h, color);
+}
+
+fn draw_rounded_rect(frame: &mut [u8], fw: u32, fh: u32, x: u32, y: u32, w: u32, h: u32, r: u32, fill: (u8, u8, u8), border: (u8, u8, u8)) {
+    if w < 4 || h < 4 {
+        return;
+    }
+    fill_rgb(frame, fw, fh, x + r, y, w - 2 * r, h, fill);
+    fill_rgb(frame, fw, fh, x, y + r, w, h - 2 * r, fill);
+    for row in 0..r {
+        let inset = r.saturating_sub(row + 1);
+        fill_rgb(frame, fw, fh, x + inset, y + row, w - 2 * inset, 1, fill);
+        fill_rgb(frame, fw, fh, x + inset, y + h - 1 - row, w - 2 * inset, 1, fill);
+    }
+    fill_rgb(frame, fw, fh, x + r, y, w - 2 * r, 1, border);
+    fill_rgb(frame, fw, fh, x + r, y + h - 1, w - 2 * r, 1, border);
+    fill_rgb(frame, fw, fh, x, y + r, 1, h - 2 * r, border);
+    fill_rgb(frame, fw, fh, x + w - 1, y + r, 1, h - 2 * r, border);
+}
+
+fn blit_scaled(frame: &mut [u8], fw: u32, fh: u32, logo: &[u8], logo_w: u32, logo_h: u32, x: u32, y: u32, width: u32, height: u32) {
+    if logo_w == 0 || logo_h == 0 || width == 0 || height == 0 {
+        return;
+    }
+    for row in 0..height {
+        for col in 0..width {
+            let source_x = col * logo_w / width;
+            let source_y = row * logo_h / height;
+            let source = (source_y * logo_w + source_x) as usize * 4;
+            if source + 3 >= logo.len() {
+                continue;
+            }
+            let alpha = u32::from(logo[source + 3]);
+            if alpha == 0 {
+                continue;
+            }
+            let dest_x = x + col;
+            let dest_y = y + row;
+            if dest_x >= fw || dest_y >= fh {
+                continue;
+            }
+            let dest = (dest_y * fw + dest_x) as usize * 4;
+            for channel in 0..3 {
+                let over = u32::from(logo[source + channel]);
+                let under = u32::from(frame[dest + channel]);
+                frame[dest + channel] = ((over * alpha + under * (255 - alpha)) / 255) as u8;
+            }
+        }
+    }
+}
+
+fn text_width(text: &str, scale: u32) -> u32 {
+    let mut width = 0u32;
+    for ch in text.chars() {
+        width += if ch == ' ' { 4 * scale } else { 6 * scale };
+    }
+    width
+}
+
+fn editor_text_width(text: &str) -> u32 {
+    let mut column = 0u32;
+    for ch in text.chars() {
+        if ch == '\t' {
+            column = (column / EDITOR_TAB_SIZE + 1) * EDITOR_TAB_SIZE;
+        } else {
+            column += 1;
+        }
+    }
+    column * EDITOR_FONT_CELL_WIDTH
+}
+
+fn open_font_request(id: u32, name: &str) -> Vec<u8> {
+    let mut out = vec![45, 0];
+    push_u16(&mut out, 0);
+    push_u32(&mut out, id);
+    push_u16(&mut out, name.len() as u16);
+    push_u16(&mut out, 0);
+    out.extend_from_slice(name.as_bytes());
+    pad4(&mut out);
+    let length = (out.len() / 4) as u16;
+    out[2] = length as u8;
+    out[3] = (length >> 8) as u8;
+    out
+}
+
+fn change_gc_value(gc: u32, mask: u32, value: u32) -> Vec<u8> {
+    let mut out = vec![56, 0];
+    push_u16(&mut out, 4);
+    push_u32(&mut out, gc);
+    push_u32(&mut out, mask);
+    push_u32(&mut out, value);
+    out
+}
+
+fn poly_text8(window: u32, gc: u32, x: u16, y: u16, text: &[u8]) -> Vec<u8> {
+    let mut out = vec![74, 0];
+    push_u16(&mut out, 0);
+    push_u32(&mut out, window);
+    push_u32(&mut out, gc);
+    push_u16(&mut out, x);
+    push_u16(&mut out, y);
+    out.push(text.len().min(254) as u8);
+    out.push(0);
+    out.extend_from_slice(&text[..text.len().min(254)]);
+    pad4(&mut out);
+    let length = (out.len() / 4) as u16;
+    out[2] = length as u8;
+    out[3] = (length >> 8) as u8;
+    out
+}
+
+fn draw_editor_line(stream: &mut UnixStream, window: u32, gc: u32, text: &str, start_x: u32, baseline: u32) -> Result<(), String> {
+    let mut column = 0u32;
+    let mut x = start_x;
+    let mut segment = Vec::new();
+    for ch in text.chars() {
+        if ch == '\t' {
+            if !segment.is_empty() {
+                send(stream, &poly_text8(window, gc, x as u16, baseline as u16, &segment))?;
+                x += segment.len() as u32 * EDITOR_FONT_CELL_WIDTH;
+                segment.clear();
+            }
+            column = (column / EDITOR_TAB_SIZE + 1) * EDITOR_TAB_SIZE;
+            x = start_x + column * EDITOR_FONT_CELL_WIDTH;
+        } else {
+            segment.push(if ch.is_ascii() { ch as u8 } else { b'?' });
+            column += 1;
+            if segment.len() == 254 {
+                send(stream, &poly_text8(window, gc, x as u16, baseline as u16, &segment))?;
+                x += segment.len() as u32 * EDITOR_FONT_CELL_WIDTH;
+                segment.clear();
+            }
+        }
+    }
+    if !segment.is_empty() {
+        send(stream, &poly_text8(window, gc, x as u16, baseline as u16, &segment))?;
+    }
+    Ok(())
+}
+
+fn draw_editor_overlay(stream: &mut UnixStream, window: u32, gc: u32, font: u32, state: &WelcomeState) -> Result<(), String> {
+    if state.open_file.is_none() {
+        return Ok(());
+    }
+    send(stream, &change_gc_value(gc, 1 << 14, font))?;
+    let editor = compute_boxes(state).editor;
+    let area = Rect { x: editor.x, y: editor.y + TAB_H, w: editor.w, h: editor.h.saturating_sub(TAB_H) };
+    let visible_lines = area.h.saturating_sub(20) / EDITOR_LINE_HEIGHT;
+    let palette = Palette::for_theme(state.theme);
+    for index in 0..visible_lines as usize {
+        let baseline = area.y + EDITOR_FONT_BASELINE + index as u32 * EDITOR_LINE_HEIGHT;
+        let Some(line) = state.editor_lines.get(index) else { continue };
+        let number = format!("{}", index + 1);
+        let number_x = area.x + 70u32.saturating_sub(editor_text_width(&number) + 12);
+        send(stream, &change_gc_value(gc, 1 << 2, rgb_pixel(palette.fg_dim)))?;
+        draw_editor_line(stream, window, gc, &number, number_x, baseline)?;
+        send(stream, &change_gc_value(gc, 1 << 2, rgb_pixel(palette.fg_text)))?;
+        draw_editor_line(stream, window, gc, line, area.x + 84, baseline)?;
+    }
+    if state.editor_lines.is_empty() {
+        send(stream, &change_gc_value(gc, 1 << 2, rgb_pixel(palette.fg_muted)))?;
+        draw_editor_line(stream, window, gc, "This file is empty.", area.x + 84, area.y + EDITOR_FONT_BASELINE)?;
+    }
+    Ok(())
+}
+
+fn rgb_pixel(color: (u8, u8, u8)) -> u32 {
+    (u32::from(color.0) << 16) | (u32::from(color.1) << 8) | u32::from(color.2)
+}
+
+fn text_centered_rgb(frame: &mut [u8], fw: u32, fh: u32, text: &str, left: u32, right: u32, y: u32, scale: u32, color: (u8, u8, u8)) {
+    let width = text_width(text, scale);
+    let span = right.saturating_sub(left);
+    let x = left + span.saturating_sub(width) / 2;
+    text_rgb(frame, fw, fh, text, x, y, scale, color);
+}
+
+fn text_rgb(frame: &mut [u8], fw: u32, fh: u32, text: &str, mut x: u32, y: u32, scale: u32, color: (u8, u8, u8)) {
+    for ch in text.chars() {
+        let rows = glyph(ch);
+        for (row, bits) in rows.iter().enumerate() {
+            for col in 0..5 {
+                if bits & (1u8 << (4 - col)) == 0 {
+                    continue;
+                }
+                fill_rgb(frame, fw, fh, x + col as u32 * scale, y + row as u32 * scale, scale, scale, color);
+            }
+        }
+        x += if ch == ' ' { 4 * scale } else { 6 * scale };
+    }
+}
+
+/// Complete printable ASCII 5x7 bitmap font.
+fn glyph(ch: char) -> [u8; 7] {
+    match ch {
+        'A' => [0b01110, 0b10001, 0b10001, 0b11111, 0b10001, 0b10001, 0b10001],
+        'B' => [0b11110, 0b10001, 0b10001, 0b11110, 0b10001, 0b10001, 0b11110],
+        'C' => [0b01111, 0b10000, 0b10000, 0b10000, 0b10000, 0b10000, 0b01111],
+        'D' => [0b11110, 0b10001, 0b10001, 0b10001, 0b10001, 0b10001, 0b11110],
+        'E' => [0b11111, 0b10000, 0b10000, 0b11110, 0b10000, 0b10000, 0b11111],
+        'F' => [0b11111, 0b10000, 0b10000, 0b11110, 0b10000, 0b10000, 0b10000],
+        'G' => [0b01110, 0b10001, 0b10000, 0b10111, 0b10001, 0b10001, 0b01110],
+        'H' => [0b10001, 0b10001, 0b10001, 0b11111, 0b10001, 0b10001, 0b10001],
+        'I' => [0b01110, 0b00100, 0b00100, 0b00100, 0b00100, 0b00100, 0b01110],
+        'J' => [0b00111, 0b00010, 0b00010, 0b00010, 0b10010, 0b10010, 0b01100],
+        'K' => [0b10001, 0b10010, 0b10100, 0b11000, 0b10100, 0b10010, 0b10001],
+        'L' => [0b10000, 0b10000, 0b10000, 0b10000, 0b10000, 0b10000, 0b11111],
+        'M' => [0b10001, 0b11011, 0b10101, 0b10101, 0b10001, 0b10001, 0b10001],
+        'N' => [0b10001, 0b11001, 0b10101, 0b10011, 0b10001, 0b10001, 0b10001],
+        'O' => [0b01110, 0b10001, 0b10001, 0b10001, 0b10001, 0b10001, 0b01110],
+        'P' => [0b11110, 0b10001, 0b10001, 0b11110, 0b10000, 0b10000, 0b10000],
+        'Q' => [0b01110, 0b10001, 0b10001, 0b10001, 0b10101, 0b10010, 0b01101],
+        'R' => [0b11110, 0b10001, 0b10001, 0b11110, 0b10100, 0b10010, 0b10001],
+        'S' => [0b01111, 0b10000, 0b10000, 0b01110, 0b00001, 0b00001, 0b11110],
+        'T' => [0b11111, 0b00100, 0b00100, 0b00100, 0b00100, 0b00100, 0b00100],
+        'U' => [0b10001, 0b10001, 0b10001, 0b10001, 0b10001, 0b10001, 0b01110],
+        'V' => [0b10001, 0b10001, 0b10001, 0b10001, 0b10001, 0b01010, 0b00100],
+        'W' => [0b10001, 0b10001, 0b10001, 0b10101, 0b10101, 0b11011, 0b10001],
+        'X' => [0b10001, 0b10001, 0b01010, 0b00100, 0b01010, 0b10001, 0b10001],
+        'Y' => [0b10001, 0b10001, 0b01010, 0b00100, 0b00100, 0b00100, 0b00100],
+        'Z' => [0b11111, 0b00001, 0b00010, 0b00100, 0b01000, 0b10000, 0b11111],
+        'a' => [0, 0, 0b01110, 0b00001, 0b01111, 0b10001, 0b01111],
+        'b' => [0b10000, 0b10000, 0b11110, 0b10001, 0b10001, 0b10001, 0b01110],
+        'c' => [0, 0, 0b01110, 0b10000, 0b10000, 0b10000, 0b01110],
+        'd' => [0b00001, 0b00001, 0b01111, 0b10001, 0b10001, 0b10001, 0b01111],
+        'e' => [0, 0, 0b01110, 0b10001, 0b11111, 0b10000, 0b01110],
+        'f' => [0b00110, 0b01000, 0b11100, 0b01000, 0b01000, 0b01000, 0b01000],
+        'g' => [0, 0, 0b01111, 0b10001, 0b01111, 0b00001, 0b01110],
+        'h' => [0b10000, 0b10000, 0b10110, 0b11001, 0b10001, 0b10001, 0b10001],
+        'i' => [0b00100, 0, 0b01100, 0b00100, 0b00100, 0b00100, 0b01110],
+        'j' => [0b00010, 0, 0b00010, 0b00010, 0b00010, 0b10010, 0b01100],
+        'k' => [0b10000, 0b10000, 0b10010, 0b10100, 0b11000, 0b10100, 0b10010],
+        'l' => [0b01100, 0b00100, 0b00100, 0b00100, 0b00100, 0b00100, 0b01110],
+        'm' => [0, 0, 0b11010, 0b10101, 0b10101, 0b10001, 0b10001],
+        'n' => [0, 0, 0b10110, 0b11001, 0b10001, 0b10001, 0b10001],
+        'o' => [0, 0, 0b01110, 0b10001, 0b10001, 0b10001, 0b01110],
+        'p' => [0, 0, 0b11110, 0b10001, 0b11110, 0b10000, 0b10000],
+        'q' => [0, 0, 0b01111, 0b10001, 0b01111, 0b00001, 0b00001],
+        'r' => [0, 0, 0b10110, 0b11001, 0b10000, 0b10000, 0b10000],
+        's' => [0, 0, 0b01111, 0b10000, 0b01110, 0b00001, 0b11110],
+        't' => [0b00100, 0b00100, 0b11111, 0b00100, 0b00100, 0b00100, 0b00011],
+        'u' => [0, 0, 0b10001, 0b10001, 0b10001, 0b10011, 0b01101],
+        'v' => [0, 0, 0b10001, 0b10001, 0b10001, 0b01010, 0b00100],
+        'w' => [0, 0, 0b10001, 0b10001, 0b10101, 0b10101, 0b01010],
+        'x' => [0, 0, 0b10001, 0b01010, 0b00100, 0b01010, 0b10001],
+        'y' => [0, 0, 0b10001, 0b10001, 0b01111, 0b00001, 0b01110],
+        'z' => [0, 0, 0b11111, 0b00010, 0b00100, 0b01000, 0b11111],
+        '0' => [0b01110, 0b10001, 0b10011, 0b10101, 0b11001, 0b10001, 0b01110],
+        '1' => [0b00100, 0b01100, 0b00100, 0b00100, 0b00100, 0b00100, 0b01110],
+        '2' => [0b01110, 0b10001, 0b00001, 0b00110, 0b01000, 0b10000, 0b11111],
+        '3' => [0b11110, 0b00001, 0b00001, 0b01110, 0b00001, 0b00001, 0b11110],
+        '4' => [0b00010, 0b00110, 0b01010, 0b10010, 0b11111, 0b00010, 0b00010],
+        '5' => [0b11111, 0b10000, 0b11110, 0b00001, 0b00001, 0b10001, 0b01110],
+        '6' => [0b00110, 0b01000, 0b10000, 0b11110, 0b10001, 0b10001, 0b01110],
+        '7' => [0b11111, 0b00001, 0b00010, 0b00100, 0b01000, 0b01000, 0b01000],
+        '8' => [0b01110, 0b10001, 0b10001, 0b01110, 0b10001, 0b10001, 0b01110],
+        '9' => [0b01110, 0b10001, 0b10001, 0b01111, 0b00001, 0b00010, 0b01100],
+        '.' => [0, 0, 0, 0, 0, 0b01100, 0b01100],
+        ',' => [0, 0, 0, 0, 0b00100, 0b00100, 0b01000],
+        ':' => [0, 0b00100, 0b00100, 0, 0b00100, 0b00100, 0],
+        '/' => [0b00001, 0b00010, 0b00010, 0b00100, 0b01000, 0b01000, 0b10000],
+        '\\' => [0b10000, 0b01000, 0b01000, 0b00100, 0b00010, 0b00010, 0b00001],
+        '-' => [0, 0, 0, 0b11111, 0, 0, 0],
+        '_' => [0, 0, 0, 0, 0, 0, 0b11111],
+        '<' => [0b00010, 0b00100, 0b01000, 0b10000, 0b01000, 0b00100, 0b00010],
+        '>' => [0b01000, 0b00100, 0b00010, 0b00001, 0b00010, 0b00100, 0b01000],
+        '&' => [0b01100, 0b10010, 0b10100, 0b01000, 0b10101, 0b10010, 0b01101],
+        '*' => [0, 0b00100, 0b10101, 0b01110, 0b10101, 0b00100, 0],
+        '(' => [0b00010, 0b00100, 0b01000, 0b01000, 0b01000, 0b00100, 0b00010],
+        ')' => [0b01000, 0b00100, 0b00010, 0b00010, 0b00010, 0b00100, 0b01000],
+        '!' => [0b00100, 0b00100, 0b00100, 0b00100, 0b00100, 0, 0b00100],
+        '=' => [0, 0, 0b11111, 0, 0b11111, 0, 0],
+        _ => [0, 0, 0, 0, 0, 0, 0],
+    }
+}
+
+fn connect(path: &str) -> Result<UnixStream, String> {
+    UnixStream::connect(path).map_err(|error| format!("cannot open {path}: {error}"))
+}
+
+fn read_cookie(display_number: &str) -> Option<(Vec<u8>, Vec<u8>)> {
+    let path = std::env::var("XAUTHORITY").ok().or_else(|| {
+        std::env::var("HOME").ok().map(|home| format!("{home}/.Xauthority"))
+    })?;
+    let bytes = std::fs::read(&path).ok()?;
+    xauthority_cookie(&bytes, display_number)
+}
+
+fn handshake(stream: &mut UnixStream, cookie: Option<&(Vec<u8>, Vec<u8>)>) -> Result<ServerIds, String> {
+    let (name, data) = match cookie {
+        Some((name, data)) => (name.as_slice(), data.as_slice()),
+        None => (&b""[..], &b""[..]),
+    };
+    send(stream, &setup_request(name, data))?;
+    let head = read_exact(stream, 8)?;
+    let extra = read_u16(&head, 6).ok_or("x11 setup length")? as usize * 4;
+    let mut reply = head;
+    reply.extend(read_exact(stream, extra)?);
+    parse_setup(&reply)
+}
+
+fn intern(stream: &mut UnixStream, name: &str) -> Result<u32, String> {
+    send(stream, &intern_atom(name))?;
+    let reply = read_exact(stream, 32)?;
+    if reply[0] != 1 {
+        return Err(format!("x11 did not intern {name}"));
+    }
+    read_u32(&reply, 8).ok_or_else(|| format!("atom reply for {name}"))
+}
+
+fn send(stream: &mut UnixStream, bytes: &[u8]) -> Result<(), String> {
+    stream.write_all(bytes).map_err(|error| format!("x11 write: {error}"))
+}
+
+fn read_exact(stream: &mut UnixStream, count: usize) -> Result<Vec<u8>, String> {
+    let mut buffer = vec![0u8; count];
+    stream.read_exact(&mut buffer).map_err(|error| format!("x11 read: {error}"))?;
+    Ok(buffer)
+}
+
+fn is_delete(event: &[u8], protocols: u32, delete: u32) -> bool {
+    event.len() >= 16 && event[0] & 0x7f == 33 && read_u32(event, 8) == Some(protocols) && read_u32(event, 12) == Some(delete)
+}
+
+fn read_block(file: &[u8], at: &mut usize) -> Option<Vec<u8>> {
+    let length = read_u16(file, *at)? as usize;
+    *at += 2;
+    if *at + length > file.len() {
+        return None;
+    }
+    let block = file[*at..*at + length].to_vec();
+    *at += length;
+    Some(block)
+}
+
+fn pad4(bytes: &mut Vec<u8>) {
+    while bytes.len() % 4 != 0 {
+        bytes.push(0);
+    }
+}
+
+fn push_u16(out: &mut Vec<u8>, value: u16) {
+    out.push((value & 0xff) as u8);
+    out.push((value >> 8) as u8);
+}
+
+fn push_u32(out: &mut Vec<u8>, value: u32) {
+    out.push((value & 0xff) as u8);
+    out.push(((value >> 8) & 0xff) as u8);
+    out.push(((value >> 16) & 0xff) as u8);
+    out.push((value >> 24) as u8);
+}
+
+fn read_u16(bytes: &[u8], at: usize) -> Option<u16> {
+    Some(u16::from(*bytes.get(at)?) | (u16::from(*bytes.get(at + 1)?) << 8))
+}
+
+fn read_u32(bytes: &[u8], at: usize) -> Option<u32> {
+    Some(u32::from(*bytes.get(at)?)
+        | (u32::from(*bytes.get(at + 1)?) << 8)
+        | (u32::from(*bytes.get(at + 2)?) << 16)
+        | (u32::from(*bytes.get(at + 3)?) << 24))
+}

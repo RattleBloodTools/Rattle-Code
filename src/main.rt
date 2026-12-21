@@ -1,0 +1,20 @@
+#![dialect(Rust)]
+
+mod split_view;
+mod workbench_layout;
+mod theme_kind;
+mod korean_tables;
+mod korean;
+mod unicode_tables;
+mod unicode_base;
+mod filters;
+mod fuzzy_scorer;
+mod workbench_window;
+
+fn main() {
+    let workspace = std::env::args().nth(1);
+    if let Err(error) = workbench_window::open(workspace) {
+        eprintln!("Rattle Code: {error}");
+        std::process::exit(1);
+    }
+}
