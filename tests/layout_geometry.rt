@@ -1,0 +1,122 @@
+
+    use super::*;
+
+    
+    fn test_pixels_to_i32() {
+        for (value, expected) in [
+            (12.9, 12),
+            (-12.9, -12),
+            (f32::MAX, i32::MAX),
+            (f32::MIN, i32::MIN),
+            (f32::INFINITY, i32::MAX),
+            (f32::NEG_INFINITY, i32::MIN),
+            (f32::NAN, 0),
+        ] {
+            assert_eq!(px(value).to_i32(), expected);
+        }
+    }
+
+    
+    fn test_bounds_join() {
+        let bounds = Bounds {
+            origin: Point { x: 5.0, y: 5.0 },
+            size: Size {
+                width: 5.0,
+                height: 5.0,
+            },
+        };
+        let other = Bounds {
+            origin: Point { x: 20.0, y: 0.0 },
+            size: Size {
+                width: 5.0,
+                height: 5.0,
+            },
+        };
+        assert_eq!(bounds.join(&other), bounds.union(&other));
+
+        let empty = Bounds {
+            origin: Point { x: 0.0, y: 0.0 },
+            size: Size {
+                width: 0.0,
+                height: 10.0,
+            },
+        };
+        assert_eq!(bounds.join(&empty), bounds);
+        assert_eq!(empty.join(&bounds), bounds);
+        assert_eq!(Bounds::default().join(&bounds), bounds);
+        assert_ne!(bounds.union(&empty), bounds);
+    }
+
+    
+    fn test_bounds_intersects() {
+        let bounds1 = Bounds {
+            origin: Point { x: 0.0, y: 0.0 },
+            size: Size {
+                width: 5.0,
+                height: 5.0,
+            },
+        };
+        let bounds2 = Bounds {
+            origin: Point { x: 4.0, y: 4.0 },
+            size: Size {
+                width: 5.0,
+                height: 5.0,
+            },
+        };
+        let bounds3 = Bounds {
+            origin: Point { x: 10.0, y: 10.0 },
+            size: Size {
+                width: 5.0,
+                height: 5.0,
+            },
+        };
+
+        // Test Case 1: Intersecting bounds
+        assert!(bounds1.intersects(&bounds2));
+
+        // Test Case 2: Non-Intersecting bounds
+        assert!(!bounds1.intersects(&bounds3));
+
+        // Test Case 3: Bounds intersecting with themselves
+        assert!(bounds1.intersects(&bounds1));
+    }
+
+
+fn lengths_and_display_metrics(){
+    assert_eq!(Length::try_from("auto").unwrap(),Length::Auto);
+    assert_eq!(AbsoluteLength::try_from("2rem").unwrap().to_pixels(px(16.0)),px(32.0));
+    assert_eq!(DefiniteLength::try_from("50%").unwrap().to_pixels(px(100.).into(),px(16.)),px(50.));
+    assert!(Length::try_from("bad").is_err());
+    let area=bounds(point(px(10.),px(20.)),size(px(200.),px(100.)));
+    let centered=Bounds::centered(Some(area),size(px(80.),px(50.)));
+    assert_eq!(centered.origin,point(px(70.),px(45.)));
+    assert_eq!(area.to_device_pixels(2.).to_pixels(2.),area);
+}
+
+pub fn run(){test_pixels_to_i32();test_bounds_join();test_bounds_intersects();lengths_and_display_metrics();rectangle_reference_cases();fieldwise_operations();}
+
+fn rectangle_reference_cases(){
+    let mut seed=0x5eadead9u64;
+    let mut random=|limit:i32|{seed^=seed<<13;seed^=seed>>7;seed^=seed<<17;(seed % limit as u64) as i32};
+    for _ in 0..10000 {
+        let (x,y,w,h)=(random(40)-20,random(40)-20,random(20)+1,random(20)+1);
+        let (a,b,c,d)=(random(40)-20,random(40)-20,random(20)+1,random(20)+1);
+        let left=bounds(point(x,y),size(w,h));let right=bounds(point(a,b),size(c,d));
+        let lo_x=x.max(a);let lo_y=y.max(b);let hi_x=(x+w).min(a+c);let hi_y=(y+h).min(b+d);
+        assert_eq!(left.intersects(&right),hi_x>lo_x&&hi_y>lo_y);
+        assert_eq!(left.intersect(&right),bounds(point(lo_x,lo_y),size((hi_x-lo_x).max(0),(hi_y-lo_y).max(0))));
+        assert_eq!(left.union(&right),bounds(point(x.min(a),y.min(b)),size((x+w).max(a+c)-x.min(a),(y+h).max(b+d)-y.min(b))));
+    }
+    println!("geometry reference cases: 10000");
+}
+fn fieldwise_operations(){
+    let mut p=point(px(2.),px(3.));p+=point(px(4.),px(5.));assert_eq!(p,point(px(6.),px(8.)));
+    assert_eq!(p*2.,point(px(12.),px(16.)));
+    assert_eq!(-p,point(px(-6.),px(-8.)));
+    let s=size(px(10.),px(12.));assert_eq!(s+size(px(2.),px(3.)),size(px(12.),px(15.)));
+    let e=Edges{top:px(1.),left:px(2.),right:px(3.),bottom:px(4.)};
+    assert_eq!(e.scale(2.).top,ScaledPixels(2.));
+    let c=Corners{top_left:px(2.),top_right:px(3.),bottom_right:px(4.),bottom_left:px(5.)};
+    assert_eq!(c.scale(3.).bottom_left,ScaledPixels(15.));
+    assert_eq!(c.max(),px(5.));
+}

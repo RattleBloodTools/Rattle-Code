@@ -1,0 +1,19 @@
+fn main() {
+    use render_geometry::{Bounds,Point,Size};
+    use render_grid_bounds::BoundsTree;
+    let mode=std::env::args().nth(1).expect("rebuild or replay");
+    assert!(mode=="rebuild" || mode=="replay");
+    let count=22408usize;
+    let mut tree=BoundsTree::<f32>::default();
+    let mut checksum=0u64;
+    for _frame in 0..20 {
+        if mode=="rebuild"{tree.forget();}else{tree.clear();}
+        for i in 0..count {
+            let x=((i*37)%1920) as f32;
+            let y=((i*71)%1080) as f32;
+            let rect=Bounds{origin:Point{x,y},size:Size{width:12.0+(i%5) as f32,height:18.0+(i%3) as f32}};
+            checksum=checksum.wrapping_mul(16777619).wrapping_add(tree.insert(rect) as u64);
+        }
+    }
+    println!("OK {} {}",count*20,checksum);
+}

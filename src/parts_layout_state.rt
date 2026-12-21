@@ -1,0 +1,177 @@
+// Adapted from native/crates/app/src/workbench/part_grid/parts_layout_state.rs.
+use crate::json_value::{Value,Map};
+use crate::workbench_layout::{Alignment,Arrangement,Grid,Part,PartSizes,Position};
+/// One part of `IPartsLayoutState`: its size is the one it has when it shows and is not maximized; its view container
+/// the one it shows, or showed last while hidden. The side bar is never maximized.
+#[derive(Clone, Debug, PartialEq)]
+pub struct PartLayout {
+    pub visible: bool,
+    pub size: f32,
+    pub maximized: bool,
+    pub view_container: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct PartsLayoutState {
+    pub side_bar: PartLayout,
+    pub panel: PartLayout,
+    pub panel_position: Position,
+    pub auxiliary_bar: PartLayout,
+}
+
+impl PartsLayoutState {
+    /// The parts as upstream stores them: `{ visible, size, viewContainerId? }`, the panel with `position` and
+    /// `maximized`, the secondary side bar with `maximized`. Sizes are whole pixels.
+    pub fn part_json(&self, part: Part) -> Value {
+        let layout = match part {
+            Part::SideBar => &self.side_bar,
+            Part::Panel => &self.panel,
+            _ => &self.auxiliary_bar,
+        };
+        let mut value = Value::Null;
+        value.set("visible",Value::from(layout.visible));
+        value.set("size",Value::from(layout.size.round() as i64));
+        if part == Part::Panel {
+            value.set("position",Value::from(self.panel_position as i64));
+        }
+        if part != Part::SideBar {
+            value.set("maximized",Value::from(layout.maximized));
+        }
+        if let Some(id) = &layout.view_container {
+            value.set("viewContainerId",Value::from(id));
+        }
+        value
+    }
+
+    /// `part_json` read back: `None` unless it has what the part stores, with a finite size that is not negative.
+    pub fn part_from_json(value: &Value, part: Part) -> Option<(PartLayout, Option<Position>)> {
+        let visible = value["visible"].as_bool()?;
+        let size = value["size"].as_f64().filter(|size| size.is_finite() && *size >= 0.)? as f32;
+        let view_container = match &value["viewContainerId"] {
+            Value::Null => None,
+            id => Some(id.as_str()?.to_owned()),
+        };
+        let maximized = match part {
+            Part::SideBar => false,
+            _ => value["maximized"].as_bool()?,
+        };
+        let position = match part {
+            Part::Panel => Some(value["position"].as_i64().and_then(Position::from_number)?),
+            _ => None,
+        };
+        Some((PartLayout { visible, size, maximized, view_container }, position))
+    }
+}
+
+
+/// The previous visibility saved while the auxiliary bar is maximized, supplied by the host.
+#[derive(Clone, Debug, PartialEq)]
+pub struct RestoredParts {
+    pub visibility: Value,
+    pub auxiliary_size: f32,
+}
+
+/// Snapshot of the three movable parts from the native grid and the host's persisted view container IDs.
+pub fn capture(
+    grid: &Grid,
+    restored: Option<&RestoredParts>,
+    panel_maximized: bool,
+    stored_panel_size: f32,
+    containers: [Option<String>; 3],
+) -> PartsLayoutState {
+    let [side_container, panel_container, auxiliary_container] = containers;
+    let panel_maximized = match restored {
+        Some(restored) => restored.visibility["panelVisible"] == true && restored.visibility["editorVisible"] != true,
+        None => panel_maximized,
+    };
+    let side_bar = PartLayout {
+        visible: restored.map_or(grid.is_visible(Part::SideBar), |restored| restored.visibility["sideBarVisible"] == true),
+        size: grid.size(Part::SideBar),
+        maximized: false,
+        view_container: side_container,
+    };
+    let panel = PartLayout {
+        visible: restored.map_or(grid.is_visible(Part::Panel), |restored| restored.visibility["panelVisible"] == true),
+        size: if panel_maximized { stored_panel_size } else { grid.size(Part::Panel) },
+        maximized: panel_maximized,
+        view_container: panel_container,
+    };
+    let auxiliary_bar = PartLayout {
+        visible: grid.is_visible(Part::AuxiliaryBar),
+        size: restored.map_or_else(|| grid.size(Part::AuxiliaryBar), |restored| restored.auxiliary_size),
+        maximized: restored.is_some(),
+        view_container: auxiliary_container,
+    };
+    PartsLayoutState {side_bar, panel, panel_position:grid.arrangement().panel, auxiliary_bar}
+}
+
+/// Explicit host effects of `applyPartsLayoutState`. The caller persists them only when a grid exists.
+pub struct AppliedParts {
+    pub grid: Grid,
+    pub panel_maximized: bool,
+    pub auxiliary_bar_maximized: bool,
+    pub workspace_values: Map,
+    pub profile_values: Map,
+    /// Only visible containers that the host confirms are registered in their requested part.
+    pub containers_to_show: Vec<(Part,String)>,
+    /// None preserves focus; Some is the focus fallback when the focused part hides.
+    pub focus_fallback: Option<Part>,
+}
+
+pub fn apply_parts_layout(
+    grid: Option<&Grid>,
+    state: &PartsLayoutState,
+    focused: Option<Part>,
+    part_shows_container: impl Fn(Part,&str)->bool,
+) -> Option<AppliedParts> {
+    let grid = grid?;
+    let [width,height] = grid.dimensions();
+    let alignment = grid.arrangement().alignment;
+    let activity_bar_visible = grid.is_visible(Part::ActivityBar);
+    let panel_maximized = state.panel.visible && state.panel.maximized && (alignment == Alignment::Center || !state.panel_position.is_horizontal());
+    let auxiliary_bar_maximized = state.auxiliary_bar.maximized;
+    let mut workspace_values = Map::new();
+    workspace_values.insert("workbench.panel.position".into(),Value::from(state.panel_position as i64));
+    workspace_values.insert("workbench.panel.wasLastMaximized".into(),Value::from(state.panel.maximized));
+    workspace_values.insert("workbench.auxiliaryBar.wasLastMaximized".into(),Value::from(auxiliary_bar_maximized));
+    if auxiliary_bar_maximized {
+        let mut visibility = Value::Null;
+        visibility.set("sideBarVisible",Value::from(state.side_bar.visible));
+        visibility.set("editorVisible",Value::from(!panel_maximized));
+        visibility.set("panelVisible",Value::from(state.panel.visible));
+        visibility.set("auxiliaryBarVisible",Value::from(true));
+        workspace_values.insert("workbench.auxiliaryBar.lastNonMaximizedVisibility".into(),visibility);
+    }
+    let hidden = [
+        (Part::SideBar, auxiliary_bar_maximized || !state.side_bar.visible),
+        (Part::Panel, auxiliary_bar_maximized || !state.panel.visible),
+        (Part::AuxiliaryBar, !auxiliary_bar_maximized && !state.auxiliary_bar.visible),
+        (Part::Editor, auxiliary_bar_maximized || panel_maximized),
+    ];
+    for (part, hidden) in hidden {
+        let key=match part {Part::SideBar=>"sideBar.hidden",Part::Panel=>"panel.hidden",Part::AuxiliaryBar=>"auxiliaryBar.hidden",Part::Editor=>"editor.hidden",_=>unreachable!()};
+        workspace_values.insert(format!("workbench.{key}"),Value::from(hidden));
+    }
+    let mut profile_values=Map::new();
+    let panel_size_key=if state.panel_position.is_horizontal(){"workbench.panel.lastNonMaximizedHeight"}else{"workbench.panel.lastNonMaximizedWidth"};
+    profile_values.insert(panel_size_key.into(),Value::from(state.panel.size.round() as i64));
+    if auxiliary_bar_maximized {
+        profile_values.insert("workbench.auxiliaryBar.lastNonMaximizedSize".into(),Value::from(state.auxiliary_bar.size.round() as i64));
+    }
+    let sizes = PartSizes { side_bar: state.side_bar.size, panel: state.panel.size, auxiliary_bar: state.auxiliary_bar.size };
+    let arrangement = Arrangement { panel: state.panel_position, ..grid.arrangement() };
+    let is_visible = |part: Part| part == Part::ActivityBar && activity_bar_visible || hidden.iter().any(|&(hidden_part, hidden)| hidden_part == part && !hidden);
+    let replacement = Grid::new(width,height,sizes,arrangement,is_visible);
+    let mut containers_to_show = Vec::new();
+    for (part,id) in [(Part::SideBar,&state.side_bar.view_container),(Part::Panel,&state.panel.view_container),(Part::AuxiliaryBar,&state.auxiliary_bar.view_container)] {
+        if let Some(id) = id.as_deref().filter(|id| replacement.is_visible(part) && part_shows_container(part,id)) {
+            containers_to_show.push((part,id.to_owned()));
+        }
+    }
+    let focus_fallback = focused.filter(|part| !replacement.is_visible(*part)).map(|_| {
+        if auxiliary_bar_maximized { Part::AuxiliaryBar }
+        else if panel_maximized { Part::Panel }
+        else { Part::Editor }
+    });
+    Some(AppliedParts { grid:replacement, panel_maximized, auxiliary_bar_maximized,workspace_values,profile_values,containers_to_show,focus_fallback })
+}

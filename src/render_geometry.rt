@@ -1,0 +1,24 @@
+// Native geometry for the spatial indexing algorithms, without GUI dependencies.
+use std::ops::{Add,Sub};
+#[derive(Clone,Copy,Debug,Default,PartialEq,Eq)]
+pub struct Point<T>{pub x:T,pub y:T}
+#[derive(Clone,Copy,Debug,Default,PartialEq,Eq)]
+pub struct Size<T>{pub width:T,pub height:T}
+#[derive(Clone,Copy,Debug,Default,PartialEq,Eq)]
+pub struct Bounds<T>{pub origin:Point<T>,pub size:Size<T>}
+impl<T:Clone+PartialOrd+Add<T,Output=T>> Bounds<T>{
+ pub fn intersects(&self,other:&Self)->bool{self.origin.x<other.origin.x.clone()+other.size.width.clone() && self.origin.x.clone()+self.size.width.clone()>other.origin.x && self.origin.y<other.origin.y.clone()+other.size.height.clone() && self.origin.y.clone()+self.size.height.clone()>other.origin.y}
+}
+pub trait Half{fn half(&self)->Self;}
+impl Half for f32{fn half(&self)->Self{*self/2.0}}
+impl Half for f64{fn half(&self)->Self{*self/2.0}}
+#[derive(Clone,Copy,Debug,Default)]
+pub struct ScaledPixels(pub f32);
+impl PartialEq for ScaledPixels{fn eq(&self,other:&Self)->bool{self.0.total_cmp(&other.0)==std::cmp::Ordering::Equal}}
+impl Eq for ScaledPixels{}
+impl PartialOrd for ScaledPixels{fn partial_cmp(&self,other:&Self)->Option<std::cmp::Ordering>{Some(self.cmp(other))}}
+impl Ord for ScaledPixels{fn cmp(&self,other:&Self)->std::cmp::Ordering{self.0.total_cmp(&other.0)}}
+impl Add for ScaledPixels{type Output=Self;fn add(self,b:Self)->Self{Self(self.0+b.0)}}
+impl Sub for ScaledPixels{type Output=Self;fn sub(self,b:Self)->Self{Self(self.0-b.0)}}
+#[derive(Clone,Copy,Debug,PartialEq,Eq,PartialOrd,Ord)]
+pub enum PrimitiveKind{Shadow,Quad,Path,Underline,MonochromeSprite,SubpixelSprite,PolychromeSprite,Surface,NativeView}

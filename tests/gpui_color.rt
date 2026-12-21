@@ -1,0 +1,104 @@
+
+
+
+    use super::*;
+
+    
+    fn test_deserialize_three_value_hex_to_rgba() {
+        let actual: Rgba = Rgba::from_json(&crate::json_value::Value::from("#f09")).unwrap();
+
+        assert_eq!(actual, rgba(0xff0099ff))
+    }
+
+    
+    fn test_deserialize_four_value_hex_to_rgba() {
+        let actual: Rgba = Rgba::from_json(&crate::json_value::Value::from("#f09f")).unwrap();
+
+        assert_eq!(actual, rgba(0xff0099ff))
+    }
+
+    
+    fn test_deserialize_six_value_hex_to_rgba() {
+        let actual: Rgba = Rgba::from_json(&crate::json_value::Value::from("#ff0099")).unwrap();
+
+        assert_eq!(actual, rgba(0xff0099ff))
+    }
+
+    
+    fn test_deserialize_eight_value_hex_to_rgba() {
+        let actual: Rgba = Rgba::from_json(&crate::json_value::Value::from("#ff0099ff")).unwrap();
+
+        assert_eq!(actual, rgba(0xff0099ff))
+    }
+
+    
+    fn test_deserialize_eight_value_hex_with_padding_to_rgba() {
+        let actual: Rgba = Rgba::from_json(&crate::json_value::Value::from(" #f5f5f5ff   ")).unwrap();
+
+        assert_eq!(actual, rgba(0xf5f5f5ff))
+    }
+
+    
+    fn test_deserialize_eight_value_hex_with_mixed_case_to_rgba() {
+        let actual: Rgba = Rgba::from_json(&crate::json_value::Value::from("#DeAdbEeF")).unwrap();
+
+        assert_eq!(actual, rgba(0xdeadbeef))
+    }
+
+    
+    fn test_background_solid() {
+        let color = Hsla::from(rgba(0xff0099ff));
+        let mut background = Background::from(color);
+        assert_eq!(background.tag, BackgroundTag::Solid);
+        assert_eq!(background.solid, color);
+
+        assert_eq!(background.opacity(0.5).solid, color.opacity(0.5));
+        assert!(!background.is_transparent());
+        background.solid = hsla(0.0, 0.0, 0.0, 0.0);
+        assert!(background.is_transparent());
+    }
+
+    
+    fn test_background_linear_gradient() {
+        let from = linear_color_stop(rgba(0xff0099ff), 0.0);
+        let to = linear_color_stop(rgba(0x00ff99ff), 1.0);
+        let background = linear_gradient(90.0, from, to);
+        assert_eq!(background.tag, BackgroundTag::LinearGradient);
+        assert_eq!(background.colors[0], from);
+        assert_eq!(background.colors[1], to);
+
+        assert_eq!(background.opacity(0.5).colors[0], from.opacity(0.5));
+        assert_eq!(background.opacity(0.5).colors[1], to.opacity(0.5));
+        assert!(!background.is_transparent());
+        assert!(background.opacity(0.0).is_transparent());
+    }
+
+    
+    fn test_rgba_alpha() {
+        let color = Rgba {
+            r: 0.2,
+            g: 0.6,
+            b: 1.0,
+            a: 0.8,
+        };
+
+        assert_eq!(color.alpha(0.25).a, 0.25);
+        assert_eq!(color.alpha(1.5).a, 1.0);
+    }
+
+    
+    fn test_rgba_opacity() {
+        let color = Rgba {
+            r: 0.2,
+            g: 0.6,
+            b: 1.0,
+            a: 0.8,
+        };
+        assert!((color.opacity(0.5).a - 0.4).abs() < 1e-6);
+        assert_eq!(color.opacity(2.0).a, 0.8);
+    }
+
+
+fn native_roundtrip(){for i in 0..256u32{let color=rgba((i<<24)|((255-i)<<16)|(i<<8)|255);assert_eq!(Rgba::try_from(color.to_hex().as_str()).unwrap(),color);let hs=Hsla::from(color);let back=Rgba::from(hs);assert!((color.r-back.r).abs()<0.00001);assert!((color.g-back.g).abs()<0.00001);assert!((color.b-back.b).abs()<0.00001);}assert!(Rgba::try_from("#€").is_err());}
+
+pub fn run(){test_deserialize_three_value_hex_to_rgba();test_deserialize_four_value_hex_to_rgba();test_deserialize_six_value_hex_to_rgba();test_deserialize_eight_value_hex_to_rgba();test_deserialize_eight_value_hex_with_padding_to_rgba();test_deserialize_eight_value_hex_with_mixed_case_to_rgba();test_background_solid();test_background_linear_gradient();test_rgba_alpha();test_rgba_opacity();native_roundtrip();}

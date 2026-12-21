@@ -1,0 +1,32 @@
+//! Same deterministic sequence of updates, prefix and inverse queries for each mode.
+use crate::virtual_list::{ListState,ListAlignment,Measurement};
+fn main(){
+    let mode=std::env::args().nth(1).expect("linear or indexed");assert!(mode=="linear"||mode=="indexed");
+    let count=22408usize;let iterations=22408usize;
+    let mut linear=if mode=="linear"{vec![12f32;count]}else{Vec::new()};
+    let mut indexed=if mode=="indexed"{Some(ListState::new(count,ListAlignment::Top,0.,12.).unwrap())}else{None};
+    let mut seed=101u64;let mut checksum=0u64;
+    let started=std::time::Instant::now();
+    for _ in 0..iterations{
+        seed=seed.wrapping_mul(6364136223846793005).wrapping_add(1);
+        let i=(seed%count as u64) as usize;let h=((seed>>16)%128) as f32*0.25;
+        seed=seed.wrapping_mul(6364136223846793005).wrapping_add(1);
+        let y=(seed%1000000) as f64*0.25;
+        let (prefix,row)=if let Some(list)=&mut indexed{
+            list.accept_measurement(Measurement{index:i,generation:list.generation(),width:100.,height:h,ready:true}).unwrap();
+            (list.row_top(i).unwrap(),list.row_at(y).unwrap())
+        }else{
+            linear[i]=h;
+            let mut sum=0.;let mut prefix=0.;let mut row=count;
+            for j in 0..count{
+                if j==i{prefix=sum;}
+                sum+=linear[j] as f64;
+                if row==count&&sum>y{row=j;}
+                if j>=i&&row!=count{break;}
+            }
+            (prefix,row)
+        };
+        checksum=checksum.wrapping_mul(31).wrapping_add((prefix*4.) as u64).wrapping_add(row as u64);
+    }
+    println!("OK {iterations} {checksum} {}",started.elapsed().as_micros());
+}

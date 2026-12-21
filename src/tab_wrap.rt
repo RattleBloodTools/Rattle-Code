@@ -1,0 +1,49 @@
+// Adapted from workbench/editor_view/tab_wrap.rs, layout algorithms only.
+use std::ops::Range;
+const SHRINK_TAB_WIDTH: f32 = 80.;
+/// `doLayoutTabsWrapping` over the tabs' widths: rows filled in order, the last tab keeping `trailing` (its gutter, the
+/// add tab button and the editor actions) beside it. `None` when a tab does not fit a row (`tabsFitWrapped`).
+pub fn wrap_rows(widths: &[f32], available: f32, trailing: f32) -> Option<Vec<Range<usize>>> {
+    let mut rows = Vec::new();
+    let (mut start, mut used) = (0, 0.);
+    for (index, width) in widths.iter().enumerate() {
+        let needed = if index + 1 == widths.len() { width + trailing } else { *width };
+        // Allow for rounding at zoom levels (#116385).
+        if needed - available > 1. {
+            return None;
+        }
+        if index > start && used + needed - available > 1. {
+            rows.push(start..index);
+            (start, used) = (index, 0.);
+        }
+        used += width;
+    }
+    rows.push(start..widths.len());
+    Some(rows)
+}
+
+/// `wrap_rows` with the `+` (`add_tab` wide with its gutter, 0 without it) and the editor actions after the last tab,
+/// over the tabs cut to fit (tabs.css `.wrapping .tab.sizing-fit`): a tab at most a row wide, the last one at most what
+/// its row leaves beside the trailing controls, never under 80px. Where the last tab and the `+` do not fit a row
+/// (`layoutAddTabWithLastTab`), the `+` wraps alone onto an empty last row (`controls-only-row`). Returns the rows
+/// and each tab's width.
+pub fn wrap_rows_with_add_tab(widths: &[f32], available: f32, gutter: f32, add_tab: f32, toolbar: f32) -> Option<(Vec<Range<usize>>, Vec<f32>)> {
+    let cut = |reserve: f32| {
+        let mut cut: Vec<f32> = widths.iter().map(|width| width.min(available)).collect();
+        if let Some(last) = cut.last_mut() {
+            *last = last.min(SHRINK_TAB_WIDTH.max(available - reserve));
+        }
+        cut
+    };
+    let following = cut(gutter + add_tab + toolbar);
+    if let Some(rows) = wrap_rows(&following, available, gutter + add_tab + toolbar) {
+        return Some((rows, following));
+    }
+    if add_tab == 0. || add_tab + toolbar - available > 1. {
+        return None;
+    }
+    let alone = cut(add_tab + toolbar);
+    let mut rows = wrap_rows(&alone, available, gutter + toolbar)?;
+    rows.push(widths.len()..widths.len());
+    Some((rows, alone))
+}
