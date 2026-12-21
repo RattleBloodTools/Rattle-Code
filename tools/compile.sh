@@ -1,5 +1,5 @@
-#!/usr/bin/env bash
-set -euo pipefail
+#!/bin/sh
+set -eu
 : "${RATTLE_BIN:?path to rattle executable}"
 : "${RATTLE_LIBRARY:?path to upstream library directory}"
 L=$RATTLE_LIBRARY
