@@ -1,0 +1,125 @@
+//! terminalInstance.ts: one panel terminal — title, cwd, process name and the screen buffer.
+
+use std::path::{Path, PathBuf};
+
+use crate::terminal_buffer::{TerminalBuffer, COLS, ROWS};
+
+pub const TERMINAL_VIEW_ID: &str = "terminal";
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TerminalStatus {
+    Idle,
+    Running,
+    Exited(i32),
+}
+
+pub struct TerminalInstance {
+    pub id: u32,
+    pub title: String,
+    pub cwd: PathBuf,
+    pub shell: String,
+    pub status: TerminalStatus,
+    pub buffer: TerminalBuffer,
+    pub input: String,
+}
+
+impl TerminalInstance {
+    pub fn new(id: u32, cwd: PathBuf, shell: String) -> Self {
+        let title = cwd
+            .file_name()
+            .map(|name| name.to_string_lossy().into_owned())
+            .unwrap_or_else(|| shell.clone());
+        TerminalInstance {
+            id,
+            title,
+            cwd,
+            shell,
+            status: TerminalStatus::Idle,
+            buffer: TerminalBuffer::new(COLS, ROWS),
+            input: String::new(),
+        }
+    }
+
+    pub fn write_out(&mut self, bytes: &[u8]) {
+        self.buffer.write(bytes);
+        self.status = TerminalStatus::Running;
+    }
+
+    pub fn type_char(&mut self, ch: char) {
+        if ch == '\u{0003}' {
+            self.write_out(b"^C\r\n");
+            self.input.clear();
+            return;
+        }
+        if ch == '\u{0008}' || ch == '\u{007f}' {
+            self.input.pop();
+            self.buffer.write_str("\u{0008} \u{0008}");
+            return;
+        }
+        if ch == '\r' || ch == '\n' {
+            self.submit();
+            return;
+        }
+        if ch.is_control() {
+            return;
+        }
+        self.input.push(ch);
+        self.buffer.write_str(&ch.to_string());
+    }
+
+    pub fn submit(&mut self) {
+        let command = self.input.clone();
+        self.input.clear();
+        self.buffer.write_str("\r\n");
+        self.run_local(&command);
+        self.prompt();
+    }
+
+    pub fn prompt(&mut self) {
+        let name = self.cwd.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| self.cwd.to_string_lossy().into_owned());
+        self.buffer.write_str(&format!("{name}$ "));
+        self.status = TerminalStatus::Idle;
+    }
+
+    fn run_local(&mut self, command: &str) {
+        let command = command.trim();
+        if command.is_empty() {
+            return;
+        }
+        if command == "clear" || command == "cls" {
+            self.buffer.write_str("\u{001b}[2J\u{001b}[H");
+            return;
+        }
+        if let Some(dir) = command.strip_prefix("cd ") {
+            let path = Path::new(dir.trim());
+            let next = if path.is_absolute() { path.to_path_buf() } else { self.cwd.join(path) };
+            if next.is_dir() {
+                self.cwd = next;
+            } else {
+                self.buffer.write_str("cd: no such directory\r\n");
+            }
+            return;
+        }
+        if command == "pwd" {
+            self.buffer.write_str(&format!("{}\r\n", self.cwd.display()));
+            return;
+        }
+        if command == "ls" || command == "dir" {
+            self.list_cwd();
+            return;
+        }
+        self.buffer.write_str(&format!("{command}: command not found\r\n"));
+    }
+
+    fn list_cwd(&mut self) {
+        let Ok(read) = std::fs::read_dir(&self.cwd) else {
+            self.buffer.write_str("ls: cannot open directory\r\n");
+            return;
+        };
+        let mut names: Vec<_> = read.flatten().map(|e| e.file_name().to_string_lossy().into_owned()).collect();
+        names.sort();
+        for name in names.into_iter().take(64) {
+            self.buffer.write_str(&format!("{name}\r\n"));
+        }
+    }
+}
