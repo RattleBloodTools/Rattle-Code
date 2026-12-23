@@ -151,3 +151,119 @@ pub fn overflow_scroll(total_width: f32, bar_width: f32, scroll: f32) -> f32 {
     let max = (total_width - bar_width).max(0.0);
     scroll.clamp(0.0, max)
 }
+
+#[derive(Clone, Debug, Default)]
+pub struct EditorTabBar {
+    pub tabs: Vec<EditorTab>,
+    pub sizing: TabSizing,
+    pub scroll: f32,
+    pub bar_width: f32,
+}
+
+impl EditorTabBar {
+    pub fn new() -> Self {
+        EditorTabBar { tabs: Vec::new(), sizing: TabSizing::Shrink, scroll: 0.0, bar_width: 800.0 }
+    }
+
+    pub fn layouts(&self) -> Vec<TabLayout> {
+        tab_layouts(&self.tabs, self.bar_width, self.sizing, self.scroll)
+    }
+
+    pub fn open(&mut self, tab: EditorTab) -> usize {
+        if let Some(index) = self.tabs.iter().position(|open| open.uri == tab.uri) {
+            self.activate(index);
+            return index;
+        }
+        for open in &mut self.tabs {
+            open.active = false;
+        }
+        let mut tab = tab;
+        tab.active = true;
+        if tab.preview {
+            if let Some(index) = self.tabs.iter().position(|open| open.preview && !open.pinned) {
+                self.tabs[index] = tab;
+                return index;
+            }
+        }
+        self.tabs.push(tab);
+        self.tabs.len() - 1
+    }
+
+    pub fn activate(&mut self, index: usize) {
+        if index >= self.tabs.len() {
+            return;
+        }
+        for (i, tab) in self.tabs.iter_mut().enumerate() {
+            tab.active = i == index;
+        }
+        self.reveal(index);
+    }
+
+    pub fn active_index(&self) -> Option<usize> {
+        self.tabs.iter().position(|tab| tab.active)
+    }
+
+    pub fn close(&mut self, index: usize) -> Option<EditorTab> {
+        if index >= self.tabs.len() {
+            return None;
+        }
+        let closed = self.tabs.remove(index);
+        if closed.active {
+            if !self.tabs.is_empty() {
+                let next = index.min(self.tabs.len() - 1);
+                self.activate(next);
+            }
+        }
+        Some(closed)
+    }
+
+    pub fn pin(&mut self, index: usize) {
+        if let Some(tab) = self.tabs.get_mut(index) {
+            tab.pinned = true;
+            tab.preview = false;
+        }
+        self.stick(index);
+    }
+
+    pub fn stick(&mut self, index: usize) {
+        if index >= self.tabs.len() {
+            return;
+        }
+        let tab = self.tabs.remove(index);
+        let at = self.tabs.iter().position(|open| !open.pinned).unwrap_or(self.tabs.len());
+        self.tabs.insert(at.min(self.tabs.len()), tab);
+    }
+
+    pub fn reveal(&mut self, index: usize) {
+        let layouts = self.layouts();
+        let Some(layout) = layouts.get(index) else { return };
+        if layout.x < 0.0 {
+            self.scroll += layout.x;
+        } else if layout.x + layout.width > self.bar_width {
+            self.scroll += layout.x + layout.width - self.bar_width;
+        }
+        let total: f32 = layouts.iter().map(|layout| layout.width).sum();
+        self.scroll = overflow_scroll(total, self.bar_width, self.scroll);
+    }
+
+    pub fn close_others(&mut self, keep: usize) {
+        if keep >= self.tabs.len() {
+            return;
+        }
+        let keep_tab = self.tabs[keep].clone();
+        self.tabs.retain(|tab| tab.pinned || tab.uri == keep_tab.uri);
+        self.activate(self.tabs.iter().position(|tab| tab.uri == keep_tab.uri).unwrap_or(0));
+    }
+
+    pub fn close_saved(&mut self) {
+        let active = self.active_index().and_then(|index| self.tabs.get(index).map(|tab| tab.uri.clone()));
+        self.tabs.retain(|tab| tab.dirty || tab.pinned);
+        if let Some(uri) = active {
+            if let Some(index) = self.tabs.iter().position(|tab| tab.uri == uri) {
+                self.activate(index);
+            } else if !self.tabs.is_empty() {
+                self.activate(0);
+            }
+        }
+    }
+}
