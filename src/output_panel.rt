@@ -1,0 +1,90 @@
+//! outputView.ts OutputViewPane: the panel's Output channel list, filter and scroll lock.
+//!
+//! The window draws `visible_lines`. Channel files are read through `crate::output`.
+
+use crate::input_box::InputBox;
+use crate::output::{Content, Output, OutputChannel};
+
+pub const OUTPUT_VIEW_ID: &str = "workbench.panel.output";
+pub const POLL_INTERVAL_MS: u64 = 500;
+pub const FILTER_DELAY_MS: u64 = 300;
+pub const ROW_HEIGHT: f32 = 18.0;
+
+pub struct OutputPanel {
+    pub output: Output,
+    pub scroll_lock: bool,
+    pub scroll_top: f32,
+    pub filter: InputBox,
+    pub text: String,
+    pub levels: [bool; 6],
+}
+
+impl Default for OutputPanel {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl OutputPanel {
+    pub fn new() -> Self {
+        OutputPanel {
+            output: Output::default(),
+            scroll_lock: false,
+            scroll_top: 0.0,
+            filter: InputBox::default(),
+            text: String::new(),
+            levels: [true; 6],
+        }
+    }
+
+    pub fn register_channel(&mut self, id: &str, label: &str) {
+        if self.output.channels.iter().any(|channel| channel.id == id) {
+            return;
+        }
+        self.output.channels.push(OutputChannel::new(id.to_string(), label.to_string(), std::path::PathBuf::new(), true));
+        if self.output.active.is_none() {
+            self.output.active = Some(id.to_string());
+        }
+    }
+
+    pub fn set_active(&mut self, id: &str) {
+        if self.output.channels.iter().any(|channel| channel.id == id) {
+            self.output.active = Some(id.to_string());
+        }
+    }
+
+    pub fn active_channel(&self) -> Option<&OutputChannel> {
+        let id = self.output.active.as_deref()?;
+        self.output.channels.iter().find(|channel| channel.id == id)
+    }
+
+    pub fn append(&mut self, content: Content) {
+        match content {
+            Content::Append(text) => self.text.push_str(&text),
+            Content::Reset(text) => self.text = text,
+        }
+        if !self.scroll_lock {
+            self.scroll_top = f32::MAX;
+        }
+    }
+
+    pub fn clear(&mut self) {
+        self.text.clear();
+        self.scroll_top = 0.0;
+    }
+
+    pub fn toggle_scroll_lock(&mut self) {
+        self.scroll_lock = !self.scroll_lock;
+    }
+
+    pub fn channel_labels(&self) -> Vec<(String, String, bool)> {
+        self.output
+            .channels
+            .iter()
+            .map(|channel| {
+                let active = self.output.active.as_deref() == Some(channel.id.as_str());
+                (channel.id.clone(), channel.label.clone(), active)
+            })
+            .collect()
+    }
+}
