@@ -1,0 +1,1085 @@
+use super::*;
+use std::path::{Path, PathBuf};
+
+use crate::search_model::{FileMatch, Match, SearchRange, SearchResult, lcut};
+use crate::search_query::PatternInfo;
+
+fn plain() -> Modifiers {
+    Modifiers::default()
+}
+fn ctrl() -> Modifiers {
+    Modifiers { control: true, ..Modifiers::default() }
+}
+fn shift_mod() -> Modifiers {
+    Modifiers { shift: true, ..Modifiers::default() }
+}
+fn ctrl_shift() -> Modifiers {
+    Modifiers { control: true, shift: true, ..Modifiers::default() }
+}
+fn alt_mod() -> Modifiers {
+    Modifiers { alt: true, ..Modifiers::default() }
+}
+fn platform_mod() -> Modifiers {
+    Modifiers { platform: true, ..Modifiers::default() }
+}
+
+fn r(start_line: usize, start_column: usize, end_line: usize, end_column: usize) -> SearchRange {
+    SearchRange { start_line, start_column, end_line, end_column }
+}
+
+/// A one-line preview `line N word` with the match at columns 5..9 and source line `line`.
+fn at(line: usize) -> Match {
+    let text = format!("line {line} word");
+    Match::new(vec![text], r(0, 5, 0, 9), r(line, 5, line, 9))
+}
+
+fn in_line(text: &str, line: usize, start: usize, end: usize) -> Match {
+    Match::new(vec![text.to_string()], r(0, start, 0, end), r(line, start, line, end))
+}
+
+fn file_with(folder: usize, path: &str, matches: Vec<Match>) -> FileMatch {
+    FileMatch { path: PathBuf::from(path), folder, matches, ..FileMatch::default() }
+}
+
+fn file(folder: usize, path: &str, lines: &[usize]) -> FileMatch {
+    file_with(folder, path, lines.iter().map(|&line| at(line)).collect())
+}
+
+fn view_with(files: Vec<FileMatch>) -> SearchView {
+    let mut view = SearchView::new();
+    view.result = SearchResult { files };
+    view
+}
+
+fn pattern(text: &str, regex: bool, case_sensitive: bool, word: bool) -> PatternInfo {
+    PatternInfo { pattern: text.to_string(), is_reg_exp: regex, is_case_sensitive: case_sensitive, is_word_match: word, is_multiline: false }
+}
+
+fn basic_files() -> Vec<FileMatch> {
+    vec![file(0, "/root/a.ts", &[0, 2]), file(0, "/root/b.ts", &[1])]
+}
+
+fn outline(rows: &[ResultRow]) -> Vec<String> {
+    rows.iter()
+        .map(|row| match &row.kind {
+            RowKind::Folder { label, collapsed, .. } => format!("{}F:{label}:{collapsed}", row.depth),
+            RowKind::File { collapsed, .. } => format!("{}f:{collapsed}", row.depth),
+            RowKind::Match { file, index } => format!("{}m:{file}:{index}", row.depth),
+        })
+        .collect()
+}
+
+fn keys(rows: &[ResultRow]) -> Vec<RowKey> {
+    rows.iter().map(|row| row.key.clone()).collect()
+}
+
+fn defaults_and_configuration() {
+    let view = SearchView::new();
+    assert!(view.replace_active);
+    assert!(!view.details_visible);
+    assert!(!view.match_case && !view.whole_word && !view.regex && !view.preserve_case);
+    assert!(!view.only_open_editors && view.use_excludes_and_ignore_files);
+    assert!(!view.show_context && !view.tree_view);
+    assert_eq!(SEARCH_FIELDS, [SearchField::Query, SearchField::Replace, SearchField::Include, SearchField::Exclude]);
+    assert_eq!(view.visible_fields(), vec![SearchField::Query, SearchField::Replace]);
+    assert_eq!(view.value(SearchField::Query), "");
+    assert!(view.input(SearchField::Query).history.elements().is_empty());
+    assert_eq!(view.configuration(), SearchConfiguration::default());
+    assert_eq!(view.widget_focus_field(false), SearchField::Query);
+    assert_eq!(view.widget_focus_field(true), SearchField::Replace);
+    assert_eq!(view.option(SearchOption::MatchCase), false);
+    assert_eq!(view.option(SearchOption::UseExcludes), true);
+    assert_eq!(SearchField::Query.placeholder(), "Search");
+    assert_eq!(SearchField::Replace.placeholder(), "Replace");
+    assert_eq!(SearchField::Include.placeholder(), "e.g. *.ts, src/**/include");
+    assert_eq!(SearchField::Exclude.placeholder(), "e.g. *.ts, src/**/exclude");
+    assert_eq!(SearchField::ContextLines.placeholder(), "");
+    assert!(SearchField::Include.placeholder_only_on_focus());
+    assert!(SearchField::Exclude.placeholder_only_on_focus());
+    assert!(!SearchField::Query.placeholder_only_on_focus());
+    assert_eq!(SearchView::default().value(SearchField::Query), "");
+
+    let mut view = SearchView::new();
+    assert_eq!(view.set_value(SearchField::Query, "needle"), InputChange::Query);
+    assert_eq!(view.set_value(SearchField::Query, "needle"), InputChange::None);
+    assert_eq!(view.set_value(SearchField::Replace, "thread"), InputChange::Replace);
+    assert_eq!(view.set_value(SearchField::Include, "src/**"), InputChange::Details);
+    assert_eq!(view.set_value(SearchField::Exclude, "*.lock"), InputChange::Details);
+    assert_eq!(view.set_value(SearchField::ContextLines, " 3 "), InputChange::None);
+    view.show_context = true;
+    view.match_case = true;
+    view.whole_word = true;
+    view.regex = true;
+    view.use_excludes_and_ignore_files = false;
+    view.only_open_editors = true;
+    view.details_visible = true;
+    let config = view.configuration();
+    assert_eq!(config.query, "needle");
+    assert_eq!(config.files_to_include, "src/**");
+    assert_eq!(config.files_to_exclude, "*.lock");
+    assert!(config.is_regexp && config.is_case_sensitive && config.match_whole_word);
+    assert!(!config.use_exclude_settings_and_ignore_files);
+    assert_eq!(config.context_lines, 3);
+    assert!(config.show_includes_excludes && config.only_open_editors);
+    view.set_value(SearchField::ContextLines, "oops");
+    assert_eq!(view.configuration().context_lines, 0);
+    view.set_value(SearchField::ContextLines, "7");
+    view.show_context = false;
+    assert_eq!(view.configuration().context_lines, 0);
+}
+
+fn validation_delay_and_options() {
+    let mut view = SearchView::new();
+    view.set_value(SearchField::Query, "foo(");
+    assert_eq!(view.validation, None);
+    view.regex = true;
+    assert_eq!(view.validate(), Some("Invalid regular expression: /foo(/".to_string()));
+    assert_eq!(view.validation.as_deref(), Some("Invalid regular expression: /foo(/"));
+    assert_eq!(view.search_on_type_delay(300), None);
+
+    assert_eq!(view.set_value(SearchField::Query, "foo+"), InputChange::Query);
+    assert_eq!(view.validation, None);
+    assert_eq!(view.search_on_type_delay(300), Some(300));
+
+    // The upstream MATCHINESS_TEXT has 64 tabs, 52 ASCII letters and 160 non-newline chars.
+    view.set_value(SearchField::Query, "\t");
+    assert_eq!(view.search_on_type_delay(100), Some(500));
+    view.set_value(SearchField::Query, "[a-zA-Z]");
+    assert_eq!(view.search_on_type_delay(100), Some(500));
+    view.set_value(SearchField::Query, ".");
+    assert_eq!(view.search_on_type_delay(100), Some(1000));
+    view.set_value(SearchField::Query, "");
+    assert_eq!(view.search_on_type_delay(100), Some(1000));
+    view.regex = false;
+    assert_eq!(view.search_on_type_delay(100), Some(100));
+
+    let mut view = SearchView::new();
+    assert!(!view.option(SearchOption::MatchCase));
+    assert!(view.toggle_option(SearchOption::MatchCase) && view.match_case);
+    assert!(view.toggle_option(SearchOption::WholeWord) && view.whole_word);
+    assert!(view.toggle_option(SearchOption::Regex) && view.regex);
+    assert!(!view.toggle_option(SearchOption::PreserveCase) && view.preserve_case);
+    assert!(view.toggle_option(SearchOption::OnlyOpenEditors) && view.only_open_editors);
+    assert!(view.toggle_option(SearchOption::UseExcludes) && !view.use_excludes_and_ignore_files);
+    assert_eq!(view.option(SearchOption::UseExcludes), false);
+
+    let mut invalid = SearchView::new();
+    invalid.set_value(SearchField::Query, "[");
+    assert!(invalid.toggle_option(SearchOption::Regex));
+    assert!(invalid.validation.is_some());
+    invalid.set_value(SearchField::Query, "ok");
+    assert_eq!(invalid.validation, None);
+}
+
+fn replace_pattern_matches_and_substitution() {
+    let info = pattern("foo", false, false, false);
+    let replace = ReplacePattern::new("bar", &info);
+    assert!(!replace.has_parameters());
+    // A replacement without `$` parameters is returned as is once the text has a match.
+    assert_eq!(replace.replace_string("a foo b foo", false).as_deref(), Some("bar"));
+    assert_eq!(replace.replace_string("FOO", true).as_deref(), Some("BAR"));
+    assert_eq!(replace.replace_string("FOO", false).as_deref(), Some("bar"));
+    assert_eq!(replace.replace_string("nothing", false), None);
+
+    let info = pattern("foo", false, false, true);
+    let replace = ReplacePattern::new("x", &info);
+    assert_eq!(replace.replace_string("foobar", false), None);
+    assert_eq!(replace.replace_string("a foo b", false).as_deref(), Some("x"));
+
+    let info = pattern("([a-z]+)-(\\d+)", true, true, false);
+    let replace = ReplacePattern::new("$2:$1", &info);
+    assert!(replace.has_parameters());
+    assert_eq!(replace.replace_string("abc-123", false).as_deref(), Some("123:abc"));
+    assert_eq!(replace.replace_string("nope", false), None);
+
+    let info = pattern("(foo)", true, true, false);
+    let replace = ReplacePattern::new("[$0]", &info);
+    // `replace_string` returns the piece that took the match's place in the surrounding text.
+    assert_eq!(replace.replace_string("a foo b", false).as_deref(), Some("[foo]"));
+    let replace = ReplacePattern::new("\\u$1", &info);
+    assert_eq!(replace.replace_string("foo", false).as_deref(), Some("Foo"));
+    let replace = ReplacePattern::new("[$`]", &info);
+    assert_eq!(replace.replace_string("a foo b", false).as_deref(), Some("[a ]"));
+
+    let info = pattern("foo", true, true, false);
+    let replace = ReplacePattern::new("x", &info);
+    assert_eq!(replace.replace_string("a\r\nfoo\r\nb", false).as_deref(), Some("x"));
+
+    let info = pattern("a\\nb", true, true, false);
+    let replace = ReplacePattern::new("X", &info);
+    assert_eq!(replace.replace_string("a\nb", false).as_deref(), Some("X"));
+
+    let info = pattern("foo", false, false, false);
+    let replace = ReplacePattern::new("bar", &info);
+    let found = in_line("a foo b", 0, 2, 5);
+    let mut view = SearchView::new();
+    view.pattern = Some(info);
+    view.set_value(SearchField::Replace, "bar");
+    assert_eq!(view.replacement_for_match(&found, &replace), "bar");
+    let info = pattern("zzz", true, true, false);
+    view.pattern = Some(info);
+    let replace = ReplacePattern::new("fallback", &pattern("zzz", true, true, false));
+    assert_eq!(view.replacement_for_match(&found, &replace), "fallback");
+    assert!(SearchView::new().replace_pattern().is_none());
+}
+
+fn replace_preview_text_and_validation() {
+    let lines = vec!["foo one".to_string(), "two foo foo".to_string()];
+    let mut view = view_with(vec![file_with(0, "/ws/a.rs", vec![in_line("foo one", 0, 0, 3), in_line("two foo foo", 1, 4, 7), in_line("two foo foo", 1, 8, 11)])]);
+    assert_eq!(view.replace_preview_text(0, &lines), Err(ReplacePreviewError::NoPattern));
+    view.pattern = Some(pattern("foo", false, true, false));
+    view.set_value(SearchField::Replace, "bar");
+    assert_eq!(view.replace_preview_text(0, &lines), Ok("bar one\ntwo bar bar".to_string()));
+    assert_eq!(view.replace_preview_text(1, &lines), Err(ReplacePreviewError::NoFile));
+
+    view.pattern = Some(pattern("fo+", true, true, false));
+    view.set_value(SearchField::Replace, "X");
+    assert_eq!(view.replace_preview_text(0, &lines), Ok("X one\ntwo X X".to_string()));
+
+    view.pattern = Some(pattern("(foo)", true, true, false));
+    view.set_value(SearchField::Replace, "\\u$1");
+    assert_eq!(view.replace_preview_text(0, &lines), Ok("Foo one\ntwo Foo Foo".to_string()));
+
+    // An empty replacement is a valid preview of deleting every match.
+    view.set_value(SearchField::Replace, "");
+    assert_eq!(view.replace_preview_text(0, &lines), Ok(" one\ntwo  ".to_string()));
+    view.set_value(SearchField::Replace, "bar");
+
+    view.pattern = Some(pattern("foo", false, false, false));
+    view.preserve_case = true;
+    let upper = vec!["FOO one".to_string()];
+    view.result.files[0].matches = vec![in_line("FOO one", 0, 0, 3)];
+    assert_eq!(view.replace_preview_text(0, &upper), Ok("BAR one".to_string()));
+    view.preserve_case = false;
+
+    let emoji = vec!["\u{1F600} foo".to_string()];
+    view.result.files[0].matches = vec![in_line("\u{1F600} foo", 0, 3, 6)];
+    assert_eq!(view.replace_preview_text(0, &emoji), Ok("\u{1F600} bar".to_string()));
+
+    view.result.files[0].matches = vec![in_line("foo one", 5, 0, 3)];
+    assert_eq!(view.replace_preview_text(0, &lines), Err(ReplacePreviewError::InvalidRange));
+    view.result.files[0].matches.clear();
+    assert_eq!(view.replace_preview_text(0, &lines), Err(ReplacePreviewError::NoMatches));
+    view.pattern = None;
+    assert_eq!(view.replace_preview_text(0, &lines), Err(ReplacePreviewError::NoPattern));
+}
+
+fn rows_flat_and_collapse() {
+    let view = view_with(basic_files());
+    let rows = view.rows(&[], None);
+    assert_eq!(outline(&rows), vec!["1f:false", "2m:0:0", "2m:0:1", "1f:false", "2m:1:0"]);
+    assert_eq!(rows[1].key, RowKey::Match(PathBuf::from("/root/a.ts"), [0, 5, 0, 9]));
+    assert_eq!(rows[2].key, RowKey::Match(PathBuf::from("/root/a.ts"), [2, 5, 2, 9]));
+    assert_eq!(outline(&view.rows(&[], Some("alwaysExpand"))), outline(&rows));
+    assert_eq!(view.rows(&[], Some("alwaysCollapse")).len(), 2);
+    assert!(matches!(view.rows(&[], Some("alwaysCollapse"))[0].kind, RowKind::File { collapsed: true, .. }));
+
+    // More than ten matches collapse with the default setting once the result is not a single file.
+    let big = view_with(vec![file(0, "/root/big.ts", &(0..11).collect::<Vec<_>>()), file(0, "/root/small.ts", &[0])]);
+    let rows = big.rows(&[], Some("default"));
+    assert_eq!(rows.len(), 3);
+    assert!(matches!(rows[0].kind, RowKind::File { collapsed: true, .. }));
+    assert_eq!(big.rows(&[], Some("alwaysExpand")).len(), 14);
+    assert_eq!(big.rows(&[], Some("alwaysCollapse")).len(), 2);
+    let ten = view_with(vec![file(0, "/root/ten.ts", &(0..10).collect::<Vec<_>>()), file(0, "/root/small.ts", &[0])]);
+    assert_eq!(ten.rows(&[], Some("default")).len(), 13);
+
+    let mut many = view_with(vec![file(0, "/root/many.ts", &(0..60).collect::<Vec<_>>())]);
+    assert_eq!(many.rows(&[], Some("default")).len(), 1);
+    assert_eq!(many.rows(&[], Some("alwaysExpand")).len(), 1);
+    assert_eq!(many.rows(&[], Some("alwaysCollapse")).len(), 1);
+    let key = RowKey::File(PathBuf::from("/root/many.ts"));
+    many.collapsed.insert(key.clone(), false);
+    assert_eq!(many.rows(&[], Some("alwaysCollapse")).len(), 61);
+    assert_eq!(many.rows(&[], None).len(), 61);
+    many.collapsed.insert(key, true);
+    assert_eq!(many.rows(&[], Some("alwaysExpand")).len(), 1);
+
+    let folders = vec![PathBuf::from("/ws/one"), PathBuf::from("/ws/two")];
+    let view = view_with(vec![file(0, "/ws/one/many.ts", &(0..60).collect::<Vec<_>>())]);
+    let rows = view.rows(&folders, Some("default"));
+    assert_eq!(outline(&rows), vec!["1F:one:false", "2f:true"]);
+    let rows = view.rows(&folders, Some("alwaysCollapse"));
+    assert_eq!(outline(&rows), vec!["1F:one:true"]);
+}
+
+fn rows_multi_root_and_tree_view() {
+    let folders = vec![PathBuf::from("/ws/one"), PathBuf::from("/ws/two")];
+    let files = vec![
+        file(0, "/ws/one/src/a.ts", &[0]),
+        file(0, "/ws/one/b.ts", &[1]),
+        file(1, "/ws/two/c.ts", &[2]),
+        file(2, "/other/d.ts", &[3]),
+    ];
+    let mut view = view_with(files);
+    let rows = view.rows(&folders, None);
+    assert_eq!(
+        outline(&rows),
+        vec![
+            "1F:one:false", "2f:false", "3m:0:0", "2f:false", "3m:1:0", "1F:two:false", "2f:false", "3m:2:0", "1f:false", "2m:3:0"
+        ]
+    );
+    if let RowKind::Folder { label, files, collapsed } = &rows[0].kind {
+        assert_eq!(label, "one");
+        assert_eq!(files, &vec![0, 1]);
+        assert!(!collapsed);
+    } else {
+        assert!(false);
+    }
+
+    view.tree_view = true;
+    let rows = view.rows(&folders, None);
+    assert_eq!(
+        outline(&rows),
+        vec![
+            "1F:one:false", "2F:src:false", "3f:false", "4m:0:0", "2f:false", "3m:1:0", "1F:two:false", "2f:false", "3m:2:0", "1f:false", "2m:3:0"
+        ]
+    );
+    if let RowKind::Folder { label, .. } = &rows[1].kind {
+        assert_eq!(label, "src");
+    } else {
+        assert!(false);
+    }
+    view.collapsed.insert(RowKey::Folder(PathBuf::from("/ws/one")), true);
+    let rows = view.rows(&folders, Some("alwaysExpand"));
+    assert_eq!(outline(&rows), vec!["1F:one:true", "1F:two:false", "2f:false", "3m:2:0", "1f:false", "2m:3:0"]);
+
+    let mut chain = view_with(vec![file(0, "/ws/a/b/c/deep.ts", &[0])]);
+    chain.tree_view = true;
+    let rows = chain.rows(&[PathBuf::from("/ws")], None);
+    assert_eq!(outline(&rows), vec!["1F:a/b/c:false", "2f:false", "3m:0:0"]);
+    if let RowKind::Folder { label, .. } = &rows[0].kind {
+        assert_eq!(label, "a/b/c");
+    } else {
+        assert!(false);
+    }
+}
+
+fn focus_toggle_and_tab_cycle() {
+    let mut view = SearchView::new();
+    assert_eq!(view.next_focus(Some(SearchField::Query), true), Some(FocusTarget::Field(SearchField::Replace)));
+    assert_eq!(view.next_focus(Some(SearchField::Replace), true), None);
+    assert_eq!(view.next_focus(Some(SearchField::Query), false), None);
+    assert_eq!(view.next_focus(None, false), Some(FocusTarget::Field(SearchField::Replace)));
+    assert_eq!(view.next_focus(None, true), None);
+    view.result = SearchResult { files: basic_files() };
+    assert_eq!(view.next_focus(Some(SearchField::Replace), true), Some(FocusTarget::Results));
+    assert_eq!(view.next_focus(Some(SearchField::Query), false), None);
+    view.details_visible = true;
+    assert_eq!(view.visible_fields(), vec![SearchField::Query, SearchField::Replace, SearchField::Include, SearchField::Exclude]);
+    assert_eq!(view.next_focus(Some(SearchField::Replace), true), Some(FocusTarget::Field(SearchField::Include)));
+    assert_eq!(view.next_focus(Some(SearchField::Include), false), Some(FocusTarget::Field(SearchField::Replace)));
+    assert_eq!(view.next_focus(Some(SearchField::Exclude), true), Some(FocusTarget::Results));
+    view.replace_active = false;
+    assert_eq!(view.visible_fields(), vec![SearchField::Query, SearchField::Include, SearchField::Exclude]);
+    assert_eq!(view.next_focus(Some(SearchField::Query), true), Some(FocusTarget::Field(SearchField::Include)));
+    assert_eq!(view.next_focus(Some(SearchField::Query), false), None);
+    assert_eq!(view.next_focus(None, false), Some(FocusTarget::Field(SearchField::Exclude)));
+    view.focus_and_select(None);
+    view.focus_results(&[], Some("alwaysExpand"));
+    let first_key = view.rows(&[], Some("alwaysExpand"))[0].key.clone();
+    assert_eq!(view.focused, Some(first_key.clone()));
+    assert_eq!(view.selected, vec![first_key.clone()]);
+    assert_eq!(view.anchor, Some(first_key.clone()));
+    view.focus_and_select(None);
+    view.focused = Some(RowKey::File(PathBuf::from("/elsewhere")));
+    view.focus_results(&[], Some("alwaysExpand"));
+    assert_eq!(view.focused, Some(RowKey::File(PathBuf::from("/elsewhere"))));
+
+    let mut view = SearchView::new();
+    assert_eq!(view.toggle_replace(None), false);
+    assert_eq!(view.toggle_replace(Some(true)), true);
+    assert_eq!(view.widget_focus_field(true), SearchField::Replace);
+    view.replace_active = false;
+    assert_eq!(view.widget_focus_field(true), SearchField::Query);
+    view.replace_active = true;
+    assert_eq!(view.toggle_query_details(None, false), None);
+    assert!(view.details_visible);
+    assert_eq!(view.toggle_query_details(Some(false), false), None);
+    assert!(!view.details_visible);
+    assert_eq!(view.toggle_query_details(Some(true), true), Some(SearchField::Include));
+    assert_eq!(view.toggle_query_details(None, true), Some(SearchField::Query));
+    assert!(!view.details_visible);
+}
+
+fn input_keys() {
+    let mut view = SearchView::new();
+    assert_eq!(view.input_key(SearchField::Query, InputKey::Enter, plain()), InputKeyResult::Search { preserve_focus: true });
+    assert_eq!(view.input_key(SearchField::Query, InputKey::Enter, ctrl()), InputKeyResult::Edited(InputChange::Query));
+    assert_eq!(view.value(SearchField::Query), "\n");
+    assert_eq!(view.input_key(SearchField::Replace, InputKey::Enter, ctrl()), InputKeyResult::Edited(InputChange::Replace));
+    assert_eq!(view.value(SearchField::Replace), "\n");
+    assert_eq!(view.input_key(SearchField::Include, InputKey::Enter, ctrl()), InputKeyResult::Ignored);
+    assert_eq!(view.value(SearchField::Include), "");
+    assert_eq!(view.input_key(SearchField::Query, InputKey::Enter, shift_mod()), InputKeyResult::Ignored);
+    assert_eq!(view.input_key(SearchField::Query, InputKey::Enter, ctrl_shift()), InputKeyResult::Ignored);
+    assert_eq!(view.input_key(SearchField::Query, InputKey::Escape, plain()), InputKeyResult::Ignored);
+    view.state = SearchUiState::Searching;
+    assert_eq!(view.input_key(SearchField::Query, InputKey::Escape, plain()), InputKeyResult::CancelSearch { focus_query: true });
+    assert_eq!(view.input_key(SearchField::Include, InputKey::Escape, plain()), InputKeyResult::CancelSearch { focus_query: false });
+    assert_eq!(view.input_key(SearchField::Replace, InputKey::Escape, plain()), InputKeyResult::Ignored);
+    assert_eq!(view.input_key(SearchField::Query, InputKey::Tab, plain()), InputKeyResult::Focus(Some(FocusTarget::Field(SearchField::Replace))));
+    assert_eq!(view.input_key(SearchField::Replace, InputKey::Tab, shift_mod()), InputKeyResult::Focus(Some(FocusTarget::Field(SearchField::Query))));
+    assert_eq!(view.input_key(SearchField::Query, InputKey::Tab, ctrl()), InputKeyResult::Ignored);
+    let mut with_results = SearchView::new();
+    with_results.result = SearchResult { files: basic_files() };
+    assert_eq!(with_results.input_key(SearchField::Replace, InputKey::Tab, plain()), InputKeyResult::Focus(Some(FocusTarget::Results)));
+    with_results.details_visible = true;
+    assert_eq!(with_results.input_key(SearchField::Exclude, InputKey::Tab, plain()), InputKeyResult::Focus(Some(FocusTarget::Results)));
+}
+
+fn click_selection_and_row_clicks() {
+    let mut view = view_with(basic_files());
+    let rows = view.rows(&[], None);
+    let a_file = rows[0].key.clone();
+    let a0 = rows[1].key.clone();
+    let a1 = rows[2].key.clone();
+    let b_file = rows[3].key.clone();
+    let b0 = rows[4].key.clone();
+
+    assert!(!view.selection_click(&a_file, plain(), false, false, &[], None));
+    assert!(view.selection_click(&a_file, ctrl(), false, false, &[], None));
+    assert_eq!(view.selected, vec![a_file.clone()]);
+    assert_eq!(view.anchor, Some(a_file.clone()));
+    assert_eq!(view.focused, Some(a_file.clone()));
+    assert!(view.selection_click(&a1, ctrl(), false, false, &[], None));
+    assert_eq!(view.selected, vec![a_file.clone(), a1.clone()]);
+    assert!(view.selection_click(&a_file, ctrl(), false, false, &[], None));
+    assert_eq!(view.selected, vec![a1.clone()]);
+    assert_eq!(view.anchor, Some(a_file.clone()));
+    assert!(view.selection_click(&b0, shift_mod(), false, false, &[], None));
+    assert_eq!(view.selected, keys(&rows));
+    assert_eq!(view.anchor, Some(a_file.clone()));
+    assert_eq!(view.focused, Some(b0.clone()));
+    assert!(view.selection_click(&a0, ctrl_shift(), false, false, &[], None));
+    assert_eq!(view.selected, vec![a1.clone(), b_file.clone(), b0.clone(), a_file.clone(), a0.clone()]);
+
+    view.focus_and_select(None);
+    view.selected.clear();
+    assert!(view.selection_click(&a0, alt_mod(), true, false, &[], None));
+    assert_eq!(view.selected, vec![a0.clone()]);
+    assert!(!view.selection_click(&a1, ctrl(), true, false, &[], None));
+    view.focus_and_select(None);
+    view.selected.clear();
+    view.anchor = None;
+    assert!(view.selection_click(&a0, platform_mod(), false, true, &[], None));
+    assert_eq!(view.selected, vec![a0.clone()]);
+
+    let mut view = view_with(basic_files());
+    let rows = view.rows(&[], None);
+    let a0 = rows[1].key.clone();
+    let file_a = rows[0].key.clone();
+    match view.row_clicked(&a0, 1, plain(), false, false, &[], None) {
+        ClickOutcome::Open(target) => {
+            assert_eq!(target.path, PathBuf::from("/root/a.ts"));
+            assert_eq!(target.range, [0, 5, 0, 9]);
+            assert!(target.preserve_focus && !target.pinned && !target.replace_preview);
+        }
+        _ => assert!(false),
+    }
+    assert_eq!(view.focused, Some(a0.clone()));
+    assert_eq!(view.selected, vec![a0.clone()]);
+    assert_eq!(view.anchor, Some(a0.clone()));
+    match view.row_clicked(&a0, 2, plain(), false, false, &[], None) {
+        ClickOutcome::Open(target) => assert!(!target.preserve_focus && target.pinned),
+        _ => assert!(false),
+    }
+    match view.row_clicked(&file_a, 1, plain(), false, false, &[], None) {
+        ClickOutcome::Toggled { key, collapsed } => {
+            assert_eq!(key, file_a);
+            assert!(collapsed);
+        }
+        _ => assert!(false),
+    }
+    assert_eq!(view.rows(&[], None).len(), 5);
+    assert_eq!(view.rows(&[], Some("alwaysExpand")).len(), 3);
+    match view.row_clicked(&file_a, 1, plain(), false, false, &[], Some("alwaysExpand")) {
+        ClickOutcome::Toggled { collapsed, .. } => assert!(!collapsed),
+        _ => assert!(false),
+    }
+    assert_eq!(view.rows(&[], Some("alwaysExpand")).len(), 5);
+    view.focus_and_select(None);
+    let outcome = view.row_clicked(&a0, 1, ctrl(), false, false, &[], None);
+    assert_eq!(outcome, ClickOutcome::SelectionChanged);
+    assert_eq!(view.selected, vec![a0.clone()]);
+    let outcome = view.row_clicked(&file_a, 2, plain(), false, false, &[], None);
+    assert_eq!(outcome, ClickOutcome::SelectionChanged);
+    view.set_value(SearchField::Replace, "x");
+    match view.row_clicked(&a0, 1, plain(), false, false, &[], None) {
+        ClickOutcome::Open(target) => assert!(target.replace_preview),
+        _ => assert!(false),
+    }
+}
+
+fn move_focus_expand_and_parent() {
+    let mut view = view_with(basic_files());
+    let folders: Vec<PathBuf> = Vec::new();
+    let first = view.move_focus(1, &folders, None).unwrap();
+    assert_eq!(first.visible_index, Some(0));
+    assert_eq!(first.key, RowKey::File(PathBuf::from("/root/a.ts")));
+    assert!(first.open.is_none());
+    let second = view.move_focus(1, &folders, None).unwrap();
+    assert_eq!(second.visible_index, Some(1));
+    assert!(matches!(second.key, RowKey::Match(..)));
+    assert!(second.open.is_some());
+    assert_eq!(view.selected, vec![second.key.clone()]);
+    view.focus_and_select(None);
+    assert_eq!(view.move_focus(isize::MIN, &folders, None).unwrap().visible_index, Some(0));
+    assert_eq!(view.move_focus(isize::MAX, &folders, None).unwrap().visible_index, Some(4));
+    assert_eq!(view.move_focus(100, &folders, None).unwrap().visible_index, Some(4));
+    assert_eq!(view.move_focus(-100, &folders, None).unwrap().visible_index, Some(0));
+    assert!(SearchView::new().move_focus(1, &folders, None).is_none());
+
+    let mut view = view_with(basic_files());
+    let rows = view.rows(&[], None);
+    let file_a = rows[0].key.clone();
+    view.focus_and_select(Some(file_a.clone()));
+    match view.expand_focus(false, &[], Some("alwaysExpand")) {
+        ExpandOutcome::Toggled { key, collapsed } => {
+            assert_eq!(key, file_a);
+            assert!(collapsed);
+        }
+        _ => assert!(false),
+    }
+    assert_eq!(view.rows(&[], Some("alwaysExpand")).len(), 3);
+    match view.expand_focus(true, &[], Some("alwaysExpand")) {
+        ExpandOutcome::Toggled { collapsed, .. } => assert!(!collapsed),
+        _ => assert!(false),
+    }
+    assert_eq!(view.rows(&[], Some("alwaysExpand")).len(), 5);
+    match view.expand_focus(true, &[], Some("alwaysExpand")) {
+        ExpandOutcome::Focused(movement) => {
+            assert_eq!(movement.visible_index, Some(1));
+            assert!(matches!(movement.key, RowKey::Match(..)));
+            assert!(movement.open.is_some());
+        }
+        _ => assert!(false),
+    }
+    assert_eq!(view.expand_focus(true, &[], Some("alwaysExpand")), ExpandOutcome::None);
+    match view.expand_focus(false, &[], Some("alwaysExpand")) {
+        ExpandOutcome::Focused(movement) => {
+            assert_eq!(movement.key, file_a);
+            assert_eq!(movement.visible_index, Some(0));
+            assert!(movement.open.is_none());
+        }
+        _ => assert!(false),
+    }
+    assert_eq!(view.focused, Some(file_a.clone()));
+    assert_eq!(view.selected, vec![file_a.clone()]);
+    view.collapsed.insert(file_a.clone(), true);
+    view.focus_and_select(Some(file_a.clone()));
+    assert_eq!(view.expand_focus(false, &[], Some("alwaysExpand")), ExpandOutcome::None);
+
+    let folders = vec![PathBuf::from("/ws/one"), PathBuf::from("/ws/two")];
+    let mut view = view_with(vec![file(0, "/ws/one/a.ts", &[0])]);
+    let rows = view.rows(&folders, Some("alwaysExpand"));
+    let file_key = rows.iter().find(|row| matches!(row.kind, RowKind::File { .. })).unwrap().key.clone();
+    let match_key = rows.iter().find(|row| matches!(row.kind, RowKind::Match { .. })).unwrap().key.clone();
+    view.focus_and_select(Some(match_key));
+    match view.expand_focus(false, &folders, Some("alwaysExpand")) {
+        ExpandOutcome::Focused(movement) => assert_eq!(movement.key, file_key),
+        _ => assert!(false),
+    }
+    view.collapsed.insert(file_key.clone(), true);
+    view.focus_and_select(Some(file_key));
+    match view.expand_focus(false, &folders, Some("alwaysExpand")) {
+        ExpandOutcome::Focused(movement) => assert_eq!(movement.key, RowKey::Folder(PathBuf::from("/ws/one"))),
+        _ => assert!(false),
+    }
+}
+
+fn select_match_expands_ancestors() {
+    let folders = vec![PathBuf::from("/ws")];
+    let mut view = view_with(vec![file(0, "/ws/a.ts", &[0, 2]), file(0, "/ws/b.ts", &[1])]);
+    view.set_all_collapsed(true, &folders);
+    let movement = view.select_match(true, &folders, Some("alwaysExpand")).unwrap();
+    assert_eq!(movement.key, RowKey::Match(PathBuf::from("/ws/a.ts"), [0, 5, 0, 9]));
+    assert_eq!(movement.visible_index, Some(1));
+    assert!(movement.open.is_some());
+    assert_eq!(view.collapsed.get(&RowKey::File(PathBuf::from("/ws/a.ts"))), Some(&false));
+
+    let movement = view.select_match(true, &folders, Some("alwaysExpand")).unwrap();
+    assert_eq!(movement.key, RowKey::Match(PathBuf::from("/ws/a.ts"), [2, 5, 2, 9]));
+    assert_eq!(movement.visible_index, Some(2));
+    let movement = view.select_match(true, &folders, Some("alwaysExpand")).unwrap();
+    assert_eq!(movement.key, RowKey::Match(PathBuf::from("/ws/b.ts"), [1, 5, 1, 9]));
+    assert_eq!(movement.visible_index, Some(4));
+    assert_eq!(view.collapsed.get(&RowKey::File(PathBuf::from("/ws/b.ts"))), Some(&false));
+    let movement = view.select_match(true, &folders, Some("alwaysExpand")).unwrap();
+    assert_eq!(movement.key, RowKey::Match(PathBuf::from("/ws/a.ts"), [0, 5, 0, 9]));
+    let movement = view.select_match(false, &folders, Some("alwaysExpand")).unwrap();
+    assert_eq!(movement.key, RowKey::Match(PathBuf::from("/ws/b.ts"), [1, 5, 1, 9]));
+    view.focus_and_select(None);
+    let movement = view.select_match(false, &folders, Some("alwaysExpand")).unwrap();
+    assert_eq!(movement.key, RowKey::Match(PathBuf::from("/ws/b.ts"), [1, 5, 1, 9]));
+    assert!(view.select_match(true, &folders, Some("alwaysExpand")).is_some());
+
+    let mut empty = view_with(vec![file(0, "/ws/a.ts", &[])]);
+    assert!(empty.select_match(true, &folders, None).is_none());
+}
+
+fn selection_list_commands() {
+    let mut view = view_with(basic_files());
+    let rows = view.rows(&[], None);
+    let fa = rows[0].key.clone();
+    let ma0 = rows[1].key.clone();
+    let ma1 = rows[2].key.clone();
+
+    view.focus_and_select(Some(ma1.clone()));
+    view.select_all_rows(&[], None);
+    assert_eq!(view.selected, vec![ma0.clone(), ma1.clone()]);
+    view.select_all_rows(&[], None);
+    assert_eq!(view.selected, vec![fa.clone(), ma0.clone(), ma1.clone()]);
+    view.focus_and_select(Some(ma0.clone()));
+    view.select_all_rows(&[], None);
+    assert_eq!(view.selected, vec![ma0.clone(), ma1.clone()]);
+    view.focus_and_select(Some(fa.clone()));
+    view.select_all_rows(&[], None);
+    assert_eq!(view.selected, keys(&rows));
+    view.select_all_rows(&[], None);
+    assert_eq!(view.selected, keys(&rows));
+
+    view.focus_and_select(Some(ma1.clone()));
+    view.selected = keys(&rows);
+    let key = view.toggle_selection(&[], None).unwrap();
+    assert_eq!(key, ma1);
+    assert!(!view.selected.contains(&ma1));
+    assert!(view.selected.contains(&ma0));
+    view.focused = None;
+    assert_eq!(view.toggle_selection(&[], None), None);
+
+    view.focus_and_select(Some(fa.clone()));
+    view.collapsed.clear();
+    assert_eq!(view.select_and_preserve_focus(&[], Some("alwaysExpand")), None);
+    assert_eq!(view.collapsed.get(&fa), Some(&true));
+    assert_eq!(view.select_and_preserve_focus(&[], Some("alwaysExpand")), None);
+    assert_eq!(view.collapsed.get(&fa), Some(&false));
+    view.focus_and_select(Some(ma0.clone()));
+    let target = view.select_and_preserve_focus(&[], Some("alwaysExpand")).unwrap();
+    assert_eq!(target.path, PathBuf::from("/root/a.ts"));
+    assert!(target.preserve_focus && !target.pinned);
+    assert_eq!(view.selected, vec![ma0.clone()]);
+    assert_eq!(view.anchor, Some(ma0.clone()));
+
+    view.focus_and_select(Some(fa.clone()));
+    let next = view.extend_selection_focus(true, &[], Some("alwaysExpand")).unwrap();
+    assert_eq!(next, 1);
+    assert_eq!(view.selected, vec![fa.clone(), ma0.clone()]);
+    assert_eq!(view.focused, Some(ma0.clone()));
+    let next = view.extend_selection_focus(false, &[], Some("alwaysExpand")).unwrap();
+    assert_eq!(next, 0);
+    assert_eq!(view.selected, vec![fa.clone()]);
+    assert_eq!(view.focused, Some(fa.clone()));
+    view.focus_and_select(None);
+    let next = view.extend_selection_focus(true, &[], None).unwrap();
+    assert_eq!(next, 0);
+    assert_eq!(view.selected, vec![fa.clone()]);
+
+    view.focus_and_select(Some(rows[2].key.clone()));
+    let movement = view.focus_parent(&[], None).unwrap();
+    assert_eq!(movement.key, fa);
+    assert_eq!(movement.visible_index, Some(0));
+    assert!(movement.open.is_none());
+    view.focus_and_select(Some(fa.clone()));
+    assert!(view.focus_parent(&[], None).is_none());
+
+    view.focus_and_select(Some(fa.clone()));
+    view.collapsed.clear();
+    assert!(view.collapse_all_to_focus(&[], None));
+    assert_eq!(view.collapsed.get(&fa), Some(&true));
+    assert_eq!(view.selected, vec![fa.clone()]);
+    assert_eq!(view.anchor, Some(fa.clone()));
+
+    let mut view = view_with(basic_files());
+    assert_eq!(view.collapse_deepest_expanded_level(&[], None), 2);
+    assert_eq!(view.collapsed.get(&RowKey::File(PathBuf::from("/root/a.ts"))), Some(&true));
+    assert_eq!(view.collapsed.get(&RowKey::File(PathBuf::from("/root/b.ts"))), Some(&true));
+    assert_eq!(view.collapse_deepest_expanded_level(&[], Some("alwaysExpand")), 0);
+    view.set_all_collapsed(false, &[]);
+    assert_eq!(view.rows(&[], Some("alwaysExpand")).len(), 5);
+    view.set_all_collapsed(true, &[]);
+    assert_eq!(view.rows(&[], Some("alwaysExpand")).len(), 2);
+    assert!(view.has_expanded_rows(&[], None));
+    assert!(!view.has_expanded_rows(&[], Some("alwaysExpand")));
+}
+
+fn badges_actions_descriptions() {
+    let mut view = view_with(basic_files());
+    let rows = view.rows(&[], None);
+    let fa = rows[0].key.clone();
+    assert_eq!(view.badge_count(&rows[0]), Some(2));
+    assert_eq!(view.badge_count(&rows[1]), None);
+    assert_eq!(view.badge_count(&rows[3]), Some(1));
+    assert!(!view.show_row_actions(&rows[0].key));
+    view.hovered = Some(fa.clone());
+    assert!(view.show_row_actions(&rows[0].key));
+    assert_eq!(view.badge_count(&rows[0]), None);
+    view.hovered = None;
+    view.focus_and_select(Some(fa.clone()));
+    assert_eq!(view.badge_count(&rows[0]), None);
+    view.focus_and_select(None);
+    view.selected = vec![fa.clone()];
+    assert_eq!(view.badge_count(&rows[0]), None);
+    view.selected.clear();
+    assert_eq!(view.badge_count(&rows[3]), Some(1));
+    assert_eq!(view.row_actions(), vec![RowAction::Replace, RowAction::Dismiss]);
+    view.replace_active = false;
+    assert_eq!(view.row_actions(), vec![RowAction::Dismiss]);
+    assert_eq!(RowAction::Replace.icon(&RowKind::Folder { label: "a".into(), files: vec![], collapsed: false }), "replace-all");
+    assert_eq!(RowAction::Replace.icon(&RowKind::File { file: 0, collapsed: false }), "replace-all");
+    assert_eq!(RowAction::Replace.icon(&RowKind::Match { file: 0, index: 0 }), "replace");
+    assert_eq!(RowAction::Dismiss.icon(&RowKind::Match { file: 0, index: 0 }), "close");
+
+    let folders = vec![PathBuf::from("/ws/one"), PathBuf::from("/ws/two")];
+    let view = view_with(vec![file(0, "/ws/one/a.ts", &[0, 1]), file(1, "/ws/two/b.ts", &[2])]);
+    let rows = view.rows(&folders, None);
+    assert_eq!(view.badge_count(&rows[0]), Some(2));
+    assert_eq!(view.badge_count(&rows[1]), Some(2));
+    assert_eq!(view.badge_count(&rows[4]), Some(1));
+
+    let mut toggled = view_with(basic_files());
+    let rows = toggled.rows(&[], None);
+    assert_eq!(toggled.toggle_row(&rows[0].key, &[], Some("alwaysExpand")), Some(true));
+    assert_eq!(toggled.toggle_row(&rows[0].key, &[], Some("alwaysExpand")), Some(false));
+    assert_eq!(toggled.toggle_row(&rows[1].key, &[], None), None);
+
+    let view = SearchView::new();
+    let f = file(0, "/ws/src/lib/a.ts", &[]);
+    assert_eq!(view.file_description(&f, &[PathBuf::from("/ws")], None), Some("src/lib".to_string()));
+    let f = file(0, "/ws/a.ts", &[]);
+    assert_eq!(view.file_description(&f, &[PathBuf::from("/ws")], None), None);
+    let f = file(0, "/ws/one/src/a.ts", &[]);
+    assert_eq!(view.file_description(&f, &[PathBuf::from("/ws/one"), PathBuf::from("/ws/two")], None), Some("one \u{2022} src".to_string()));
+    let f = file(0, "/ws/one/a.ts", &[]);
+    assert_eq!(view.file_description(&f, &[PathBuf::from("/ws/one"), PathBuf::from("/ws/two")], None), Some("one".to_string()));
+    let f = file(7, "/home/me/proj/a.ts", &[]);
+    assert_eq!(view.file_description(&f, &[PathBuf::from("/ws")], Some("/home/me")), Some("~/proj".to_string()));
+    let f = file(0, "/workspace/a.ts", &[]);
+    assert_eq!(view.file_description(&f, &[], Some("/home/me")), Some("/workspace".to_string()));
+    assert_eq!(tildify(Path::new("/home/me/x"), Some("/home/me")), "~/x");
+    assert_eq!(tildify(Path::new("/home/me"), Some("/home/me")), "~");
+    assert_eq!(tildify(Path::new("/home/me/x"), None), "/home/me/x");
+    assert_eq!(tildify(Path::new("/home/me/x"), Some("")), "/home/me/x");
+}
+
+fn previews_and_truncation() {
+    let text = "export function compareFileNames(one: string, other: string): number {";
+    let start = text.find("one").unwrap();
+    let found = Match::new(vec![text.to_string()], r(0, start, 0, start + 3), r(4, start, 4, start + 3));
+    let mut view = view_with(vec![file_with(0, "/root/a.ts", vec![found])]);
+    let preview = view.match_preview(0, 0).unwrap();
+    assert_eq!(preview.before, "\u{2026}function compareFileNames(");
+    assert_eq!(preview.inside, "one");
+    assert_eq!(preview.after, keep_before_ellipsis(": string, other: string): number {"));
+    assert_eq!(preview.line_number, 5);
+    assert!(preview.replacement.is_none());
+    assert_eq!(preview.inserted(), None);
+    assert!(!preview.struck_through());
+    assert!(view.match_preview(0, 1).is_none());
+    assert!(view.match_preview(5, 0).is_none());
+
+    view.pattern = Some(pattern("one", false, true, false));
+    view.set_value(SearchField::Replace, "two");
+    let preview = view.match_preview(0, 0).unwrap();
+    assert_eq!(preview.replacement.as_deref(), Some("two"));
+    assert_eq!(preview.inserted(), Some("two"));
+    assert!(preview.struck_through());
+    view.preserve_case = true;
+    view.input_mut(SearchField::Replace).value.set_value("TWO".to_string());
+    let preview = view.match_preview(0, 0).unwrap();
+    assert_eq!(preview.replacement.as_deref(), Some("two"));
+    view.input_mut(SearchField::Replace).value.set_value(String::new());
+    let preview = view.match_preview(0, 0).unwrap();
+    assert!(preview.replacement.is_none());
+    assert!(!preview.struck_through());
+
+    let inside = "M".repeat(300);
+    let line = format!("{inside}tail");
+    let long = Match::new(vec![line], r(0, 0, 0, 300), r(0, 0, 0, 300));
+    let view = view_with(vec![file_with(0, "/f", vec![long])]);
+    let preview = view.match_preview(0, 0).unwrap();
+    assert_eq!(preview.before, "");
+    assert_eq!(preview.inside.chars().count(), 250);
+    assert_eq!(preview.after, "");
+
+    let tail = "a".repeat(300);
+    let line = format!("x{tail}");
+    let short = Match::new(vec![line], r(0, 0, 0, 1), r(0, 0, 0, 1));
+    let view = view_with(vec![file_with(0, "/f", vec![short])]);
+    let preview = view.match_preview(0, 0).unwrap();
+    assert_eq!(preview.inside, "x");
+    assert_eq!(preview.after.chars().count(), 249);
+    assert_eq!(preview.after, "a".repeat(249));
+
+    let full_before = "word ".repeat(10);
+    let line = format!("{full_before}needle");
+    let start = full_before.chars().count();
+    let cut = Match::new(vec![line], r(0, start, 0, start + 6), r(0, start, 0, start + 6));
+    let view = view_with(vec![file_with(0, "/f", vec![cut])]);
+    let preview = view.match_preview(0, 0).unwrap();
+    assert_eq!(preview.before, lcut(&full_before, 26, "\u{2026}"));
+    assert!(preview.before.starts_with('\u{2026}'));
+    assert_eq!(preview.inside, "needle");
+
+    assert_eq!(keep_before_ellipsis("a, b"), "a,\u{200B} \u{200B}b");
+    assert_eq!(keep_before_ellipsis("abc"), "abc");
+    assert_eq!(keep_before_ellipsis(""), "");
+}
+
+fn copy_and_pure_helpers() {
+    let mut view = view_with(basic_files());
+    let rows = view.rows(&[], None);
+    let (_, first) = view.row_match(&rows[1].key).unwrap();
+    assert_eq!(match_copy_text(&first, 0), "1,6: line 0 word");
+    assert_eq!(match_copy_text(&first, 2), "  1,6: line 0 word");
+    let (_, last_of_a) = view.row_match(&rows[0].key).unwrap();
+    assert_eq!(last_of_a.range, r(2, 5, 2, 9));
+    assert!(view.row_match(&RowKey::Folder(PathBuf::from("/root"))).is_none());
+    assert_eq!(view.row_targets(&rows[0].key), vec![(0, None)]);
+    assert_eq!(view.row_targets(&rows[1].key), vec![(0, Some(0))]);
+    assert_eq!(view.row_targets(&rows[2].key), vec![(0, Some(1))]);
+    assert_eq!(view.row_targets(&rows[4].key), vec![(1, Some(0))]);
+    assert_eq!(view.row_targets(&RowKey::Folder(PathBuf::from("/root"))), vec![(0, None), (1, None)]);
+
+    assert_eq!(view.file_copy_text(0, Some("/root")), "~/a.ts\n  1,6: line 0 word\n  3,6: line 2 word");
+    assert_eq!(view.row_copy_text(&rows[1].key, Some("/root")), "1,6: line 0 word");
+    assert_eq!(view.row_copy_text(&rows[0].key, Some("/root")), view.file_copy_text(0, Some("/root")));
+    assert_eq!(
+        view.row_copy_text(&RowKey::Folder(PathBuf::from("/root")), Some("/root")),
+        format!("{}\n\n{}", view.file_copy_text(0, Some("/root")), view.file_copy_text(1, Some("/root")))
+    );
+
+    let target = view.activation(&rows[0].key, true, false).unwrap();
+    assert_eq!(target.path, PathBuf::from("/root/a.ts"));
+    assert_eq!(target.range, [2, 5, 2, 9]);
+    assert!(!target.replace_preview && target.preserve_focus && !target.pinned);
+    view.set_value(SearchField::Replace, "x");
+    assert!(view.activation(&rows[0].key, true, false).unwrap().replace_preview);
+    view.replace_active = false;
+    assert!(!view.activation(&rows[0].key, true, false).unwrap().replace_preview);
+    assert!(view.activation(&RowKey::Folder(PathBuf::from("/root")), true, false).is_none());
+
+    assert_eq!(extract_search_file_pattern("a.test.ts"), "*.test.ts");
+    assert_eq!(extract_search_file_pattern("Makefile"), "Makefile");
+    assert_eq!(extract_search_file_pattern(".gitignore"), "*.gitignore");
+    assert_eq!(merge_search_pattern_if_not_exists("", "*.ts"), "*.ts");
+    assert_eq!(merge_search_pattern_if_not_exists("  ", "*.ts"), "*.ts");
+    assert_eq!(merge_search_pattern_if_not_exists("*.ts, *.js", "*.ts"), "*.ts, *.js");
+    assert_eq!(merge_search_pattern_if_not_exists("*.ts,*.js", "*.js"), "*.ts,*.js");
+    assert_eq!(merge_search_pattern_if_not_exists("*.ts, *.js", "*.css"), "*.ts, *.js, *.css");
+    assert_eq!(search_folder_index(&[PathBuf::from("/ws/a"), PathBuf::from("/ws/b")], Path::new("/ws/b/c.ts")), 1);
+    assert_eq!(search_folder_index(&[PathBuf::from("/ws/a"), PathBuf::from("/ws/b")], Path::new("/other/c.ts")), 2);
+    assert_eq!(page_size(220.0), 10);
+    assert_eq!(page_size(0.0), 1);
+    assert_eq!(page_size(22.0), 1);
+    assert_eq!(page_size(45.0), 2);
+}
+
+fn messages_and_search_lifecycle() {
+    let mut view = view_with(basic_files());
+    view.update_result_count_message();
+    assert_eq!(
+        view.message,
+        Some(vec![
+            MessagePart::Text("3 results in 2 files".to_string()),
+            MessagePart::Text(" - ".to_string()),
+            MessagePart::Link(MessageLink::OpenInEditor)
+        ])
+    );
+    view.use_excludes_and_ignore_files = false;
+    view.only_open_editors = true;
+    view.update_result_count_message();
+    assert_eq!(
+        view.message,
+        Some(vec![
+            MessagePart::Text("3 results in 2 files".to_string()),
+            MessagePart::Text(" - exclude settings and ignore files are disabled (".to_string()),
+            MessagePart::Link(MessageLink::EnableExcludes),
+            MessagePart::Text(")".to_string()),
+            MessagePart::Text(" - searching only in open files (".to_string()),
+            MessagePart::Link(MessageLink::DisableOpenEditors),
+            MessagePart::Text(")".to_string()),
+            MessagePart::Text(" - ".to_string()),
+            MessagePart::Link(MessageLink::OpenInEditor)
+        ])
+    );
+
+    let mut view = view_with(basic_files());
+    view.validation = Some("old".to_string());
+    view.warnings.push("old".to_string());
+    view.message = Some(vec![MessagePart::Text("old".to_string())]);
+    view.focus_and_select(Some(RowKey::File(PathBuf::from("/root/a.ts"))));
+    view.collapsed.insert(RowKey::File(PathBuf::from("/root/a.ts")), true);
+    view.begin_search(Some(pattern("needle", false, false, false)), SearchResult::default());
+    assert_eq!(view.state, SearchUiState::Searching);
+    assert_eq!(view.validation, None);
+    assert_eq!(view.focused, None);
+    assert!(view.selected.is_empty());
+    assert_eq!(view.anchor, None);
+    assert!(view.collapsed.is_empty());
+    assert!(view.warnings.is_empty());
+    assert!(view.result.is_empty());
+    assert_eq!(view.pattern.as_ref().unwrap().pattern, "needle");
+    assert_eq!(view.message, Some(vec![MessagePart::Text("0 results in 0 files".to_string())]));
+    view.search_slow();
+    assert_eq!(view.state, SearchUiState::SlowSearch);
+
+    let mut view = SearchView::new();
+    view.finish_search(true, false, &[], "src", "*.lock", true);
+    assert_eq!(view.state, SearchUiState::Idle);
+    assert_eq!(
+        view.message,
+        Some(vec![
+            MessagePart::Text("No results found in 'src' excluding '*.lock' - ".to_string()),
+            MessagePart::Link(MessageLink::SearchAgainInAllFiles)
+        ])
+    );
+    let mut view = SearchView::new();
+    view.finish_search(false, false, &[], "", "", true);
+    assert_eq!(
+        view.message,
+        Some(vec![
+            MessagePart::Text("Search was canceled before any results could be found - ".to_string()),
+            MessagePart::Link(MessageLink::SearchAgain)
+        ])
+    );
+    let mut view = SearchView::new();
+    view.finish_search(true, false, &[], "", "", false);
+    assert_eq!(
+        view.message,
+        Some(vec![
+            MessagePart::Text("You have not opened or specified a folder. Only open files are currently searched - ".to_string()),
+            MessagePart::Link(MessageLink::OpenFolder)
+        ])
+    );
+    let mut view = SearchView::new();
+    view.only_open_editors = true;
+    view.finish_search(true, false, &[], "", "", true);
+    let message = view.message.unwrap();
+    assert_eq!(
+        message[0],
+        MessagePart::Text("No results found in open editors. Review your configured exclusions and check your gitignore files - ".to_string())
+    );
+    assert_eq!(message[1], MessagePart::Link(MessageLink::OpenSettings));
+
+    let mut view = view_with(basic_files());
+    view.finish_search(true, true, &["Symbolic links in 'x' were not followed".to_string()], "", "", true);
+    assert!(view.warnings.iter().any(|warning| warning.contains("The result set only contains a subset")));
+    assert!(view.warnings.contains(&"Symbolic links in 'x' were not followed".to_string()));
+    assert!(view.message.is_some());
+    let mut canceled = view_with(basic_files());
+    canceled.finish_search(false, true, &["ignored".to_string()], "", "", true);
+    assert!(canceled.warnings.is_empty());
+
+    let mut view = view_with(basic_files());
+    view.state = SearchUiState::Searching;
+    view.search_failed("Search path not found: x".to_string());
+    assert_eq!(view.state, SearchUiState::Idle);
+    assert_eq!(view.validation.as_deref(), Some("Search path not found: x"));
+    assert!(view.result.is_empty());
+
+    let mut view = view_with(basic_files());
+    view.set_value(SearchField::Query, "q");
+    view.set_value(SearchField::Replace, "r");
+    view.set_value(SearchField::Include, "inc");
+    view.set_value(SearchField::Exclude, "exc");
+    view.state = SearchUiState::SlowSearch;
+    view.message = Some(vec![]);
+    view.warnings.push("w".to_string());
+    view.validation = Some("v".to_string());
+    view.focus_and_select(Some(RowKey::File(PathBuf::from("/root/a.ts"))));
+    view.clear_search_results(false);
+    assert!(view.result.is_empty());
+    assert_eq!(view.focused, None);
+    assert!(view.selected.is_empty());
+    assert_eq!(view.anchor, None);
+    assert_eq!(view.message, None);
+    assert!(view.warnings.is_empty());
+    assert_eq!(view.validation, None);
+    assert_eq!(view.state, SearchUiState::Idle);
+    assert_eq!(view.value(SearchField::Query), "q");
+    assert_eq!(view.value(SearchField::Replace), "r");
+    assert_eq!(view.value(SearchField::Include), "inc");
+    assert_eq!(view.value(SearchField::Exclude), "exc");
+    view.clear_search_results(true);
+    assert_eq!(view.value(SearchField::Query), "");
+    assert_eq!(view.value(SearchField::Replace), "");
+    assert_eq!(view.value(SearchField::Include), "inc");
+    assert_eq!(view.value(SearchField::Exclude), "exc");
+    view.clear_search_results(true);
+    assert_eq!(view.value(SearchField::Include), "");
+    assert_eq!(view.value(SearchField::Exclude), "");
+
+    let mut view = view_with(basic_files());
+    view.set_value(SearchField::Replace, "x");
+    assert_eq!(view.replace_all_confirmation(), Some("Replace 3 occurrences across 2 files with 'x'?".to_string()));
+    view.set_value(SearchField::Replace, "");
+    assert_eq!(view.replace_all_confirmation(), Some("Replace 3 occurrences across 2 files?".to_string()));
+    view.replace_active = false;
+    assert_eq!(view.replace_all_confirmation(), None);
+    view.replace_active = true;
+    view.finish_replace_all(3, 2, "x");
+    assert!(view.result.is_empty());
+    assert_eq!(view.message, Some(vec![MessagePart::Text("Replaced 3 occurrences across 2 files with 'x'.".to_string())]));
+}
+
+fn title_actions_states() {
+    let mut view = SearchView::new();
+    let actions = view.title_actions(false);
+    assert_eq!(actions[0], TitleAction { icon: "refresh", command: "search.action.refreshSearchResults", enabled: false });
+    assert_eq!(actions[1], TitleAction { icon: "clear-all", command: "search.action.clearSearchResults", enabled: false });
+    assert_eq!(actions[2], TitleAction { icon: "new-file", command: "search.action.openNewEditorFromView", enabled: true });
+    assert_eq!(actions[3], TitleAction { icon: "list-flat", command: "search.action.viewAsTree", enabled: false });
+    assert_eq!(actions[4], TitleAction { icon: "collapse-all", command: "search.action.collapseSearchResults", enabled: false });
+
+    view.set_value(SearchField::Query, "foo");
+    let actions = view.title_actions(false);
+    assert!(actions[0].enabled && actions[1].enabled);
+    let mut only_message = SearchView::new();
+    only_message.message = Some(vec![MessagePart::Text("m".to_string())]);
+    assert!(only_message.title_actions(false)[1].enabled);
+    let mut only_replace = SearchView::new();
+    only_replace.set_value(SearchField::Replace, "x");
+    assert!(only_replace.title_actions(false)[1].enabled);
+
+    let mut view = view_with(basic_files());
+    let actions = view.title_actions(false);
+    assert!(actions[3].enabled);
+    assert_eq!(actions[4], TitleAction { icon: "expand-all", command: "search.action.expandSearchResults", enabled: true });
+    let actions = view.title_actions(true);
+    assert_eq!(actions[4], TitleAction { icon: "collapse-all", command: "search.action.collapseSearchResults", enabled: true });
+    view.tree_view = true;
+    let actions = view.title_actions(true);
+    assert_eq!(actions[3], TitleAction { icon: "list-tree", command: "search.action.viewAsList", enabled: true });
+    view.set_value(SearchField::Query, "x");
+    view.state = SearchUiState::SlowSearch;
+    let actions = view.title_actions(true);
+    assert_eq!(actions[0], TitleAction { icon: "search-stop", command: "search.action.cancel", enabled: true });
+    view.state = SearchUiState::Searching;
+    let actions = view.title_actions(true);
+    assert_eq!(actions[0], TitleAction { icon: "refresh", command: "search.action.refreshSearchResults", enabled: true });
+
+    let view = view_with(basic_files());
+    assert!(view.has_expanded_rows(&[], None));
+    assert!(view.has_expanded_rows(&[], Some("alwaysExpand")));
+}
+
+pub fn run() {
+    defaults_and_configuration();
+    validation_delay_and_options();
+    replace_pattern_matches_and_substitution();
+    replace_preview_text_and_validation();
+    rows_flat_and_collapse();
+    rows_multi_root_and_tree_view();
+    focus_toggle_and_tab_cycle();
+    input_keys();
+    click_selection_and_row_clicks();
+    move_focus_expand_and_parent();
+    select_match_expands_ancestors();
+    selection_list_commands();
+    badges_actions_descriptions();
+    previews_and_truncation();
+    copy_and_pure_helpers();
+    messages_and_search_lifecycle();
+    title_actions_states();
+}

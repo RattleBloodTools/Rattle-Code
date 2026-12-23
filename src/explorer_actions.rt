@@ -1,0 +1,1780 @@
+//! Adapted from RSCode: native/crates/app/src/workbench/explorer_actions.rs
+//!
+//! Portable service/controller logic of the Explorer's file actions: new file and folder, rename, delete,
+//! copy/cut/paste, drag and drop, external import, folder-merge validation, incremental naming, prompts, click
+//! modifiers and the undo-friendly edit plans those actions run (`applyBulkEdit`). GPUI views, dialogs,
+//! notifications, drag images, context menus, clipboard transport and the extension-host file participants stay
+//! in the X11 workbench.
+//!
+//! Adaptations and limits:
+//! - GPUI's `Workbench`/`Window`/`Modifiers` are plain data here (`Modifiers`, `ListClickMode`, `DragOver`, ...).
+//!   The platform flag is passed in (`on_macos`) so both modifier rules can be tested.
+//! - Dialogs are data (`Prompt`): the English upstream nls defaults without the `&&` mnemonics. The caller asks
+//!   the user and passes the chosen `ConflictChoice` back to a planner.
+//! - Real disk operations run through `file_service::disk::Disk` and `file_service::operations::apply`, so an
+//!   applied plan is a `FileUndo` that `Applied::undo`/`redo` reverse. Trash needs a desktop trash service this
+//!   port does not have: `plan_delete(..., true)` fails with `TrashUnavailable` and the caller can retry
+//!   permanently, as the upstream delete loop does after its trash failure prompt.
+//! - Workspace folder reordering is pure (`reorder_roots`); writing the `.code-workspace` file, workspace
+//!   storage, editor dirty checks, native clipboard files, provider (`memfs:`) resources and notifications are
+//!   not migrated. `plan_import` reads the destination's names from the local disk.
+//! - Unsaved-editor warnings, pushing the undo element on the workbench stack, saving the "do not ask again"
+//!   setting and opening the result in an editor are left to the caller: `Applied::outcome()` and
+//!   `ActionOutcome` carry the label, selection and files to open.
+
+use std::path::{Path, PathBuf};
+
+use crate::file_actions::{self, Deleted, IncrementalNaming, Severity};
+use crate::file_service::disk::Disk;
+use crate::file_service::operations::{self, FileEdit, FileEditOptions, FileUndo};
+use crate::file_service::{self, FileError, Operation, Resource};
+use crate::json_value::Value;
+
+/// `MAX_UNDO_FILE_SIZE` of fileActions.ts: a deleted file larger than this is not kept for undo.
+pub const MAX_UNDO_FILE_SIZE: f64 = 5_000_000.;
+/// `explorer.enableUndo`'s source id (`UNDO_REDO_SOURCE` of explorerService.ts) for the caller's undo stack.
+pub const UNDO_SOURCE: u64 = 1;
+
+// ---------------------------------------------------------------------------------------------------------------
+// Errors and outcomes
+// ---------------------------------------------------------------------------------------------------------------
+
+/// What went wrong, in the shapes the Explorer renders differently.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum ExplorerErrorKind {
+    /// `validateFileName` refused the name, or the name is not a valid basename.
+    InvalidName,
+    /// The target already exists.
+    AlreadyExists,
+    /// The source is gone.
+    NotFound,
+    /// A folder was used where a file was expected.
+    IsDirectory,
+    /// A file was used where a folder was expected.
+    NotDirectory,
+    /// The provider refused the write (`NoPermissions`, a read-only file or locked write).
+    PermissionDenied,
+    /// A move/copy would overwrite a target the caller did not allow.
+    MoveConflict,
+    /// A pasted item is an ancestor of the destination, or the target is inside the source.
+    SourceIsAncestor,
+    /// There is no folder to act in.
+    InvalidDestination,
+    /// The desktop trash is unavailable in this port.
+    TrashUnavailable,
+    /// The caller answered a prompt with an option that prompt does not offer (for example Merge on a copy).
+    InvalidConflict,
+    /// Anything else, including filesystem I/O errors.
+    Other,
+}
+
+impl ExplorerErrorKind {
+    /// Whether retrying the same action can help (the upstream notifications offer Retry on file failures).
+    pub fn retryable(self) -> bool {
+        matches!(self, ExplorerErrorKind::Other | ExplorerErrorKind::PermissionDenied)
+    }
+
+    /// Short stable id for logs and the X11 status line.
+    pub fn id(self) -> &'static str {
+        match self {
+            ExplorerErrorKind::InvalidName => "invalid-name",
+            ExplorerErrorKind::AlreadyExists => "already-exists",
+            ExplorerErrorKind::NotFound => "not-found",
+            ExplorerErrorKind::IsDirectory => "is-directory",
+            ExplorerErrorKind::NotDirectory => "not-directory",
+            ExplorerErrorKind::PermissionDenied => "permission-denied",
+            ExplorerErrorKind::MoveConflict => "move-conflict",
+            ExplorerErrorKind::SourceIsAncestor => "source-is-ancestor",
+            ExplorerErrorKind::InvalidDestination => "invalid-destination",
+            ExplorerErrorKind::TrashUnavailable => "trash-unavailable",
+            ExplorerErrorKind::InvalidConflict => "invalid-conflict",
+            ExplorerErrorKind::Other => "other",
+        }
+    }
+}
+
+/// A failed Explorer action: the upstream `FileOperationError`/`FileSystemError` name narrowed to a kind, the
+/// message the notification or inline box shows, and the path the action was about when known.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ExplorerError {
+    pub kind: ExplorerErrorKind,
+    pub message: String,
+    pub path: Option<PathBuf>,
+}
+
+impl ExplorerError {
+    pub fn new(kind: ExplorerErrorKind, message: impl Into<String>, path: Option<PathBuf>) -> Self {
+        ExplorerError { kind, message: message.into(), path }
+    }
+
+    pub fn retryable(&self) -> bool {
+        self.kind.retryable()
+    }
+
+    /// `FileOperationError`/provider errors keep their upstream message; the `Operation` (or `FileSystemError`
+    /// code) selects the kind.
+    pub fn from_file_error(error: FileError, path: Option<PathBuf>) -> Self {
+        let kind = match error.operation {
+            Some(Operation::FileNotFound) => ExplorerErrorKind::NotFound,
+            Some(Operation::FileIsDirectory) => ExplorerErrorKind::IsDirectory,
+            Some(Operation::FileNotDirectory) => ExplorerErrorKind::NotDirectory,
+            Some(Operation::MoveConflict) => ExplorerErrorKind::MoveConflict,
+            Some(Operation::FileWriteLocked) | Some(Operation::PermissionDenied) => ExplorerErrorKind::PermissionDenied,
+            Some(Operation::FileTooLarge) | Some(Operation::InvalidPath) | Some(Operation::Other) => ExplorerErrorKind::Other,
+            None => {
+                let code = file_service::provider_code(&error);
+                if code == file_service::FILE_EXISTS {
+                    ExplorerErrorKind::AlreadyExists
+                } else if code == file_service::FILE_NOT_FOUND {
+                    ExplorerErrorKind::NotFound
+                } else if code == file_service::FILE_IS_A_DIRECTORY {
+                    ExplorerErrorKind::IsDirectory
+                } else if code == file_service::FILE_NOT_A_DIRECTORY {
+                    ExplorerErrorKind::NotDirectory
+                } else if code == file_service::NO_PERMISSIONS {
+                    ExplorerErrorKind::PermissionDenied
+                } else {
+                    ExplorerErrorKind::Other
+                }
+            }
+        };
+        ExplorerError { kind, message: error.message, path }
+    }
+
+    /// A filesystem error from a path check (reading a folder, `symlink_metadata`, ...).
+    pub fn from_io(error: std::io::Error, path: &Path, action: &str) -> Self {
+        let io_kind = error.kind();
+        let kind = if io_kind == std::io::ErrorKind::NotFound {
+            ExplorerErrorKind::NotFound
+        } else if io_kind == std::io::ErrorKind::AlreadyExists {
+            ExplorerErrorKind::AlreadyExists
+        } else if io_kind == std::io::ErrorKind::PermissionDenied {
+            ExplorerErrorKind::PermissionDenied
+        } else if io_kind == std::io::ErrorKind::IsADirectory {
+            ExplorerErrorKind::IsDirectory
+        } else if io_kind == std::io::ErrorKind::NotADirectory {
+            ExplorerErrorKind::NotDirectory
+        } else {
+            ExplorerErrorKind::Other
+        };
+        ExplorerError {
+            kind,
+            message: format!("Unable to {action} '{}' ({error})", path.display()),
+            path: Some(path.to_path_buf()),
+        }
+    }
+
+    /// The upstream message for a trash attempt without a trash provider.
+    pub fn trash_unavailable() -> Self {
+        ExplorerError::new(
+            ExplorerErrorKind::TrashUnavailable,
+            "Failed to delete using the Trash. Do you want to permanently delete instead?",
+            None,
+        )
+    }
+
+    /// The upstream fileIsAncestor error of paste.
+    pub fn source_is_ancestor(source: &Path) -> Self {
+        ExplorerError::new(
+            ExplorerErrorKind::SourceIsAncestor,
+            "File to paste is an ancestor of the destination folder",
+            Some(source.to_path_buf()),
+        )
+    }
+}
+
+impl std::fmt::Display for ExplorerError {
+    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        write!(f, "{}", self.message)
+    }
+}
+
+/// What the X11 Explorer should do with an outcome: report it, show a prompt, or nothing changed.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum OutcomeKind {
+    Done,
+    Ignored,
+    Failed,
+    Cancelled,
+    Prompt,
+}
+
+/// A renderable result of an Explorer action or planner. The upstream side effects (notifications, selection,
+/// opening an editor, showing a dialog) become fields instead.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ActionOutcome {
+    pub kind: OutcomeKind,
+    /// The undo label of the edit, or the headline of the failure/prompt.
+    pub label: String,
+    /// The notification/validation text, when the outcome came from an error or a prompt.
+    pub message: Option<String>,
+    /// The row to select after the action.
+    pub select: Option<PathBuf>,
+    /// Files to open after the action (`open_explorer_file(..., true)` upstream).
+    pub open: Vec<PathBuf>,
+    /// Whether the change joined the Explorer's undo stack.
+    pub undoable: bool,
+    pub errors: Vec<ExplorerError>,
+    pub prompt: Option<Prompt>,
+}
+
+impl ActionOutcome {
+    pub fn done(label: &str) -> Self {
+        ActionOutcome {
+            kind: OutcomeKind::Done,
+            label: label.to_string(),
+            message: None,
+            select: None,
+            open: Vec::new(),
+            undoable: true,
+            errors: Vec::new(),
+            prompt: None,
+        }
+    }
+
+    /// Nothing to do: no selection, no path, or a plan the user cancelled.
+    pub fn ignored() -> Self {
+        ActionOutcome {
+            kind: OutcomeKind::Ignored,
+            label: String::new(),
+            message: None,
+            select: None,
+            open: Vec::new(),
+            undoable: false,
+            errors: Vec::new(),
+            prompt: None,
+        }
+    }
+
+    pub fn cancelled() -> Self {
+        let mut outcome = ActionOutcome::ignored();
+        outcome.kind = OutcomeKind::Cancelled;
+        outcome
+    }
+
+    /// `notify_error`: the message the notification shows, with the structured error beside it.
+    pub fn failed(error: ExplorerError) -> Self {
+        ActionOutcome {
+            kind: OutcomeKind::Failed,
+            label: error.message.clone(),
+            message: Some(error.message.clone()),
+            select: None,
+            open: Vec::new(),
+            undoable: false,
+            errors: vec![error],
+            prompt: None,
+        }
+    }
+
+    pub fn asking(prompt: Prompt) -> Self {
+        let label = prompt.message.clone();
+        let mut outcome = ActionOutcome::ignored();
+        outcome.kind = OutcomeKind::Prompt;
+        outcome.label = label;
+        outcome.message = Some(prompt.message.clone());
+        outcome.prompt = Some(prompt);
+        outcome
+    }
+
+    pub fn with_select(mut self, path: &Path) -> Self {
+        self.select = Some(path.to_path_buf());
+        self
+    }
+
+    pub fn with_open(mut self, path: &Path) -> Self {
+        self.open.push(path.to_path_buf());
+        self
+    }
+
+    pub fn is_done(&self) -> bool {
+        self.kind == OutcomeKind::Done
+    }
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// Small path helpers (file_name/resource of explorer_actions.rs)
+// ---------------------------------------------------------------------------------------------------------------
+
+/// `file_name` of explorer_actions.rs: the last path component, or `""`.
+pub fn file_name(path: &Path) -> String {
+    path.file_name().map(|name| name.to_string_lossy().into_owned()).unwrap_or_default()
+}
+
+/// `resource`: a local path as a `file` resource.
+pub fn resource(path: &Path) -> Resource {
+    Resource::file(path.to_string_lossy())
+}
+
+/// The local path of a `file` resource (`disk::fs_path` without the UNC rewrite of this port).
+pub fn path_of_resource(resource: &Resource) -> PathBuf {
+    PathBuf::from(&resource.path)
+}
+
+/// `resources.distinctParents`: drop duplicates and every item that is inside another one in the list; the
+/// order of the first occurrences stays. Used by delete, paste and drag (upstream filters with `startsWith`).
+pub fn distinct_parents(paths: &[PathBuf]) -> Vec<PathBuf> {
+    let mut distinct: Vec<PathBuf> = Vec::new();
+    for (index, path) in paths.iter().enumerate() {
+        if distinct.contains(path) {
+            continue;
+        }
+        let nested = paths
+            .iter()
+            .enumerate()
+            .any(|(other_index, other)| other_index != index && other != path && path.starts_with(other));
+        if !nested {
+            distinct.push(path.clone());
+        }
+    }
+    distinct
+}
+
+/// `FileTree::child_names`: the names of a folder on the local disk, sorted for deterministic validation.
+pub fn child_names(folder: &Path) -> Vec<String> {
+    let mut names: Vec<String> = std::fs::read_dir(folder)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .map(|entry| entry.file_name().to_string_lossy().into_owned())
+        .collect();
+    names.sort();
+    names
+}
+
+/// `validateFileName` of the editor's value against the folder's current children. `editing` is the renamed
+/// item's current name (none for a new item).
+pub fn validate_item_name(parent: &Path, editing: Option<&str>, name: &str) -> Option<(String, Severity)> {
+    file_actions::validate_file_name(&child_names(parent), editing, name)
+}
+
+/// Whether `name` collides with a child other than the item being edited, ignoring case as `validateFileName` does.
+fn duplicate_child(children: &[String], editing: Option<&str>, name: &str) -> bool {
+    let name = name.to_lowercase();
+    let edited = editing.map(|current| current.to_lowercase());
+    children.iter().any(|child| {
+        let child = child.to_lowercase();
+        child == name && Some(child.clone()) != edited
+    })
+}
+
+/// Where an Explorer item puts new or pasted children: the folder itself, else its parent. The disk version of
+/// `FileTree::folder_for` (a root is a folder on disk).
+pub fn local_folder_for(path: &Path) -> PathBuf {
+    if path.is_dir() {
+        path.to_path_buf()
+    } else {
+        path.parent().map(|parent| parent.to_path_buf()).unwrap_or_else(|| path.to_path_buf())
+    }
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// Settings-derived controller state
+// ---------------------------------------------------------------------------------------------------------------
+
+/// The `explorer.incrementalNaming` setting as the planner wants it: `disabled` is `None`, `smart` is
+/// `IncrementalNaming::Smart`, and the default (including an unknown value) is `Simple` (upstream
+/// `incremental_naming`).
+pub fn incremental_naming(setting: Option<&str>) -> Option<IncrementalNaming> {
+    match setting {
+        Some("smart") => Some(IncrementalNaming::Smart),
+        Some("disabled") => None,
+        _ => Some(IncrementalNaming::Simple),
+    }
+}
+
+/// `findValidPasteFileTarget`: `name` in `folder`, incremented by `incrementFileName` until `exists` says no.
+pub fn valid_paste_target(
+    folder: &Path,
+    name: &str,
+    is_dir: bool,
+    naming: IncrementalNaming,
+    exists: impl Fn(&Path) -> bool,
+) -> PathBuf {
+    let mut name = name.to_string();
+    while exists(&folder.join(&name)) {
+        name = file_actions::increment_file_name(&name, is_dir, naming);
+    }
+    folder.join(name)
+}
+
+/// `workbench.tree.indent` per level: clamped to 0..40 as abstractTree.ts `updateOptions` does; 8 when the
+/// value is not a number.
+pub fn tree_indent(value: &Value) -> f32 {
+    value.as_f64().map_or(8., |indent| indent.clamp(0., 40.)) as f32
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// Multi-select click modifiers (listWidget.ts, listService.ts MultipleSelectionController)
+// ---------------------------------------------------------------------------------------------------------------
+
+/// The modifier keys of a click, as GPUI's `Modifiers` exposes them to the Explorer.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct Modifiers {
+    pub control: bool,
+    pub shift: bool,
+    pub alt: bool,
+    /// Cmd on macOS, the Super/Windows key elsewhere (GPUI's `platform`).
+    pub platform: bool,
+}
+
+impl Modifiers {
+    pub fn none() -> Self {
+        Modifiers { control: false, shift: false, alt: false, platform: false }
+    }
+    pub fn control() -> Self {
+        Modifiers { control: true, shift: false, alt: false, platform: false }
+    }
+    pub fn shift() -> Self {
+        Modifiers { control: false, shift: true, alt: false, platform: false }
+    }
+    pub fn alt() -> Self {
+        Modifiers { control: false, shift: false, alt: true, platform: false }
+    }
+    /// The command key of the platform modifier set this module models.
+    pub fn command() -> Self {
+        Modifiers { control: false, shift: false, alt: false, platform: true }
+    }
+}
+
+/// Whether this port was built for macOS; the testable functions below take `on_macos` explicitly.
+pub fn host_is_macos() -> bool {
+    std::env::consts::OS == "macos"
+}
+
+/// `list_multi_select` of explorer_actions.rs / `isSelectionSingleChangeEvent`: Cmd on macOS, Ctrl elsewhere.
+pub fn list_multi_select(modifiers: Modifiers, on_macos: bool) -> bool {
+    if on_macos {
+        modifiers.platform
+    } else {
+        modifiers.control
+    }
+}
+
+/// The modifier `list_multi_select` answers to, held alone.
+pub fn list_multi_select_key(on_macos: bool) -> Modifiers {
+    if on_macos {
+        Modifiers::command()
+    } else {
+        Modifiers::control()
+    }
+}
+
+/// How clicks act on list rows (`ListClickMode` of explorer_actions.rs, from the three list settings).
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct ListClickMode {
+    pub alt_multi_select: bool,
+    pub open_on_double_click: bool,
+    pub expand_on_double_click: bool,
+}
+
+impl ListClickMode {
+    /// From the raw values of `workbench.list.multiSelectModifier`, `workbench.list.openMode` and
+    /// `workbench.tree.expandMode`.
+    pub fn from_settings(alt_multi_select: Option<&str>, open_mode: Option<&str>, expand_mode: Option<&str>) -> Self {
+        ListClickMode {
+            alt_multi_select: alt_multi_select == Some("alt"),
+            open_on_double_click: open_mode == Some("doubleClick"),
+            expand_on_double_click: expand_mode == Some("doubleClick"),
+        }
+    }
+
+    /// `MultipleSelectionController.isSelectionSingleChangeEvent`: Alt when `multiSelectModifier` is `alt`,
+    /// the platform's multi-select key otherwise.
+    pub fn multi_select(&self, modifiers: Modifiers, on_macos: bool) -> bool {
+        if self.alt_multi_select {
+            modifiers.alt
+        } else {
+            list_multi_select(modifiers, on_macos)
+        }
+    }
+
+    /// The `(toggle, range)` arguments `FileTree::click_select` takes for a click with these modifiers.
+    pub fn click(&self, modifiers: Modifiers, on_macos: bool) -> ClickSelection {
+        ClickSelection { toggle: self.multi_select(modifiers, on_macos), range: modifiers.shift }
+    }
+
+    /// Whether a click of `click_count` presses (1) opens a file (single-click open, or a double click).
+    pub fn opens(&self, click_count: usize) -> bool {
+        !self.open_on_double_click || click_count >= 2
+    }
+
+    /// Whether a click of `click_count` presses expands a folder.
+    pub fn expands(&self, click_count: usize) -> bool {
+        !self.expand_on_double_click || click_count >= 2
+    }
+}
+
+/// `click_select(path, toggle, range)`: `toggle` adds or removes the row (multi-select modifier), `range`
+/// selects the visible rows from the anchor.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ClickSelection {
+    pub toggle: bool,
+    pub range: bool,
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// Drag and drop validation (explorerViewer.ts FileDragAndDrop, explorer_actions.rs explorer_drag/drag_over)
+// ---------------------------------------------------------------------------------------------------------------
+
+/// The root under the pointer and whether the drop goes after it (`ListViewTargetSector` CENTER_BOTTOM or
+/// BOTTOM); no target means the end.
+#[derive(Clone, Debug, PartialEq)]
+pub struct RootDrop {
+    pub target: Option<PathBuf>,
+    pub after: bool,
+}
+
+/// What a drag over the tree would do, before a drop (`ExplorerState.root_drop`/`drop_target`).
+#[derive(Clone, Debug, PartialEq)]
+pub struct DragOver {
+    pub root_drop: Option<RootDrop>,
+    pub drop_target: Option<PathBuf>,
+    /// The drag's Alt state: a copy rather than a move.
+    pub copy: bool,
+}
+
+/// `last_root`: where a drop below the rows goes (`explorerService.roots`' last).
+pub fn last_root(roots: &[PathBuf]) -> Option<PathBuf> {
+    roots.last().cloned()
+}
+
+fn is_root(path: &Path, roots: &[PathBuf]) -> bool {
+    roots.iter().any(|root| root.as_path() == path)
+}
+
+/// `FileTree::is_root`, exposed for callers that keep the same comparison.
+pub fn root_of(path: &Path, roots: &[PathBuf]) -> bool {
+    is_root(path, roots)
+}
+
+/// `explorer_drag`: the items a drag on `path` carries, or `None` when drags are disabled or a non-shown root
+/// is dragged. The selection is used when it holds `path`; `selection_context` is `FileTree::context(true, false)`
+/// for that selection, else just `path`.
+pub fn dragged_items(
+    path: &Path,
+    selected: &[PathBuf],
+    selection_context: &[PathBuf],
+    roots: &[PathBuf],
+    shows_roots: bool,
+    enabled: bool,
+) -> Option<Vec<PathBuf>> {
+    if !enabled || (!shows_roots && is_root(path, roots)) {
+        return None;
+    }
+    if selected.iter().any(|item| item == path) {
+        Some(selection_context.to_vec())
+    } else {
+        Some(vec![path.to_path_buf()])
+    }
+}
+
+/// `explorer_drag_over` (`handleDragOver`): the folder a drag would drop into, or the root reorder it would do.
+/// `folder_for` is `FileTree::folder_for`: the folder itself, else its parent. Roots alone reorder; any other
+/// selection moves into `folder_for(over)`, the last root below the rows, and is rejected when that would be
+/// onto itself, into its own folder (move only) or below itself. Alt (`copy`) allows a copy into the same
+/// folder and skips the parent-is-target rejection. A rejected drag has no target.
+pub fn drag_over(
+    over: Option<&Path>,
+    after: bool,
+    items: &[PathBuf],
+    roots: &[PathBuf],
+    folder_for: impl Fn(&Path) -> PathBuf,
+    copy: bool,
+) -> DragOver {
+    let root_drop = RootDrop { target: over.filter(|path| is_root(path, roots)).map(|path| path.to_path_buf()), after };
+    if items.iter().all(|path| is_root(path, roots)) {
+        let accepted = over.is_none() || root_drop.target.is_some();
+        return DragOver { root_drop: if accepted { Some(root_drop) } else { None }, drop_target: None, copy: false };
+    }
+    let target = match over {
+        Some(path) => folder_for(path),
+        None if !copy && items.iter().all(|source| source.parent().is_some_and(|parent| is_root(parent, roots))) => {
+            return DragOver { root_drop: None, drop_target: None, copy };
+        }
+        None => match last_root(roots) {
+            Some(root) => root,
+            None => return DragOver { root_drop: None, drop_target: None, copy },
+        },
+    };
+    let rejected = items.iter().filter(|source| !is_root(source, roots)).any(|source| {
+        source.as_path() == target.as_path() || (!copy && source.parent() == Some(target.as_path())) || target.starts_with(source)
+    });
+    DragOver { root_drop: if rejected { None } else { Some(root_drop) }, drop_target: if rejected { None } else { Some(target) }, copy }
+}
+
+/// `explorer_external_drag_over`: files dragged in from another application are always a copy; the target is
+/// `folder_for(over)`, else the last root, and nothing when drag and drop is disabled.
+pub fn external_drag_over(over: Option<&Path>, enabled: bool, roots: &[PathBuf], folder_for: impl Fn(&Path) -> PathBuf) -> Option<PathBuf> {
+    if !enabled {
+        return None;
+    }
+    match over {
+        Some(path) => Some(folder_for(path)),
+        None => last_root(roots),
+    }
+}
+
+/// How a dropped list is partitioned: workspace roots reorder, everything else transfers (`explorer_drop`).
+#[derive(Clone, Debug, PartialEq)]
+pub struct DropPartition {
+    pub roots: Vec<PathBuf>,
+    pub sources: Vec<PathBuf>,
+}
+
+pub fn partition_drop(items: &[PathBuf], roots: &[PathBuf]) -> DropPartition {
+    let distinct = distinct_parents(items);
+    let mut kept_roots = Vec::new();
+    let mut sources = Vec::new();
+    for item in distinct {
+        if is_root(&item, roots) {
+            kept_roots.push(item);
+        } else {
+            sources.push(item);
+        }
+    }
+    DropPartition { roots: kept_roots, sources }
+}
+
+/// `doHandleRootDrop`: the roots moved before or after the target root, or to the end; every folder keeps its
+/// workspace name. The caller writes the result with `workspace::updated_folders` (not part of this module).
+pub fn reorder_roots(folders: &[(PathBuf, String)], roots: &[PathBuf], root_drop: &RootDrop) -> Vec<(PathBuf, String)> {
+    let mut target_index: Option<usize> = None;
+    let mut source_indices: Vec<usize> = Vec::new();
+    let mut kept: Vec<(PathBuf, String)> = Vec::new();
+    let mut moved: Vec<(PathBuf, String)> = Vec::new();
+    for (index, folder) in folders.iter().enumerate() {
+        if root_drop.target.as_deref() == Some(folder.0.as_path()) {
+            target_index = Some(index);
+        }
+        if roots.iter().any(|root| root == &folder.0) {
+            source_indices.push(index);
+            moved.push(folder.clone());
+        } else {
+            kept.push(folder.clone());
+        }
+    }
+    let mut at = match target_index {
+        Some(index) => index + if root_drop.after { 1 } else { 0 },
+        None => kept.len(),
+    };
+    if target_index.is_some() {
+        for source_index in source_indices {
+            if source_index < at {
+                at -= 1;
+            }
+        }
+    }
+    let at = at.min(kept.len());
+    let mut reordered: Vec<(PathBuf, String)> = Vec::new();
+    reordered.extend(kept.iter().take(at).cloned());
+    reordered.extend(moved);
+    reordered.extend(kept.iter().skip(at).cloned());
+    reordered
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// Folder merge validation and merge edits (fileImportExport.ts isMergeableFolder/canMergeFolders/getMergeFileEdits)
+// ---------------------------------------------------------------------------------------------------------------
+
+/// `isMergeableFolder`: only a real folder merges; a symbolic link moves, copies or is replaced as is.
+pub fn is_mergeable_folder(path: &Path) -> bool {
+    match std::fs::symlink_metadata(path) {
+        Ok(metadata) => metadata.is_dir(),
+        Err(_) => false,
+    }
+}
+
+/// `canMergeFolders`: both sides are real folders.
+pub fn can_merge_folders(source: &Path, target: &Path) -> bool {
+    is_mergeable_folder(source) && is_mergeable_folder(target)
+}
+
+/// `getMergeFileEdits`: `sources` move or copy into `target`; a folder that exists there merges recursively, a
+/// file replaces. A move deletes each merged source folder after its contents, not recursively, so it goes only
+/// once emptied.
+pub fn merge_file_edits(sources: &[PathBuf], target: &Path, copy: bool) -> Vec<FileEdit> {
+    let mut edits = Vec::new();
+    for source in sources {
+        collect_merge_file_edits(source, target, copy, &mut edits);
+    }
+    edits
+}
+
+fn collect_merge_file_edits(source: &Path, target: &Path, copy: bool, edits: &mut Vec<FileEdit>) {
+    let new = target.join(file_name(source));
+    if !can_merge_folders(source, &new) {
+        let options = FileEditOptions { overwrite: Some(true), copy: Some(copy), ..FileEditOptions::default() };
+        edits.push(if copy {
+            FileEdit::Copy { old: resource(source), new: resource(&new), options }
+        } else {
+            FileEdit::Rename { old: resource(source), new: resource(&new), options }
+        });
+        return;
+    }
+    for child in std::fs::read_dir(source).into_iter().flatten().flatten() {
+        collect_merge_file_edits(&child.path(), &new, copy, edits);
+    }
+    if !copy {
+        edits.push(FileEdit::Delete {
+            old: resource(source),
+            options: FileEditOptions { folder: Some(true), skip_trash_bin: Some(true), ..FileEditOptions::default() },
+            undoes_create: false,
+        });
+    }
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// Prompts and their texts (the upstream dialogs become data)
+// ---------------------------------------------------------------------------------------------------------------
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum PromptLevel {
+    Info,
+    Warning,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum PromptKind {
+    Delete,
+    TrashFailed,
+    Overwrite,
+    MergeOrReplace,
+    MoveDrop,
+    RootReorder,
+    ImportFolder,
+}
+
+/// A dialog the X11 Explorer can render: message, optional detail, ordered buttons and whether the upstream
+/// dialog offered "Do not ask me again" (the setting key to write when it is checked).
+#[derive(Clone, Debug, PartialEq)]
+pub struct Prompt {
+    pub kind: PromptKind,
+    pub level: PromptLevel,
+    pub message: String,
+    pub detail: Option<String>,
+    /// First button: Delete/Move to Trash/Replace/Merge/Move/Delete Permanently.
+    pub primary: String,
+    /// Second affirmative button, for Merge-or-Replace's Replace.
+    pub secondary: Option<String>,
+    pub cancel: String,
+    pub stop_asking: Option<String>,
+}
+
+/// The buttons of a `Prompt` in display order: primary, secondary, cancel.
+impl Prompt {
+    pub fn buttons(&self) -> Vec<String> {
+        let mut buttons = vec![self.primary.clone()];
+        if let Some(secondary) = &self.secondary {
+            buttons.push(secondary.clone());
+        }
+        buttons.push(self.cancel.clone());
+        buttons
+    }
+
+    pub fn outcome(&self) -> ActionOutcome {
+        ActionOutcome::asking(self.clone())
+    }
+}
+
+/// The upstream `confirm_merge_or_replace` mapping: Merge, Replace, Cancel; a dismissed dialog (or an index
+/// beyond them) cancels. Dialogs skipped in tests answer the first button, `Some(0)`.
+pub fn merge_or_replace_choice(button: Option<usize>) -> ConflictChoice {
+    match button {
+        Some(0) => ConflictChoice::Merge,
+        Some(1) => ConflictChoice::Replace,
+        _ => ConflictChoice::Cancel,
+    }
+}
+
+/// `overwrite_message` of explorer_actions.rs / `getFileOverwriteConfirm` of fileImportExport.ts.
+pub fn overwrite_message(name: &str) -> String {
+    format!("A file or folder with the name '{name}' already exists in the destination folder. Do you want to replace it?")
+}
+
+/// The single-name replace dialog. `irreversible` adds the detail the move, drop and import prompts pass;
+/// paste does not.
+pub fn overwrite_prompt(name: &str, irreversible: bool) -> Prompt {
+    Prompt {
+        kind: PromptKind::Overwrite,
+        level: PromptLevel::Warning,
+        message: overwrite_message(name),
+        detail: if irreversible { Some("This action is irreversible!".to_string()) } else { None },
+        primary: "Replace".to_string(),
+        secondary: None,
+        cancel: "Cancel".to_string(),
+        stop_asking: None,
+    }
+}
+
+/// `confirmManyOverwrites` with the irreversible detail (a move onto several existing names).
+pub fn many_overwrites_prompt(names: &[String]) -> Prompt {
+    let detail = format!("{}\n{}", file_actions::file_names_message(names), "This action is irreversible!");
+    Prompt {
+        kind: PromptKind::Overwrite,
+        level: PromptLevel::Warning,
+        message: format!(
+            "The following {} files and/or folders already exist in the destination folder. Do you want to replace them?",
+            names.len()
+        ),
+        detail: Some(detail),
+        primary: "Replace".to_string(),
+        secondary: None,
+        cancel: "Cancel".to_string(),
+        stop_asking: None,
+    }
+}
+
+/// `confirmMergeOrReplace`: existing destination folders merge or are replaced.
+pub fn merge_or_replace_prompt(names: &[String]) -> Prompt {
+    let mut detail: Vec<String> = Vec::new();
+    if names.len() > 1 {
+        detail.push(file_actions::file_names_message(names));
+    }
+    detail.push("Merging combines the contents of the folders and replaces files with the same name.".to_string());
+    detail.push("This action is irreversible!".to_string());
+    let message = match names {
+        [name] => format!("A folder with the name '{name}' already exists in the destination folder. Do you want to merge or replace it?"),
+        _ => format!(
+            "The following {} files and/or folders already exist in the destination folder. Do you want to merge or replace them?",
+            names.len()
+        ),
+    };
+    Prompt {
+        kind: PromptKind::MergeOrReplace,
+        level: PromptLevel::Warning,
+        message,
+        detail: Some(detail.join("\n")),
+        primary: "Merge".to_string(),
+        secondary: Some("Replace".to_string()),
+        cancel: "Cancel".to_string(),
+        stop_asking: None,
+    }
+}
+
+/// `getMoveToTrashMessage`/`getDeleteMessage` via file_actions::delete_confirmation, for the distinct items.
+pub fn delete_prompt(paths: &[PathBuf], use_trash: bool) -> Option<Prompt> {
+    let items = distinct_parents(paths);
+    if items.is_empty() {
+        return None;
+    }
+    let deleted: Vec<Deleted> = items.iter().map(|path| Deleted { name: file_name(path), is_dir: path.is_dir() }).collect();
+    let (message, detail) = file_actions::delete_confirmation(&deleted, use_trash);
+    Some(Prompt {
+        kind: PromptKind::Delete,
+        level: if use_trash { PromptLevel::Info } else { PromptLevel::Warning },
+        message,
+        detail: if detail.is_empty() { None } else { Some(detail) },
+        primary: if use_trash { "Move to Trash" } else { "Delete" }.to_string(),
+        secondary: None,
+        cancel: "Cancel".to_string(),
+        stop_asking: if use_trash { Some("explorer.confirmDelete".to_string()) } else { None },
+    })
+}
+
+/// The `trashFailed` dialog: permanently delete after the trash attempt failed.
+pub fn trash_failed_prompt(paths: &[PathBuf]) -> Prompt {
+    let deleted: Vec<Deleted> = distinct_parents(paths).iter().map(|path| Deleted { name: file_name(path), is_dir: path.is_dir() }).collect();
+    Prompt {
+        kind: PromptKind::TrashFailed,
+        level: PromptLevel::Warning,
+        message: "Failed to delete using the Trash. Do you want to permanently delete instead?".to_string(),
+        detail: Some(file_actions::delete_detail(&deleted).into_owned()),
+        primary: "Delete Permanently".to_string(),
+        secondary: None,
+        cancel: "Cancel".to_string(),
+        stop_asking: None,
+    }
+}
+
+/// `getFileOrFolderLabelSuffix`: the item's name alone, or what the selection is made of.
+pub fn label_suffix(items: &[PathBuf]) -> String {
+    match items {
+        [item] => file_name(item),
+        _ if items.iter().all(|item| item.is_dir()) => format!("{} folders", items.len()),
+        _ if items.iter().all(|item| !item.is_dir()) => format!("{} files", items.len()),
+        _ => format!("{} files and folders", items.len()),
+    }
+}
+
+/// `confirmMove`: one non-root item onto `target`.
+pub fn move_prompt(source: &Path, target: &Path) -> Prompt {
+    Prompt {
+        kind: PromptKind::MoveDrop,
+        level: PromptLevel::Info,
+        message: format!("Are you sure you want to move '{}' into '{}'?", file_name(source), file_name(target)),
+        detail: None,
+        primary: "Move".to_string(),
+        secondary: None,
+        cancel: "Cancel".to_string(),
+        stop_asking: Some("explorer.confirmDragAndDrop".to_string()),
+    }
+}
+
+/// `confirmMultiMove`: several items onto `target`, with the names list as detail.
+pub fn move_many_prompt(items: &[PathBuf], target: &Path) -> Prompt {
+    let names: Vec<String> = items.iter().map(|item| file_name(item)).collect();
+    Prompt {
+        kind: PromptKind::MoveDrop,
+        level: PromptLevel::Info,
+        message: format!(
+            "Are you sure you want to move the following {} files into '{}'?",
+            items.len(),
+            file_name(target)
+        ),
+        detail: Some(file_actions::file_names_message(&names)),
+        primary: "Move".to_string(),
+        secondary: None,
+        cancel: "Cancel".to_string(),
+        stop_asking: Some("explorer.confirmDragAndDrop".to_string()),
+    }
+}
+
+/// The workspace name of a root folder, else its file name (`root_name` of explorer_drop).
+pub fn root_display_name(root: &Path, workspace_names: &[(PathBuf, String)]) -> String {
+    workspace_names
+        .iter()
+        .find(|(path, _)| path.as_path() == root)
+        .map(|(_, name)| name.clone())
+        .unwrap_or_else(|| file_name(root))
+}
+
+/// `confirmRootMove`: reordering one root in a multi-root workspace.
+pub fn root_move_prompt(root_name: &str) -> Prompt {
+    Prompt {
+        kind: PromptKind::RootReorder,
+        level: PromptLevel::Info,
+        message: format!("Are you sure you want to change the order of root folder '{root_name}' in your workspace?"),
+        detail: None,
+        primary: "Move".to_string(),
+        secondary: None,
+        cancel: "Cancel".to_string(),
+        stop_asking: Some("explorer.confirmDragAndDrop".to_string()),
+    }
+}
+
+/// `confirmRootsMove`: reordering several roots.
+pub fn roots_move_prompt() -> Prompt {
+    Prompt {
+        kind: PromptKind::RootReorder,
+        level: PromptLevel::Info,
+        message: "Are you sure you want to change the order of multiple root folders in your workspace?".to_string(),
+        detail: None,
+        primary: "Move".to_string(),
+        secondary: None,
+        cancel: "Cancel".to_string(),
+        stop_asking: Some("explorer.confirmDragAndDrop".to_string()),
+    }
+}
+
+/// `explorer_drop`'s confirmation: the message for the distinct dragged items (roots reorder, others move into
+/// `target`). `None` when there is nothing to ask about.
+pub fn drop_confirmation_prompt(
+    items: &[PathBuf],
+    roots: &[PathBuf],
+    target: Option<&Path>,
+    workspace_names: &[(PathBuf, String)],
+) -> Option<Prompt> {
+    let sources: Vec<PathBuf> = items.iter().filter(|item| !is_root(item, roots)).cloned().collect();
+    match items {
+        [] => None,
+        [_, _, ..] if sources.is_empty() => Some(roots_move_prompt()),
+        [_, _, ..] => {
+            let target = target?;
+            Some(move_many_prompt(items, target))
+        }
+        [item] if !is_root(item, roots) => {
+            let target = target?;
+            Some(move_prompt(item, target))
+        }
+        [root] => Some(root_move_prompt(&root_display_name(root, workspace_names))),
+        _ => None,
+    }
+}
+
+/// The `fileInaccessible`/`filesInaccessible` notification: `None` when nothing was inaccessible.
+pub fn inaccessible_message(count: usize) -> Option<String> {
+    match count {
+        0 => None,
+        1 => Some("The dropped file could not be accessed for import.".to_string()),
+        _ => Some("Some or all of the dropped files could not be accessed for import.".to_string()),
+    }
+}
+
+/// The answer to `import_drop_prompt`.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum ImportDropChoice {
+    AddToWorkspace,
+    Copy,
+    Cancel,
+}
+
+/// `dropFolder`/`dropFolders` of ExternalFileImport: a folder dropped directly on a workspace root asks whether
+/// to copy it in or add it to the workspace. `explorer_import` only asks when the target is a root; adding the
+/// folder to the workspace (workspace file editing) is the caller's work and not part of this module.
+/// `None` when no folder was dropped.
+pub fn import_drop_prompt(folders: &[PathBuf]) -> Option<Prompt> {
+    match folders {
+        [] => None,
+        [folder] => Some(Prompt {
+            kind: PromptKind::ImportFolder,
+            level: PromptLevel::Info,
+            message: format!(
+                "Do you want to copy '{0}' or add '{0}' as a folder to the workspace?",
+                file_name(folder)
+            ),
+            detail: None,
+            primary: "Add Folder to Workspace".to_string(),
+            secondary: Some("Copy Folder".to_string()),
+            cancel: "Cancel".to_string(),
+            stop_asking: None,
+        }),
+        _ => Some(Prompt {
+            kind: PromptKind::ImportFolder,
+            level: PromptLevel::Info,
+            message: "Do you want to copy the folders or add the folders to the workspace?".to_string(),
+            detail: None,
+            primary: "Add Folders to Workspace".to_string(),
+            secondary: Some("Copy Folders".to_string()),
+            cancel: "Cancel".to_string(),
+            stop_asking: None,
+        }),
+    }
+}
+
+/// The button of `import_drop_prompt`: 0 adds to the workspace, 1 copies, anything else (or a dismissed
+/// dialog) cancels, as `explorer_import`'s `match prompt(...)`.
+pub fn import_drop_choice(button: Option<usize>) -> ImportDropChoice {
+    match button {
+        Some(0) => ImportDropChoice::AddToWorkspace,
+        Some(1) => ImportDropChoice::Copy,
+        _ => ImportDropChoice::Cancel,
+    }
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// Undo-friendly plans and applied results
+// ---------------------------------------------------------------------------------------------------------------
+
+/// A user's answer to a conflict: skip the conflicting items, replace the target (or merge and replace files),
+/// or merge existing folders recursively.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum ConflictChoice {
+    Cancel,
+    Replace,
+    Merge,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum TransferMode {
+    Copy,
+    Move,
+}
+
+/// A paste or drag/drop transfer: `FileEdit`s `operations::apply` runs as one undo group. `targets` are the
+/// destination paths in source order; `open` holds files the action opens afterwards; `conflicts` are the
+/// existing destination paths that needed a decision, `skipped` the ones the decision left out.
+#[derive(Clone, Debug, PartialEq)]
+pub struct TransferPlan {
+    pub mode: TransferMode,
+    pub label: String,
+    pub edits: Vec<FileEdit>,
+    pub targets: Vec<PathBuf>,
+    pub conflicts: Vec<PathBuf>,
+    pub skipped: Vec<PathBuf>,
+    pub open: Vec<PathBuf>,
+}
+
+impl TransferPlan {
+    fn new(mode: TransferMode) -> Self {
+        TransferPlan { mode, label: String::new(), edits: Vec::new(), targets: Vec::new(), conflicts: Vec::new(), skipped: Vec::new(), open: Vec::new() }
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.edits.is_empty()
+    }
+
+    /// Runs the plan through `operations::apply` on the local disk and returns its undo.
+    pub fn apply(self) -> Result<Applied, ExplorerError> {
+        let open = self.open.clone();
+        let mut applied = apply_edits(self.edits, &self.label)?;
+        applied.open = open;
+        Ok(applied)
+    }
+}
+
+fn invalid_conflict(message: &str) -> ExplorerError {
+    ExplorerError::new(ExplorerErrorKind::InvalidConflict, message, None)
+}
+
+/// `pasteFileHandler`'s destination for a pasted source: the focused element itself when it is the source
+/// (paste beside it), else the folder it stands for. A source containing the destination is the upstream
+/// `fileIsAncestor` error. `folder_for` is `FileTree::folder_for`.
+pub fn paste_destination(element: Option<&Path>, source: &Path, folder_for: impl Fn(&Path) -> PathBuf) -> Result<PathBuf, ExplorerError> {
+    let Some(element) = element else {
+        return Err(ExplorerError::new(ExplorerErrorKind::InvalidDestination, "There is no folder to paste into.", None));
+    };
+    if element != source && element.starts_with(source) {
+        return Err(ExplorerError::source_is_ancestor(source));
+    }
+    if element == source {
+        source.parent().map(|parent| parent.to_path_buf()).ok_or_else(|| {
+            ExplorerError::new(ExplorerErrorKind::InvalidDestination, "The pasted item has no parent folder.", Some(source.to_path_buf()))
+        })
+    } else {
+        Ok(folder_for(element))
+    }
+}
+
+/// `paste_explorer_items`' plan without the clipboard/dialog transport. `sources` are the copied or cut items,
+/// `element` the focused row (or the first root), `cut` a move, `naming` the `explorer.incrementalNaming`
+/// policy (`None` is `disabled`: conflicts need `conflict` Replace or are skipped with Cancel). Incremental
+/// naming gives copies a free name; a move keeps its name. Moving onto an existing name with naming enabled is
+/// the upstream `MoveConflict` error (the edit service would refuse it). `exists` is the tree's existence check.
+pub fn plan_paste(
+    sources: &[PathBuf],
+    element: Option<&Path>,
+    cut: bool,
+    naming: Option<IncrementalNaming>,
+    conflict: ConflictChoice,
+    folder_for: impl Fn(&Path) -> PathBuf,
+    exists: impl Fn(&Path) -> bool,
+) -> Result<TransferPlan, ExplorerError> {
+    let mut plan = TransferPlan::new(if cut { TransferMode::Move } else { TransferMode::Copy });
+    let sources = distinct_parents(sources);
+    for source in &sources {
+        let folder = paste_destination(element, source, &folder_for)?;
+        let name = file_name(source);
+        let is_dir = source.is_dir();
+        let direct = folder.join(&name);
+        let target_exists = exists(&direct);
+        let target = if naming.is_none() {
+            if target_exists {
+                plan.conflicts.push(direct.clone());
+                if conflict == ConflictChoice::Cancel {
+                    plan.skipped.push(direct.clone());
+                    continue;
+                }
+                if conflict == ConflictChoice::Merge {
+                    return Err(invalid_conflict("Pasting onto an existing name cannot merge folders."));
+                }
+            }
+            direct.clone()
+        } else if cut {
+            if direct != *source && target_exists {
+                return Err(ExplorerError::new(
+                    ExplorerErrorKind::MoveConflict,
+                    format!("Unable to move/copy '{}' because target '{}' already exists at destination.", source.display(), direct.display()),
+                    Some(direct.clone()),
+                ));
+            }
+            direct.clone()
+        } else {
+            valid_paste_target(&folder, &name, is_dir, naming.unwrap(), &exists)
+        };
+        if target == *source {
+            plan.skipped.push(target);
+            continue;
+        }
+        let overwrite = naming.is_none();
+        let options = FileEditOptions { overwrite: Some(overwrite), copy: if cut { None } else { Some(true) }, ..FileEditOptions::default() };
+        let edit = if cut {
+            FileEdit::Rename { old: resource(source), new: resource(&target), options }
+        } else {
+            FileEdit::Copy { old: resource(source), new: resource(&target), options }
+        };
+        plan.targets.push(target);
+        plan.edits.push(edit);
+    }
+    // Upstream opens the pasted file only when the whole paste was one file.
+    if plan.edits.len() == 1 {
+        if let FileEdit::Rename { old, .. } | FileEdit::Copy { old, .. } = &plan.edits[0] {
+            if !path_of_resource(old).is_dir() {
+                plan.open.push(plan.targets[0].clone());
+            }
+        }
+    }
+    let first = plan.targets.first().map(|path| file_name(path)).unwrap_or_default();
+    plan.label = match (cut, plan.targets.len()) {
+        (_, 0) => String::new(),
+        (true, 1) => format!("Move {first}"),
+        (true, count) => format!("Move {count} files"),
+        (false, 1) => format!("Paste {first}"),
+        (false, count) => format!("Paste {count} files"),
+    };
+    Ok(plan)
+}
+
+/// The `explorer_drop` transfer half for the non-root `sources` dropped into `target` with Alt (`copy`) or not.
+/// Copy: a free incremental name, or with naming disabled a replace confirmation (`conflict` Replace/Cancel).
+/// Move: no conflict needs a decision; existing names ask Merge (only when a source and target are both real
+/// folders), Replace or Cancel as a whole, matching upstream's all-or-nothing drag confirm. A target inside a
+/// source is refused before any edit is built.
+pub fn plan_drop(
+    sources: &[PathBuf],
+    target: &Path,
+    copy: bool,
+    naming: Option<IncrementalNaming>,
+    conflict: ConflictChoice,
+    exists: impl Fn(&Path) -> bool,
+) -> Result<TransferPlan, ExplorerError> {
+    let mut plan = TransferPlan::new(if copy { TransferMode::Copy } else { TransferMode::Move });
+    let sources = distinct_parents(sources);
+    if sources.is_empty() {
+        return Ok(plan);
+    }
+    for source in &sources {
+        if target == source.as_path() || target.starts_with(source) {
+            return Err(ExplorerError::new(
+                ExplorerErrorKind::SourceIsAncestor,
+                format!("Unable to move/copy when source '{}' is parent of target '{}'.", source.display(), target.display()),
+                Some(source.clone()),
+            ));
+        }
+    }
+    if copy {
+        for source in &sources {
+            let name = file_name(source);
+            let is_dir = source.is_dir();
+            let direct = target.join(&name);
+            let target_exists = exists(&direct);
+            let new = match naming {
+                None => {
+                    if target_exists {
+                        plan.conflicts.push(direct.clone());
+                        if conflict == ConflictChoice::Cancel {
+                            plan.skipped.push(direct.clone());
+                            continue;
+                        }
+                        if conflict == ConflictChoice::Merge {
+                            return Err(invalid_conflict("Copying dropped items cannot merge folders."));
+                        }
+                    }
+                    direct.clone()
+                }
+                Some(naming) => valid_paste_target(target, &name, is_dir, naming, &exists),
+            };
+            let options = FileEditOptions { copy: Some(true), overwrite: Some(naming.is_none()), ..FileEditOptions::default() };
+            plan.edits.push(FileEdit::Copy { old: resource(source), new: resource(&new), options });
+            if !is_dir {
+                plan.open.push(new.clone());
+            }
+            plan.targets.push(new);
+        }
+        plan.label = format!("Copy {}", label_suffix(&sources));
+        return Ok(plan);
+    }
+    let moves: Vec<(PathBuf, PathBuf)> = sources.iter().map(|source| (source.clone(), target.join(file_name(source)))).collect();
+    let existing: Vec<String> = moves.iter().filter(|(_, new)| exists(new)).map(|(_, new)| file_name(new)).collect();
+    let overwrite = !existing.is_empty();
+    let can_merge = moves.iter().any(|(old, new)| exists(new) && can_merge_folders(old, new));
+    if overwrite {
+        match conflict {
+            ConflictChoice::Cancel => {
+                for (_, new) in &moves {
+                    plan.skipped.push(new.clone());
+                }
+            }
+            ConflictChoice::Merge => {
+                if !can_merge {
+                    return Err(invalid_conflict("The dropped items cannot merge into the destination."));
+                }
+                plan.edits = merge_file_edits(&sources, target, false);
+            }
+            ConflictChoice::Replace => {
+                for (source, new) in &moves {
+                    let options = FileEditOptions { overwrite: Some(true), ..FileEditOptions::default() };
+                    plan.edits.push(FileEdit::Rename { old: resource(source), new: resource(new), options });
+                }
+            }
+        }
+    } else {
+        for (source, new) in &moves {
+            let options = FileEditOptions { overwrite: Some(false), ..FileEditOptions::default() };
+            plan.edits.push(FileEdit::Rename { old: resource(source), new: resource(new), options });
+        }
+    }
+    plan.targets = moves.iter().map(|(_, new)| new.clone()).collect();
+    plan.conflicts = moves.iter().filter(|(_, new)| exists(new)).map(|(_, new)| new.clone()).collect();
+    plan.label = format!("Move {}", label_suffix(&sources));
+    Ok(plan)
+}
+
+/// A new item's validated target (`plan_create`'s `ExplorerEdit` plus the edit itself).
+#[derive(Clone, Debug, PartialEq)]
+pub struct NewItem {
+    pub target: PathBuf,
+    pub is_dir: bool,
+    pub name: String,
+    /// `Create {value}` of explorer_actions.rs.
+    pub label: String,
+    pub warning: Option<String>,
+}
+
+impl NewItem {
+    /// The undo-friendly `Create` edit: a folder, or a file that starts empty.
+    pub fn edit(&self) -> FileEdit {
+        FileEdit::Create { new: resource(&self.target), options: FileEditOptions { folder: Some(self.is_dir), ..FileEditOptions::default() }, contents: None }
+    }
+
+    /// Applies the create; a new folder is selected, a new file opens pinned (upstream `onSuccess`).
+    pub fn apply(self) -> Result<Applied, ExplorerError> {
+        let edit = self.edit();
+        let mut applied = apply_edits(vec![edit], &self.label)?;
+        if self.is_dir {
+            applied.select = Some(self.target.clone());
+        } else {
+            applied.open = vec![self.target.clone()];
+        }
+        Ok(applied)
+    }
+}
+
+/// `finish_explorer_edit`'s create path: validate `value` in `parent` with `validateFileName`, then build the
+/// target. `value` ending in `/` forces a folder, as does `is_dir` (the new-file/new-folder command); a
+/// whitespace warning is kept in `NewItem.warning`.
+pub fn plan_new_item(parent: &Path, value: &str, is_dir: bool) -> Result<NewItem, ExplorerError> {
+    let children = child_names(parent);
+    let mut warning = None;
+    if let Some((message, severity)) = file_actions::validate_file_name(&children, None, value) {
+        if severity == Severity::Error {
+            let trimmed = value.trim_matches('\t').trim_end_matches(['/', '\\']);
+            let kind = if duplicate_child(&children, None, trimmed) { ExplorerErrorKind::AlreadyExists } else { ExplorerErrorKind::InvalidName };
+            return Err(ExplorerError::new(kind, message, Some(parent.join(value))));
+        }
+        warning = Some(message);
+    }
+    // Rattle's `Path` equality compares bytes, so a trailing slash would make the same folder a different
+    // path from the one the tree reads back; the parsed target keeps the upstream meaning without it.
+    let target = parent.join(value.trim_end_matches('/'));
+    let name = file_name(&target);
+    Ok(NewItem { target, is_dir: is_dir || value.ends_with('/'), name, label: format!("Create {value}"), warning })
+}
+
+/// `create_explorer_item`: applies the new file/folder edit. A folder selects the target, a file opens it.
+pub fn create_item(parent: &Path, value: &str, is_dir: bool) -> Result<Applied, ExplorerError> {
+    plan_new_item(parent, value, is_dir)?.apply()
+}
+
+/// A validated rename: the same-name rename has no edits (`apply` is then an ignored outcome).
+#[derive(Clone, Debug, PartialEq)]
+pub struct RenamePlan {
+    pub source: PathBuf,
+    pub target: PathBuf,
+    /// `Rename {old} to {new}`.
+    pub label: String,
+    pub edits: Vec<FileEdit>,
+    pub warning: Option<String>,
+}
+
+impl RenamePlan {
+    pub fn is_unchanged(&self) -> bool {
+        self.edits.is_empty()
+    }
+
+    pub fn apply(self) -> Result<Applied, ExplorerError> {
+        let target = self.target.clone();
+        let mut applied = apply_edits(self.edits, &self.label)?;
+        if !applied.is_empty() {
+            applied.select = Some(target);
+        }
+        Ok(applied)
+    }
+}
+
+/// `renameHandler`/`validateFileName`: the edited item's current name is the `editing` exclusion; the edit is a
+/// `FileEdit::Rename` with the default options.
+pub fn plan_rename(source: &Path, value: &str) -> Result<RenamePlan, ExplorerError> {
+    let parent = source.parent().map(|parent| parent.to_path_buf()).ok_or_else(|| {
+        ExplorerError::new(ExplorerErrorKind::InvalidDestination, "The renamed item has no parent folder.", Some(source.to_path_buf()))
+    })?;
+    let name = file_name(source);
+    let children = child_names(&parent);
+    let mut warning = None;
+    if let Some((message, severity)) = file_actions::validate_file_name(&children, Some(&name), value) {
+        if severity == Severity::Error {
+            let trimmed = value.trim_matches('\t').trim_end_matches(['/', '\\']);
+            let kind = if duplicate_child(&children, Some(&name), trimmed) { ExplorerErrorKind::AlreadyExists } else { ExplorerErrorKind::InvalidName };
+            return Err(ExplorerError::new(kind, message, Some(parent.join(value))));
+        }
+        warning = Some(message);
+    }
+    let target = parent.join(value.trim_end_matches('/'));
+    if target == source {
+        return Ok(RenamePlan { source: source.to_path_buf(), target, label: String::new(), edits: Vec::new(), warning });
+    }
+    let edits = vec![FileEdit::Rename { old: resource(source), new: resource(&target), options: FileEditOptions::default() }];
+    Ok(RenamePlan { source: source.to_path_buf(), target, label: format!("Rename {name} to {value}"), edits, warning })
+}
+
+/// `renameFileHandler`: applies the rename and selects the renamed item.
+pub fn rename_item(source: &Path, value: &str) -> Result<Applied, ExplorerError> {
+    plan_rename(source, value)?.apply()
+}
+
+/// `deleteFiles`'s edit list: one recursive `Delete` per distinct item, folder when the disk says folder,
+/// keeping file contents up to `MAX_UNDO_FILE_SIZE` for undo (folder contents are recreated one by one by the
+/// file service). `use_trash` is the upstream `skipTrashBin` inverse.
+#[derive(Clone, Debug, PartialEq)]
+pub struct DeletePlan {
+    pub items: Vec<PathBuf>,
+    pub edits: Vec<FileEdit>,
+    /// `Delete {name}` or `Delete {count} files`.
+    pub label: String,
+    pub use_trash: bool,
+}
+
+impl DeletePlan {
+    pub fn is_empty(&self) -> bool {
+        self.edits.is_empty()
+    }
+
+    pub fn apply(self) -> Result<Applied, ExplorerError> {
+        apply_edits(self.edits, &self.label)
+    }
+}
+
+/// `delete_explorer_items`: distinct items (an item inside another deleted one goes with it), excluding nothing
+/// here — the caller removes workspace roots first as upstream does. With `use_trash` the local disk port has
+/// no trash service: the plan fails with `TrashUnavailable` before any edit exists, and the caller can retry
+/// with `false` after showing `trash_failed_prompt`.
+pub fn plan_delete(paths: &[PathBuf], use_trash: bool) -> Result<DeletePlan, ExplorerError> {
+    let items = distinct_parents(paths);
+    if use_trash {
+        return Err(ExplorerError::trash_unavailable());
+    }
+    let mut edits = Vec::new();
+    for path in &items {
+        let is_dir = path.is_dir();
+        let options = FileEditOptions {
+            recursive: Some(true),
+            folder: Some(is_dir),
+            ignore_if_not_exists: Some(false),
+            skip_trash_bin: Some(true),
+            max_size: Some(MAX_UNDO_FILE_SIZE),
+            ..FileEditOptions::default()
+        };
+        edits.push(FileEdit::Delete { old: resource(path), options, undoes_create: false });
+    }
+    let label = match items.as_slice() {
+        [] => String::new(),
+        [path] => format!("Delete {}", file_name(path)),
+        _ => format!("Delete {} files", items.len()),
+    };
+    Ok(DeletePlan { items, edits, label, use_trash })
+}
+
+/// `deleteFiles`'s applied edit. Deleted files (up to the undo size) come back on `Applied::undo`.
+pub fn delete_items(paths: &[PathBuf], use_trash: bool) -> Result<Applied, ExplorerError> {
+    plan_delete(paths, use_trash)?.apply()
+}
+
+/// One import conflict: the dropped source and the destination path whose name it already has (case-insensitive
+/// on the local disk), and whether both are real folders (so Merge is offered).
+#[derive(Clone, Debug, PartialEq)]
+pub struct ImportConflict {
+    pub source: PathBuf,
+    pub target: PathBuf,
+    pub can_merge: bool,
+    pub is_dir: bool,
+}
+
+impl ImportConflict {
+    /// The prompt for this conflict: merge-or-replace for two folders, else the irreversible replace.
+    pub fn prompt(&self) -> Prompt {
+        let name = file_name(&self.source);
+        if self.can_merge {
+            merge_or_replace_prompt(&[name])
+        } else {
+            overwrite_prompt(&name, true)
+        }
+    }
+}
+
+/// `ExternalFileImport.importResources`' plan: edits, what was skipped or inaccessible, the conflicts met and
+/// the label (`Import {name}` / `Import {count} resources`).
+#[derive(Clone, Debug, PartialEq)]
+pub struct ImportPlan {
+    pub edits: Vec<FileEdit>,
+    pub label: String,
+    pub targets: Vec<PathBuf>,
+    pub open: Vec<PathBuf>,
+    pub conflicts: Vec<ImportConflict>,
+    pub skipped: Vec<PathBuf>,
+    pub inaccessible: Vec<PathBuf>,
+    pub inaccessible_message: Option<String>,
+}
+
+impl ImportPlan {
+    pub fn is_empty(&self) -> bool {
+        self.edits.is_empty()
+    }
+
+    pub fn apply(self) -> Result<Applied, ExplorerError> {
+        let open = self.open.clone();
+        let mut applied = apply_edits(self.edits, &self.label)?;
+        applied.open = open;
+        Ok(applied)
+    }
+}
+
+fn plan_import_inner(
+    resources: &[PathBuf],
+    target: &Path,
+    auto_open: bool,
+    decide: &mut impl FnMut(&ImportConflict) -> ConflictChoice,
+) -> Result<ImportPlan, ExplorerError> {
+    let entries = match std::fs::read_dir(target) {
+        Ok(entries) => entries,
+        Err(error) => return Err(ExplorerError::from_io(error, target, "read folder")),
+    };
+    let names: Vec<String> = entries.flatten().map(|entry| entry.file_name().to_string_lossy().into_owned().to_lowercase()).collect();
+    let mut plan = ImportPlan {
+        edits: Vec::new(),
+        label: String::new(),
+        targets: Vec::new(),
+        open: Vec::new(),
+        conflicts: Vec::new(),
+        skipped: Vec::new(),
+        inaccessible: Vec::new(),
+        inaccessible_message: None,
+    };
+    let mut imported: Vec<(PathBuf, bool)> = Vec::new();
+    for source in resources {
+        if !source.exists() {
+            plan.inaccessible.push(source.clone());
+            continue;
+        }
+        let name = file_name(source);
+        let destination = target.join(&name);
+        let existing = names.iter().any(|existing_name| *existing_name == name.to_lowercase());
+        if existing {
+            let can_merge = can_merge_folders(source, &destination);
+            let conflict = ImportConflict { source: source.clone(), target: destination.clone(), can_merge, is_dir: source.is_dir() };
+            let choice = decide(&conflict);
+            plan.conflicts.push(conflict);
+            if can_merge {
+                match choice {
+                    ConflictChoice::Cancel => {
+                        plan.skipped.push(destination);
+                        continue;
+                    }
+                    ConflictChoice::Merge => imported.push((source.clone(), true)),
+                    ConflictChoice::Replace => imported.push((source.clone(), false)),
+                }
+                continue;
+            }
+            if choice == ConflictChoice::Cancel {
+                plan.skipped.push(destination);
+                continue;
+            }
+        }
+        imported.push((source.clone(), false));
+    }
+    plan.inaccessible_message = inaccessible_message(plan.inaccessible.len());
+    if imported.is_empty() {
+        return Ok(plan);
+    }
+    plan.label = match imported.as_slice() {
+        [(source, _)] => format!("Import {}", file_name(source)),
+        _ => format!("Import {} resources", imported.len()),
+    };
+    let options = FileEditOptions { copy: Some(true), overwrite: Some(true), ..FileEditOptions::default() };
+    for (source, merge) in &imported {
+        if *merge {
+            let single = vec![source.clone()];
+            plan.edits.extend(merge_file_edits(&single, target, true));
+        } else {
+            let new = target.join(file_name(source));
+            plan.edits.push(FileEdit::Copy { old: resource(source), new: resource(&new), options: options.clone() });
+        }
+        plan.targets.push(target.join(file_name(source)));
+    }
+    if imported.len() == 1 {
+        if let [(source, false)] = imported.as_slice() {
+            if auto_open && source.is_file() {
+                plan.open.push(target.join(file_name(source)));
+            }
+        }
+    }
+    Ok(plan)
+}
+
+/// `import_resources` with one answer for every conflict (the skip-dialogs tests answer the first button for
+/// each dialog). A conflicting folder merges only with `Merge`; `Replace` replaces any target; `Cancel` skips
+/// the conflicting resource. A non-folder conflict treats `Merge` like Replace (its dialog's first button).
+pub fn plan_import(resources: &[PathBuf], target: &Path, conflict: ConflictChoice, auto_open: bool) -> Result<ImportPlan, ExplorerError> {
+    plan_import_inner(resources, target, auto_open, &mut |_: &ImportConflict| conflict)
+}
+
+/// The per-conflict variant of `plan_import`: `decide` is called once for each conflict met, in resource order,
+/// and may answer differently for each (the upstream per-dialog choice). A resource that has no conflict never
+/// calls it.
+pub fn plan_import_deciding(
+    resources: &[PathBuf],
+    target: &Path,
+    auto_open: bool,
+    mut decide: impl FnMut(&ImportConflict) -> ConflictChoice,
+) -> Result<ImportPlan, ExplorerError> {
+    let mut decider = |conflict: &ImportConflict| decide(conflict);
+    plan_import_inner(resources, target, auto_open, &mut decider)
+}
+
+/// `explorer_import`: the applied import (upstream opens the single dropped file when `auto_open` is on).
+pub fn import_items(resources: &[PathBuf], target: &Path, conflict: ConflictChoice, auto_open: bool) -> Result<Applied, ExplorerError> {
+    plan_import(resources, target, conflict, auto_open)?.apply()
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// Applying edits, undo/redo and what the tree follows
+// ---------------------------------------------------------------------------------------------------------------
+
+/// The result of an applied plan: its undo element and the UI hints the upstream applies afterwards.
+#[derive(Debug)]
+pub struct Applied {
+    /// The undo label of explorerService.applyBulkEdit.
+    pub label: String,
+    /// The reverse edits `operations::apply` returned; pushing this on the workbench undo stack makes the
+    /// action undoable under `UNDO_SOURCE`.
+    pub undo: FileUndo,
+    /// The paths the edits wrote (or deleted).
+    pub targets: Vec<PathBuf>,
+    pub select: Option<PathBuf>,
+    pub open: Vec<PathBuf>,
+}
+
+impl Applied {
+    /// Whether the operation changed anything (the edits' undo has no group to run).
+    pub fn is_empty(&self) -> bool {
+        self.undo.operations.is_empty()
+    }
+
+    /// The renderable outcome: Done with the undo label and the UI hints, or Ignored when nothing changed.
+    pub fn outcome(&self) -> ActionOutcome {
+        if self.is_empty() {
+            return ActionOutcome::ignored();
+        }
+        let mut outcome = ActionOutcome::done(&self.label);
+        outcome.select = self.select.clone();
+        outcome.open = self.open.clone();
+        outcome
+    }
+
+    fn reverse(&mut self) -> Result<(), ExplorerError> {
+        self.undo.reverse(&mut Disk).map_err(|error| ExplorerError::from_file_error(error, None))
+    }
+
+    /// Undo the whole edit group on the local disk. `self.undo` then holds the redo edits.
+    pub fn undo(&mut self) -> Result<(), ExplorerError> {
+        self.reverse()
+    }
+
+    /// Redo the edit group after an `undo` (upstream's redo runs the same reverse again).
+    pub fn redo(&mut self) -> Result<(), ExplorerError> {
+        self.reverse()
+    }
+}
+
+/// `applyBulkEdit`'s local half: `operations::apply` on `Disk`, returning the undo element and the affected
+/// paths. The first `FileEdit` failure is an `ExplorerError`; the participants' `participate`/`did_run` hooks are
+/// the no-op implementation of `Disk` here (no extension host in this port).
+pub fn apply_edits(edits: Vec<FileEdit>, label: &str) -> Result<Applied, ExplorerError> {
+    let targets = edit_targets(&edits);
+    let undo = operations::apply(&mut Disk, edits, None).map_err(|error| ExplorerError::from_file_error(error, None))?;
+    Ok(Applied { label: label.to_string(), undo, targets, select: None, open: Vec::new() })
+}
+
+/// The destination of each edit: Create/Rename/Copy's new resource, Delete's old one.
+pub fn edit_targets(edits: &[FileEdit]) -> Vec<PathBuf> {
+    let mut targets = Vec::new();
+    for edit in edits {
+        match edit {
+            FileEdit::Rename { new, .. } | FileEdit::Copy { new, .. } | FileEdit::Create { new, .. } => targets.push(path_of_resource(new)),
+            FileEdit::Delete { old, .. } => targets.push(path_of_resource(old)),
+        }
+    }
+    targets
+}
+
+/// `follow_explorer_moves`: the (from, to) pairs the tree's `move_item` follows after `apply_bulk_edit`. The
+/// returned undo holds the reversed `Rename`s (`new` is the original old path), so reading them backwards gives
+/// the moves the operation actually ran.
+pub fn moved_items(undo: &FileUndo) -> Vec<(PathBuf, PathBuf)> {
+    let mut moved = Vec::new();
+    for edit in undo.operations.iter().flatten() {
+        if let FileEdit::Rename { old, new, .. } = edit {
+            moved.push((path_of_resource(new), path_of_resource(old)));
+        }
+    }
+    moved
+}
+
+/// `explorer_drop`'s applied transfer for the non-root `sources` into `target`. Copies open their files; moves
+/// select nothing (upstream `explorer_drop` only opens copied files).
+pub fn drop_items(
+    sources: &[PathBuf],
+    target: &Path,
+    copy: bool,
+    naming: Option<IncrementalNaming>,
+    conflict: ConflictChoice,
+) -> Result<Applied, ExplorerError> {
+    plan_drop(sources, target, copy, naming, conflict, |path| path.exists())?.apply()
+}
+
+/// `paste_explorer_items`' applied transfer: the clipboard/cut state, focused element, naming and dialog answer
+/// are the caller's; the plan is `plan_paste` with the local folder/existence lookup. A single pasted file opens.
+pub fn paste_items(
+    sources: &[PathBuf],
+    element: Option<&Path>,
+    cut: bool,
+    naming: Option<IncrementalNaming>,
+    conflict: ConflictChoice,
+) -> Result<Applied, ExplorerError> {
+    let plan = plan_paste(sources, element, cut, naming, conflict, local_folder_for, |path| path.exists())?;
+    let targets = plan.targets.clone();
+    let mut applied = plan.apply()?;
+    if !applied.is_empty() {
+        applied.select = targets.first().cloned();
+    }
+    Ok(applied)
+}
+
+/// `copyFileHandler`/`cutFileHandler`'s state update for the Explorer clipboard (`setToCopy`).
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct ClipboardState {
+    pub paths: Vec<PathBuf>,
+    pub cut: bool,
+    pub file_copied: bool,
+}
+
+impl ClipboardState {
+    /// Copying or cutting the selection. Upstream leaves its clipboard untouched when nothing is selected; this
+    /// constructor returns the empty state in that case, so the caller keeps its previous state itself.
+    pub fn set_copy(paths: &[PathBuf], cut: bool) -> Self {
+        if paths.is_empty() {
+            return ClipboardState::default();
+        }
+        ClipboardState { paths: paths.to_vec(), cut, file_copied: true }
+    }
+
+    /// `filesExplorer.cancelCut`: clear the clipboard and leave cut mode.
+    pub fn cancel_cut(&mut self) {
+        self.paths.clear();
+        self.cut = true;
+    }
+}
+
+/// `paste_explorer_items`' clipboard clearing after a cut paste (attempted, successful or not upstream).
+pub fn clear_after_cut(clipboard: &mut ClipboardState) {
+    clipboard.paths.clear();
+    clipboard.cut = false;
+    clipboard.file_copied = false;
+}
+
+/// `paths_to_reveal`: the selected resources with a local path; with no selection (`None`) the first workspace
+/// folder only. The first folder is `None` for a workspace of another scheme.
+pub fn paths_to_reveal(resources: Option<&[PathBuf]>, first_local_root: Option<&Path>) -> Vec<PathBuf> {
+    match resources {
+        Some(resources) => resources.to_vec(),
+        None => first_local_root.map(|root| root.to_path_buf()).into_iter().collect(),
+    }
+}

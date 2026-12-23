@@ -1,0 +1,2256 @@
+//! The quick input view-model, ported from RSCode `native/crates/app/src/workbench/quick_input_view.rs`
+//! (platform/quickinput/browser/quickInputController.ts, quickInputList.ts, media/quickInput.css).
+//!
+//! Upstream draws a `QuickInput` from `crate::quick_input` with GPUI: a title bar, a header with the input
+//! box, a message and progress bar, and a list of rows with headers, checkboxes, keybinding caps and item
+//! buttons. This module extracts everything upstream decides without GPUI into renderer-agnostic state and
+//! view descriptions, so an X11 (or any other) command-palette overlay can lay out and paint the same widget.
+//!
+//! Adaptations and limits:
+//! - No GPUI element, `Window`, focus handle, subscription, hover target, animation task or backdrop blur is
+//!   ported. Focus is a boolean on `QuickInputs`; the previous focus target is an opaque `u64` token the
+//!   renderer supplies. `InputView`'s caret blink and edit state is renderer-owned.
+//! - Colors are theme keys, in fallback order (`ColorKeys`), not resolved RGBA. Icons are codicon names or
+//!   light/dark image paths; file and language icons are forwarded for the renderer's icon theme to resolve.
+//!   Pixels are `f32` layout values; the renderer scales and rasterizes them.
+//! - Application storage and timers are caller-driven: view-state JSON encode/decode, closing-animation
+//!   clear, the 800ms busy delay and open/close opacity are pure functions and state here. The 150ms closing
+//!   timer's "widget drawn while closing" copy is kept in `QuickInputs::closing`.
+//! - `Owner` context keys (`inFilesPicker`, `inViewsPicker`, `inEditorsPicker`) and `QuickInput.context_key`
+//!   have no counterpart in the Rattle `QuickInput` model, so only the owner-independent context keys are
+//!   returned. `quickInputFocus` tracking, drag listeners and hover-target wiring are left to the renderer;
+//!   the drag offset, snapping and persisted alignment are ported.
+//! - `Item.icon_color`, file/language icons, `Button.always_visible` and keybinding chords are forwarded to
+//!   the renderer, which owns the icon theme and fonts; their visibility, sizes, margins, opacity and color
+//!   candidate order are ported.
+
+use std::ops::Range;
+use std::path::PathBuf;
+
+use crate::json_value::{self, Map, Value};
+use crate::nls;
+use crate::quick_input::{Button, Event, Kind, QuickInput, Row, Severity};
+use crate::theme_kind::ThemeKind;
+
+/// `QuickInputController.MAX_WIDTH`.
+pub const MAX_WIDTH: f32 = 600.;
+/// `QuickInputDragAndDropController._snapThreshold`.
+pub const SNAP_THRESHOLD: f32 = 20.;
+/// `QuickInputDragAndDropController._snapLineHorizontalRatio`.
+pub const CENTER_SNAP_RATIO: f32 = 0.25;
+/// `quickPickTop` in layout.ts while the title bar shows the command center.
+pub const TOP: f32 = 6.;
+/// The title bar part's height, `activeContainerOffset.top` for the drag.
+pub const TITLE_BAR_HEIGHT: f32 = 35.;
+pub const ROW_HEIGHT: f32 = 22.;
+pub const DETAIL_ROW_HEIGHT: f32 = 44.;
+/// quickInputList.ts `QuickInputItemDelegate.getHeight` of a `QuickPickSeparatorElement`.
+pub const HEADER_HEIGHT: f32 = 30.;
+pub const RADIUS: f32 = 8.;
+/// quickInputList.ts `layout(height * 0.4)` renders at most 20 22px rows.
+pub const MAX_LIST_HEIGHT: f32 = 20. * ROW_HEIGHT;
+/// listView.ts's bottom padding under the rows; the list paints rows through it.
+pub const LIST_BOTTOM_PADDING: f32 = 7.;
+/// `.monaco-scrollable-element`: 6px on the sides.
+pub const LIST_SIDE_PADDING: f32 = 6.;
+/// quickInputController.ts, in StorageScope.APPLICATION.
+pub const VIEWSTATE_STORAGE_KEY: &str = "workbench.quickInput.viewState";
+/// `QuickInputs.busy`: a busy input shows its progress bar after 800ms.
+pub const BUSY_DELAY_MS: u64 = 800;
+pub const OPEN_ANIMATION_MS: u64 = 250;
+pub const CLOSE_ANIMATION_MS: u64 = 150;
+/// progressbar.css `infinite`: one crossing takes 4s.
+pub const PROGRESS_ANIMATION_MS: u64 = 4000;
+/// `quickInput.back` button handle.
+pub const BACK_BUTTON_HANDLE: i64 = -1;
+/// `--vscode-shadow-xl` at the opacity GPUI drew it: `rgba(0x00000026)`.
+pub const WIDGET_SHADOW_COLOR: u32 = 0x0000_0026;
+/// The blur radius upstream gives the widget shadow (`$vscode-shadow-xl` 20px CSS blur / 2).
+pub const WIDGET_SHADOW_BLUR: f32 = 10.;
+
+/// Upstream `Button` size in the title bar and inside the input box.
+pub const BUTTON_SIZE_TITLE: f32 = 20.;
+/// Upstream inline action button size next to the input box.
+pub const BUTTON_SIZE_INLINE: f32 = 22.;
+pub const BUTTON_ICON_SIZE: f32 = 16.;
+
+/// keybindingLabel.css `.monaco-keybinding-key`.
+pub const KEYCAP_MARGIN_X: f32 = 2.;
+pub const KEYCAP_PADDING_X: f32 = 5.;
+pub const KEYCAP_HEIGHT: f32 = 18.;
+pub const KEYCAP_MIN_WIDTH: f32 = 24.;
+pub const KEYCAP_RADIUS: f32 = 3.;
+pub const KEYCAP_FONT_SIZE: f32 = 11.;
+/// quickInput.css: 5px between the chords of a keybinding.
+pub const CHORD_GAP: f32 = 5.;
+
+/// iconlabel.css: the description is `0.9em` of the 13px label, `0.5em` of its own size after the name.
+pub const DESCRIPTION_FONT_SIZE: f32 = 11.7;
+pub const DESCRIPTION_MARGIN_LEFT: f32 = 5.85;
+pub const DESCRIPTION_ICON_SIZE: f32 = 14.;
+pub const LABEL_ICON_SIZE: f32 = 16.;
+pub const LIST_LINE_HEIGHT: f32 = 22.;
+
+/// An ordered list of theme color keys; the renderer takes the first one its theme defines. The empty list
+/// means "no explicit color" (inherit the parent's).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ColorKeys(pub &'static [&'static str]);
+
+impl ColorKeys {
+    pub const NONE: ColorKeys = ColorKeys(&[]);
+
+    pub const fn new(keys: &'static [&'static str]) -> ColorKeys {
+        ColorKeys(keys)
+    }
+
+    /// The key to paint with, when the view names one.
+    pub fn primary(&self) -> Option<&'static str> {
+        self.0.first().copied()
+    }
+
+    pub fn contains(&self, key: &str) -> bool {
+        self.0.iter().any(|candidate| *candidate == key)
+    }
+}
+
+// ---------------------------------------------------------------------------------------------------------
+// Geometry and scroll
+// ---------------------------------------------------------------------------------------------------------
+
+/// quickInputController.ts `updateLayout`: 62% of the window, at most `MAX_WIDTH`.
+pub fn widget_width(window_width: f32) -> f32 {
+    (window_width * 0.62).min(MAX_WIDTH)
+}
+
+/// The outer width upstream sets: the content width plus the 1px border on both sides when the theme has a
+/// `widget.border` color.
+pub fn widget_outer_width(window_width: f32, has_widget_border: bool) -> f32 {
+    widget_width(window_width) + if has_widget_border { 2. } else { 0. }
+}
+
+/// `QuickInputList.layout(height * 0.4)`: whole 44px rows plus 6px to show there is more.
+pub fn list_max_height(window_height: f32) -> f32 {
+    let height = window_height * 0.4;
+    (height / DETAIL_ROW_HEIGHT).floor() * DETAIL_ROW_HEIGHT + 6.
+}
+
+/// `quick_input_page_size`: whole 22px rows in the list's maximal height, at least one.
+pub fn page_size(window_height: f32) -> usize {
+    (list_max_height(window_height) / ROW_HEIGHT).floor().max(1.) as usize
+}
+
+/// `item_height`: a row with a non-empty detail is 44px tall, otherwise 22px.
+pub fn item_height(row: &Row) -> f32 {
+    if row.item.detail.as_ref().is_some_and(|detail| !detail.is_empty()) {
+        DETAIL_ROW_HEIGHT
+    } else {
+        ROW_HEIGHT
+    }
+}
+
+/// `row_height`: the item's own height plus its first-of-section header (30px) when it has one.
+pub fn row_height(row: &Row) -> f32 {
+    item_height(row) + if row.header.is_some() { HEADER_HEIGHT } else { 0. }
+}
+
+/// The heights of the rows shown by `input.order`, in display order.
+pub fn row_heights(input: &QuickInput) -> Vec<f32> {
+    input.order.iter().map(|row| row_height(&input.rows[*row])).collect()
+}
+
+/// `QuickInputList.layout`: the visible list height (without the 7px bottom padding), clamped by the window's
+/// 40% limit and by 20 row heights.
+pub fn list_height(input: &QuickInput, window_height: f32) -> f32 {
+    let total: f32 = row_heights(input).iter().sum();
+    total.min(list_max_height(window_height)).min(MAX_LIST_HEIGHT)
+}
+
+/// A logical scroll position: the first shown row and the offset into it. Mirrors GPUI's `ListOffset`.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct ScrollOffset {
+    pub item_ix: usize,
+    pub offset_in_item: f32,
+}
+
+/// GPUI's `logical_scroll_top` in pixels: whole rows before `item_ix` plus the offset into it.
+pub fn scroll_top_px(heights: &[f32], offset: ScrollOffset) -> f32 {
+    let shown = offset.item_ix.min(heights.len());
+    heights[..shown].iter().sum::<f32>() + offset.offset_in_item
+}
+
+/// `list.reveal`: a row above the viewport scrolls to its top; one below it scrolls to its bottom; a visible
+/// row stays. Returns the new logical scroll offset, or `None` when nothing moves. Rows with zero height are
+/// skipped when locating the offset's row.
+pub fn reveal_row(heights: &[f32], position: usize, viewport: f32, current_top: f32) -> Option<ScrollOffset> {
+    let height = *heights.get(position)?;
+    let row_top: f32 = heights[..position].iter().sum();
+    let row_bottom = row_top + height;
+    let top = if row_top < current_top {
+        row_top
+    } else if row_bottom > current_top + viewport {
+        row_bottom - viewport
+    } else {
+        return None;
+    };
+    let mut item_top = 0.;
+    for (item_ix, item_height) in heights.iter().enumerate() {
+        if item_top + item_height > top {
+            return Some(ScrollOffset { item_ix, offset_in_item: top - item_top });
+        }
+        item_top += item_height;
+    }
+    None
+}
+
+/// `reveal_row` written against a logical offset instead of a pixel top.
+pub fn reveal_row_from(heights: &[f32], position: usize, viewport: f32, current: ScrollOffset) -> Option<ScrollOffset> {
+    reveal_row(heights, position, viewport, scroll_top_px(heights, current))
+}
+
+/// `.monaco-list` renders only rows that start inside `renderHeight`; when a row starts right at its end the
+/// 7px bottom padding stays empty and the overlay background must cover it. This is the upstream loop that
+/// decides whether any row straddles `render_bottom = scroll_top + height`.
+pub fn list_padding_cover(heights: &[f32], render_bottom: f32) -> bool {
+    let mut row_top = 0.;
+    let mut padding_empty = true;
+    for row_height in heights {
+        if row_top < render_bottom - 0.5 && row_top + row_height > render_bottom + 0.5 {
+            padding_empty = false;
+        }
+        row_top += row_height;
+    }
+    padding_empty
+}
+
+/// The list geometry quickInputList.ts decides for one input at a given scroll top.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ListGeometry {
+    pub heights: Vec<f32>,
+    /// The list's row viewport height (without the 7px bottom padding).
+    pub height: f32,
+    /// `height + 7`, the `.monaco-scrollable-element` height.
+    pub content_height: f32,
+    pub max_height: f32,
+    pub scroll_top: f32,
+    /// `scroll_top + height`: `listView.ts renderHeight`.
+    pub render_bottom: f32,
+    /// Whether the 7px bottom padding must be painted with `quickInput.background`.
+    pub padding_cover: bool,
+    pub side_padding: f32,
+    pub bottom_padding: f32,
+    pub hidden_input: bool,
+    /// With a hidden input the list gets `mt(4px)` and `pb(4px)`.
+    pub top_margin: f32,
+    pub bottom_margin: f32,
+    pub line_height: f32,
+}
+
+/// The list container and geometry decisions; the renderer paints the rows.
+pub fn list_geometry(input: &QuickInput, window_height: f32, scroll_top: f32) -> ListGeometry {
+    let heights = row_heights(input);
+    let total = heights.iter().sum::<f32>();
+    let max_height = list_max_height(window_height);
+    let height = total.min(max_height).min(MAX_LIST_HEIGHT);
+    let render_bottom = scroll_top + height;
+    let hidden_input = input.hide_input;
+    ListGeometry {
+        padding_cover: list_padding_cover(&heights, render_bottom),
+        heights,
+        height,
+        content_height: height + LIST_BOTTOM_PADDING,
+        max_height,
+        scroll_top,
+        render_bottom,
+        side_padding: LIST_SIDE_PADDING,
+        bottom_padding: LIST_BOTTOM_PADDING,
+        hidden_input,
+        top_margin: if hidden_input { 4. } else { 0. },
+        bottom_margin: if hidden_input { 4. } else { 0. },
+        line_height: LIST_LINE_HEIGHT,
+    }
+}
+
+// ---------------------------------------------------------------------------------------------------------
+// Widget position, dragging, view state
+// ---------------------------------------------------------------------------------------------------------
+
+/// `QuickInputViewState`: top and the widget's horizontal center as fractions of the window. `None` for the
+/// whole `Option` means "never dragged" (the top-center default); `Some` with both sides absent is the state
+/// upstream saves as `{}`.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct ViewState {
+    pub top: Option<f32>,
+    pub left: Option<f32>,
+}
+
+/// Where the widget sits, before adding the border width.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct WidgetPlacement {
+    pub width: f32,
+    pub top: f32,
+    pub left: f32,
+}
+
+/// upstream `quick_input_widget`: `top` and `left` from the saved view state or the top-center default.
+pub fn widget_placement(window: (f32, f32), view_state: Option<ViewState>) -> WidgetPlacement {
+    let width = widget_width(window.0);
+    let (top, left) = match view_state {
+        Some(state) => (
+            state.top.map_or(TOP, |top| (window.1 * top).round()),
+            (window.0 * state.left.unwrap_or(0.5) - width / 2.).round(),
+        ),
+        None => (TOP, ((window.0 - width) / 2.).round()),
+    };
+    WidgetPlacement { width, top, left }
+}
+
+/// A dragged widget's bounds; the origin matters for the pointer offset, the size for `drag_layout`.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct WidgetBounds {
+    pub x: f32,
+    pub y: f32,
+    pub width: f32,
+    pub height: f32,
+}
+
+/// `quick_input_drag_start`: the pointer's offset from the widget's top-left, border included.
+pub fn drag_start_offset(pointer: (f32, f32), bounds_origin: (f32, f32), border: f32) -> (f32, f32) {
+    (pointer.0 - bounds_origin.0 + border, pointer.1 - bounds_origin.1 + border)
+}
+
+/// The view state a drag to `pointer` with a given pointer offset saves: `quick_input_drag_to` feeding
+/// `quick_input::drag_layout` with the widget size, the 35px title bar and the 6px top snap line.
+pub fn dragged_view_state(pointer: (f32, f32), offset: (f32, f32), window: (f32, f32), widget: (f32, f32)) -> ViewState {
+    let top_left = (pointer.0 - offset.0, pointer.1 - offset.1);
+    let (top, left) = crate::quick_input::drag_layout(top_left.1, top_left.0, window, widget, TITLE_BAR_HEIGHT, TOP);
+    ViewState { top: Some(top), left: Some(left) }
+}
+
+/// `setAlignment`: the top snap line or the 25% center line, centered across, saved as fractions.
+pub fn alignment_view_state(center: bool, window: (f32, f32)) -> ViewState {
+    let (width, height) = window;
+    let widget = widget_width(width);
+    let top = if center { (height * CENTER_SNAP_RATIO).round() } else { TOP };
+    let left = ((width / 2.).round() - (widget / 2.).round() + widget / 2.) / width;
+    ViewState { top: Some(top / height), left: Some(left) }
+}
+
+/// `QuickInputAlignmentContextKey`: `top` or `center` while the widget sits within 20px of that snap line and
+/// is horizontally centered; unset at any other position. An unset view state counts as the top line.
+pub fn alignment_name(view_state: Option<ViewState>, window: (f32, f32)) -> Option<&'static str> {
+    let Some(state) = view_state else {
+        return Some("top");
+    };
+    let (width, height) = window;
+    let widget = widget_width(width);
+    let centered_left = (width / 2.).round() - (widget / 2.).round();
+    if (width * state.left.unwrap_or(0.5) - widget / 2. - centered_left).abs() >= SNAP_THRESHOLD {
+        return None;
+    }
+    let top = state.top.map_or(TOP, |top| height * top);
+    if (top - TOP).abs() < SNAP_THRESHOLD {
+        Some("top")
+    } else if (top - (height * CENTER_SNAP_RATIO).round()).abs() < SNAP_THRESHOLD {
+        Some("center")
+    } else {
+        None
+    }
+}
+
+/// `loadViewState`: the JSON saved under `VIEWSTATE_STORAGE_KEY`, with any invalid side dropped. Missing
+/// values, an unparsable string and a non-object all mean the default placement.
+pub fn view_state_from_json(raw: Option<&str>) -> Option<ViewState> {
+    let data = raw.and_then(|raw| json_value::parse_strict(raw).ok());
+    let top = data.as_ref().and_then(|data| data["top"].as_f64()).map(|top| top as f32);
+    let left = data.as_ref().and_then(|data| data["left"].as_f64()).map(|left| left as f32);
+    match (top, left) {
+        (None, None) => None,
+        (top, left) => Some(ViewState { top, left }),
+    }
+}
+
+/// `saveViewState`: the JSON to store; `None` means the default position and upstream deletes the key.
+/// JSON.stringify leaves out an undefined side, so `Some({top: None, left: None})` is `"{}"`.
+pub fn view_state_to_json(state: Option<ViewState>) -> Option<String> {
+    let state = state?;
+    let mut object = Map::new();
+    if let Some(top) = state.top {
+        object.insert("top".to_owned(), Value::from(top));
+    }
+    if let Some(left) = state.left {
+        object.insert("left".to_owned(), Value::from(left));
+    }
+    Some(json_value::stringify(&Value::Object(object)))
+}
+
+// ---------------------------------------------------------------------------------------------------------
+// Frosted glass, animations and the progress bit
+// ---------------------------------------------------------------------------------------------------------
+
+/// Whether GPUI's `window.paint_backdrop_blur` actually blurs: only the macOS renderer does. Rattle code
+/// cannot read `cfg!(target_os)`, so the renderer passes its platform name (`std::env::consts::OS`).
+pub fn backdrop_blur_supported(platform: &str) -> bool {
+    platform == "macos"
+}
+
+/// frostedGlass.contribution.ts `update`: `workbench.modernUIFrostedGlass` on, transparency not reduced and
+/// no high contrast theme.
+pub fn frosted_glass_enabled(
+    modern_ui_frosted_glass: Option<bool>,
+    reduce_transparency: Option<&str>,
+    system_reduces_transparency: bool,
+    high_contrast: bool,
+) -> bool {
+    modern_ui_frosted_glass != Some(false)
+        && reduce_transparency != Some("on")
+        && !system_reduces_transparency
+        && !high_contrast
+}
+
+/// frostedGlass.contribution.ts `getOpacity`: the setting's percent, 80 by default, clamped to 50..100.
+pub fn frosted_glass_opacity(percent: Option<f64>) -> f32 {
+    percent.map_or(80., |value| value.clamp(50., 100.)) as f32 / 100.
+}
+
+/// The `::before` glass layer multiplies the surface color's alpha by the opacity only when it can blur.
+pub fn glass_surface_alpha(surface_alpha: f32, blur_supported: bool, glass_enabled: bool, opacity: f32) -> f32 {
+    if blur_supported && glass_enabled {
+        surface_alpha * opacity
+    } else {
+        surface_alpha
+    }
+}
+
+/// CSS `cubic-bezier(0.25, 1, 0.5, 1)`-like ease upstream uses (`1 - (1 - t)^4`).
+pub fn ease_out_quart(t: f32) -> f32 {
+    let inverse = 1. - t.clamp(0., 1.);
+    1. - inverse * inverse * inverse * inverse
+}
+
+pub fn open_opacity(elapsed_ms: f32) -> f32 {
+    ease_out_quart(elapsed_ms / OPEN_ANIMATION_MS as f32)
+}
+
+pub fn close_opacity(elapsed_ms: f32) -> f32 {
+    1. - ease_out_quart(elapsed_ms / CLOSE_ANIMATION_MS as f32)
+}
+
+/// quickInput.css drops the widget animations under frosted glass (Modern UI) and reduced motion.
+pub fn animations_enabled(frosted: bool, reduced_motion: bool) -> bool {
+    !frosted && !reduced_motion
+}
+
+/// progressbar.css `infinite`: the 2%-wide bit's offset and scale at an animation delta.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ProgressBit {
+    /// 0..49, the percent of the bar's travel before scaling is applied.
+    pub offset: f32,
+    pub scale: f32,
+    /// `left` as the bar's width fraction (`offset * 0.02`).
+    pub left: f32,
+    /// `width` as the bar's width fraction (`0.02 * scale`).
+    pub width: f32,
+}
+
+/// The bit crossing in 4s, scaling to 3x halfway: the same arithmetic upstream applies to `delta` in 0..1.
+pub fn infinite_progress_bit(delta: f32) -> ProgressBit {
+    let (offset, scale) = if delta < 0.5 {
+        (delta * 2. * 25., 1. + delta * 4.)
+    } else {
+        (25. + (delta - 0.5) * 2. * 24., 3. - (delta - 0.5) * 4.)
+    };
+    ProgressBit { offset, scale, left: offset * 0.02, width: 0.02 * scale }
+}
+
+// ---------------------------------------------------------------------------------------------------------
+// Icon labels, highlighting and aria labels
+// ---------------------------------------------------------------------------------------------------------
+
+/// `$(name)` or `$(name~modifier)` at the start of `chars`: the codicon name, whether the modifier is `~spin`
+/// (themables.ts `ThemeIcon`), and the chars it spans. A name is lowercase ASCII, digits or `-`; a modifier
+/// is ASCII letters.
+pub fn icon_spec_at(chars: &[char]) -> Option<(String, bool, usize)> {
+    if chars.len() < 4 || chars[0] != '$' || chars[1] != '(' {
+        return None;
+    }
+    let close = chars.iter().position(|c| *c == ')')?;
+    let inner: String = chars[2..close].iter().collect();
+    let (name, modifier) = match inner.split_once('~') {
+        Some((name, modifier)) => (name, Some(modifier)),
+        None => (inner.as_str(), None),
+    };
+    let valid_name = !name.is_empty() && name.chars().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-');
+    let valid_modifier = modifier.is_none_or(|modifier| !modifier.is_empty() && modifier.chars().all(|c| c.is_ascii_alphabetic()));
+    (valid_name && valid_modifier).then(|| (name.to_owned(), modifier == Some("spin"), close + 1))
+}
+
+/// `icon_at`: the codicon name and span of a `$(name)` marker at the start of `chars`.
+pub fn icon_at(chars: &[char]) -> Option<(String, usize)> {
+    let (name, _, length) = icon_spec_at(chars)?;
+    Some((name, length))
+}
+
+/// One piece of a `supportIcons` label: literal text (bold when a search highlight covers it) or a codicon.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum InlineSegment {
+    Text { text: String, highlighted: bool },
+    Icon { name: String, spin: bool },
+}
+
+fn flush_segment(segments: &mut Vec<InlineSegment>, text: &mut String, highlighted: &mut Option<bool>) {
+    if text.is_empty() {
+        return;
+    }
+    segments.push(InlineSegment::Text { text: std::mem::take(text), highlighted: highlighted.unwrap_or(false) });
+    *highlighted = None;
+}
+
+/// `HighlightedLabel` with `supportIcons`: `$(name)` draws an icon (its optional `~spin` is not animated in a
+/// label), `\$(name)` shows the marker text, matches are bold segments, and highlight indices are char
+/// indices into the original text.
+pub fn highlighted_segments(text: &str, highlights: &[Range<usize>]) -> Vec<InlineSegment> {
+    let chars: Vec<char> = text.chars().collect();
+    let mut segments = Vec::new();
+    let mut segment = String::new();
+    let mut highlighted: Option<bool> = None;
+    let mut index = 0;
+    while index < chars.len() {
+        if chars[index] == '\\' && icon_at(&chars[index + 1..]).is_some() {
+            // iconLabels.ts renderLabelWithIcons: show the marker itself.
+            index += 1;
+        } else if let Some((name, length)) = icon_at(&chars[index..]) {
+            flush_segment(&mut segments, &mut segment, &mut highlighted);
+            segments.push(InlineSegment::Icon { name, spin: false });
+            index += length;
+            continue;
+        }
+        let bold = highlights.iter().any(|range| range.contains(&index));
+        if highlighted != Some(bold) {
+            flush_segment(&mut segments, &mut segment, &mut highlighted);
+            highlighted = Some(bold);
+        }
+        segment.push(chars[index]);
+        index += 1;
+    }
+    flush_segment(&mut segments, &mut segment, &mut highlighted);
+    segments
+}
+
+fn flush_trimmed_text(segments: &mut Vec<InlineSegment>, text: &mut String) {
+    let trimmed = text.trim();
+    if !trimmed.is_empty() {
+        segments.push(InlineSegment::Text { text: trimmed.to_owned(), highlighted: false });
+    }
+    text.clear();
+}
+
+/// `.monaco-text-button` with `supportIcons`: the button is a flex box, so whitespace around an icon collapses
+/// and whitespace-only text is dropped; `$(` always makes an icon here (no backslash escape).
+pub fn button_label_segments(text: &str) -> Vec<InlineSegment> {
+    let chars: Vec<char> = text.chars().collect();
+    let mut segments = Vec::new();
+    let mut segment = String::new();
+    let mut index = 0;
+    while index < chars.len() {
+        if let Some((name, length)) = icon_at(&chars[index..]) {
+            flush_trimmed_text(&mut segments, &mut segment);
+            segments.push(InlineSegment::Icon { name, spin: false });
+            index += length;
+        } else {
+            segment.push(chars[index]);
+            index += 1;
+        }
+    }
+    flush_trimmed_text(&mut segments, &mut segment);
+    segments
+}
+
+/// iconLabels.ts `getCodiconAriaLabel`: `$\((.*?)\)` (`.` not matching a newline) becomes `" name "`.
+pub fn icon_markup_to_aria(text: &str) -> String {
+    let chars: Vec<char> = text.chars().collect();
+    let mut out = String::with_capacity(text.len());
+    let mut index = 0;
+    while index < chars.len() {
+        if chars[index] == '$' && index + 1 < chars.len() && chars[index + 1] == '(' {
+            let mut close = None;
+            let mut cursor = index + 2;
+            while cursor < chars.len() {
+                if chars[cursor] == ')' {
+                    close = Some(cursor);
+                    break;
+                }
+                if chars[cursor] == '\n' {
+                    break;
+                }
+                cursor += 1;
+            }
+            if let Some(close) = close {
+                out.push(' ');
+                for c in &chars[index + 2..close] {
+                    out.push(*c);
+                }
+                out.push(' ');
+                index = close + 1;
+                continue;
+            }
+        }
+        out.push(chars[index]);
+        index += 1;
+    }
+    out
+}
+
+/// quickInputList.ts `saneAriaLabel` and iconLabels.ts `getCodiconAriaLabel`: the label, description and detail
+/// with their icon markup replaced, trimmed, non-empty parts joined by `", "`.
+pub fn quick_pick_aria_label(row: &Row) -> String {
+    let mut label = String::new();
+    for part in [Some(row.item.label.as_str()), row.item.description.as_deref(), row.item.detail.as_deref()].into_iter().flatten() {
+        let text = if part.contains("$(") { icon_markup_to_aria(part) } else { part.to_owned() };
+        let text = text.trim();
+        if !text.is_empty() {
+            if !label.is_empty() {
+                label.push_str(", ");
+            }
+            label.push_str(text);
+        }
+    }
+    label
+}
+
+// ---------------------------------------------------------------------------------------------------------
+// Buttons, title bar, header, input box, message and progress
+// ---------------------------------------------------------------------------------------------------------
+
+/// An icon path pair, the renderer choosing light or dark from the theme kind.
+#[derive(Clone, Debug, PartialEq)]
+pub struct IconPathView {
+    pub light: PathBuf,
+    pub dark: PathBuf,
+}
+
+/// A quick input button (`quick_input_button` / an item or header button).
+#[derive(Clone, Debug, PartialEq)]
+pub struct ButtonView {
+    pub handle: i64,
+    /// Position in the input's or item's `buttons` list.
+    pub index: usize,
+    /// The codicon to draw; `None` when `image` is used.
+    pub codicon: Option<String>,
+    pub image: Option<IconPathView>,
+    pub tooltip: Option<String>,
+    pub toggle: Option<bool>,
+    pub size: f32,
+    pub icon_size: f32,
+    pub radius: f32,
+    pub location: Option<u64>,
+    pub always_visible: bool,
+}
+
+impl ButtonView {
+    /// A checked toggle takes `inputOption.activeForeground`; otherwise `icon.foreground`.
+    pub fn foreground(&self) -> ColorKeys {
+        if self.toggle == Some(true) {
+            ColorKeys(&["inputOption.activeForeground"])
+        } else {
+            ColorKeys(&["icon.foreground"])
+        }
+    }
+
+    pub fn background(&self) -> ColorKeys {
+        if self.toggle == Some(true) {
+            ColorKeys(&["inputOption.activeBackground"])
+        } else {
+            ColorKeys::NONE
+        }
+    }
+
+    pub fn border(&self) -> ColorKeys {
+        if self.toggle == Some(true) {
+            ColorKeys(&["inputOption.activeBorder"])
+        } else {
+            ColorKeys::NONE
+        }
+    }
+
+    pub fn hover_background(&self) -> &'static str {
+        "toolbar.hoverBackground"
+    }
+
+    pub fn is_back(&self) -> bool {
+        self.handle == BACK_BUTTON_HANDLE
+    }
+
+    /// `button.toggle.map(|checked| !checked)`: the state an event reports after this button is pressed.
+    pub fn next_toggle(&self) -> Option<bool> {
+        self.toggle.map(|checked| !checked)
+    }
+}
+
+fn title_button_view(button: &Button, index: usize, size: f32) -> ButtonView {
+    let fallback = match (&button.codicon, button.handle) {
+        (Some(codicon), _) => Some(codicon.clone()),
+        (None, BACK_BUTTON_HANDLE) => Some("arrow-left".to_owned()),
+        (None, _) => Some("blank".to_owned()),
+    };
+    let (codicon, image) = match &button.icon_path {
+        Some(icon) if button.codicon.is_none() => (None, Some(IconPathView { light: icon.light.clone(), dark: icon.dark.clone() })),
+        _ => (fallback, None),
+    };
+    let tooltip = if button.handle == BACK_BUTTON_HANDLE {
+        Some(nls::localize_key(Some("vs/platform/quickinput/browser/quickInputController#quickInput.back"), "Back").into_owned())
+    } else {
+        button.tooltip.clone()
+    };
+    ButtonView {
+        handle: button.handle,
+        index,
+        codicon,
+        image,
+        tooltip,
+        toggle: button.toggle,
+        size,
+        icon_size: BUTTON_ICON_SIZE,
+        radius: 4.,
+        location: button.location,
+        always_visible: button.always_visible,
+    }
+}
+
+fn item_button_view(button: &Button, index: usize) -> ButtonView {
+    ButtonView {
+        handle: button.handle,
+        index,
+        codicon: Some(button.codicon.clone().unwrap_or_else(|| "blank".to_owned())),
+        image: None,
+        tooltip: button.tooltip.clone(),
+        toggle: button.toggle,
+        size: BUTTON_SIZE_TITLE,
+        icon_size: BUTTON_ICON_SIZE,
+        radius: 4.,
+        location: button.location,
+        always_visible: button.always_visible,
+    }
+}
+
+/// The title bar's buttons: `location` absent or at most 1; the back button (handle -1) goes left, the rest
+/// right. Both lists keep the input's button order and original indices.
+pub fn title_buttons(input: &QuickInput) -> (Vec<ButtonView>, Vec<ButtonView>) {
+    let mut back = Vec::new();
+    let mut right = Vec::new();
+    for (index, button) in input.buttons.iter().enumerate() {
+        if button.location.is_none_or(|location| location <= 1) {
+            let view = title_button_view(button, index, BUTTON_SIZE_TITLE);
+            if button.handle == BACK_BUTTON_HANDLE {
+                back.push(view);
+            } else {
+                right.push(view);
+            }
+        }
+    }
+    (back, right)
+}
+
+/// Buttons at `location == Some(2)`, next to the input box (22px).
+pub fn inline_buttons(input: &QuickInput) -> Vec<ButtonView> {
+    input
+        .buttons
+        .iter()
+        .enumerate()
+        .filter(|(_, button)| button.location == Some(2))
+        .map(|(index, button)| title_button_view(button, index, BUTTON_SIZE_INLINE))
+        .collect()
+}
+
+/// Buttons at `location == Some(3)`, inside the input box (20px).
+pub fn input_buttons(input: &QuickInput) -> Vec<ButtonView> {
+    input
+        .buttons
+        .iter()
+        .enumerate()
+        .filter(|(_, button)| button.location == Some(3))
+        .map(|(index, button)| title_button_view(button, index, BUTTON_SIZE_TITLE))
+        .collect()
+}
+
+/// `.quick-input-titlebar`: the back button, the title and the title buttons.
+#[derive(Clone, Debug, PartialEq)]
+pub struct TitleView {
+    /// `title_text()`, or the non-breaking space upstream paints when it is empty but buttons keep the bar.
+    pub text: String,
+    pub back_buttons: Vec<ButtonView>,
+    pub right_buttons: Vec<ButtonView>,
+    pub background: ColorKeys,
+    pub padding_top: f32,
+    pub left_padding: f32,
+    pub right_padding: f32,
+    /// 4px between right-side title buttons.
+    pub right_button_gap: f32,
+    pub title_padding_y: f32,
+    /// 1.4 of the widget's 13px font.
+    pub title_line_height: f32,
+    pub drag_enabled: bool,
+}
+
+/// upstream `quick_input_title`: `None` when the title bar is not shown (`shows_title_bar`).
+pub fn title_view(input: &QuickInput) -> Option<TitleView> {
+    if !input.shows_title_bar() {
+        return None;
+    }
+    let text = input.title_text();
+    let text = if text.is_empty() { "\u{a0}".to_owned() } else { text };
+    let (back_buttons, right_buttons) = title_buttons(input);
+    Some(TitleView {
+        text,
+        back_buttons,
+        right_buttons,
+        background: ColorKeys(&["quickInputTitle.background"]),
+        padding_top: 2.,
+        left_padding: 4.,
+        right_padding: 4.,
+        right_button_gap: 4.,
+        title_padding_y: 3.,
+        title_line_height: 18.2,
+        drag_enabled: true,
+    })
+}
+
+/// The 18px `.monaco-checkbox`, tri-state when `mixed`.
+#[derive(Clone, Debug, PartialEq)]
+pub struct CheckboxView {
+    pub checked: bool,
+    pub mixed: bool,
+    pub size: f32,
+    pub icon_size: f32,
+    pub radius: f32,
+    pub icon: Option<&'static str>,
+}
+
+impl CheckboxView {
+    pub fn new(checked: bool, mixed: bool) -> CheckboxView {
+        CheckboxView {
+            checked,
+            mixed,
+            size: 18.,
+            icon_size: 16.,
+            radius: 3.,
+            icon: if mixed { Some("dash") } else if checked { Some("check") } else { None },
+        }
+    }
+
+    pub fn border(&self) -> ColorKeys {
+        ColorKeys(&["checkbox.border"])
+    }
+
+    pub fn background(&self) -> ColorKeys {
+        ColorKeys(&["checkbox.background"])
+    }
+
+    pub fn foreground(&self) -> ColorKeys {
+        ColorKeys(&["checkbox.foreground"])
+    }
+}
+
+/// `.quick-input-header`'s check-all box: shown with `can_select_many && !hide_check_all`.
+#[derive(Clone, Debug, PartialEq)]
+pub struct CheckAllView {
+    /// The checkbox is checked only when every visible pickable row is checked.
+    pub checked: bool,
+    /// `checked_count > 0 && !all_checked`, the checkbox's third state.
+    pub mixed: bool,
+    pub size: f32,
+    pub margin_top: f32,
+    pub checked_count: usize,
+    pub pickable_count: usize,
+    pub all_checked: bool,
+}
+
+impl CheckAllView {
+    pub fn checkbox(&self) -> CheckboxView {
+        CheckboxView::new(self.checked, self.mixed)
+    }
+}
+
+/// `.quick-input-action` OK and custom buttons, in the primary or secondary button colors.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ActionButtonView {
+    pub id: &'static str,
+    pub label: String,
+    pub secondary: bool,
+    pub margin_left: f32,
+    pub height: f32,
+    pub padding_x: f32,
+    pub radius: f32,
+}
+
+impl ActionButtonView {
+    pub fn background(&self) -> ColorKeys {
+        if self.secondary {
+            ColorKeys(&["button.secondaryBackground"])
+        } else {
+            ColorKeys(&["button.background"])
+        }
+    }
+
+    pub fn foreground(&self) -> ColorKeys {
+        if self.secondary {
+            ColorKeys(&["button.secondaryForeground"])
+        } else {
+            ColorKeys(&["button.foreground"])
+        }
+    }
+
+    pub fn hover_background(&self) -> ColorKeys {
+        if self.secondary {
+            ColorKeys(&["button.secondaryHoverBackground"])
+        } else {
+            ColorKeys(&["button.hoverBackground"])
+        }
+    }
+
+    /// `theme.color("button.border").unwrap_or(transparent)` in upstream.
+    pub fn border(&self) -> ColorKeys {
+        ColorKeys(&["button.border"])
+    }
+}
+
+/// `.monaco-inputbox`: the focus/validation border, the count badge and the inside buttons.
+#[derive(Clone, Debug, PartialEq)]
+pub struct InputBoxView {
+    /// `interactive && widget root focused && !input.list_focused`.
+    pub focused: bool,
+    pub severity: Severity,
+    /// Validation border, else the focus border, else `input.border`.
+    pub border: ColorKeys,
+    /// `"{0} Selected"` with `checked_count`, shown only with `can_select_many`.
+    pub count_label: Option<String>,
+    pub buttons: Vec<ButtonView>,
+    pub margin_left: f32,
+    pub height: f32,
+    pub radius: f32,
+    pub value: String,
+    pub placeholder: Option<String>,
+    pub password: bool,
+    pub selection: (usize, usize),
+    pub caret_at_end: bool,
+}
+
+/// upstream `quick_input_box` (`InputView`'s drawing is the renderer's part).
+pub fn input_box_view(input: &QuickInput, interactive: bool, widget_focused: bool) -> InputBoxView {
+    let focused = interactive && widget_focused && !input.list_focused;
+    let border = match (input.severity, focused) {
+        (Severity::Info, true) => ColorKeys(&["inputValidation.infoBorder", "focusBorder", "input.border"]),
+        (Severity::Info, false) => ColorKeys(&["inputValidation.infoBorder", "input.border"]),
+        (Severity::Warning, true) => ColorKeys(&["inputValidation.warningBorder", "focusBorder", "input.border"]),
+        (Severity::Warning, false) => ColorKeys(&["inputValidation.warningBorder", "input.border"]),
+        (Severity::Error, true) => ColorKeys(&["inputValidation.errorBorder", "focusBorder", "input.border"]),
+        (Severity::Error, false) => ColorKeys(&["inputValidation.errorBorder", "input.border"]),
+        (Severity::Ignore, true) => ColorKeys(&["focusBorder", "input.border"]),
+        (Severity::Ignore, false) => ColorKeys(&["input.border"]),
+    };
+    let count_label = input.can_select_many.then(|| {
+        nls::localize_args(
+            "vs/platform/quickinput/browser/quickInputController#quickInput.countSelected",
+            "{0} Selected",
+            &[&input.checked_count().to_string()],
+        )
+    });
+    InputBoxView {
+        focused,
+        severity: input.severity,
+        border,
+        count_label,
+        buttons: input_buttons(input),
+        margin_left: if input.can_select_many { 5. } else { 0. },
+        height: 25.,
+        radius: 4.,
+        value: input.input_box.value.clone(),
+        placeholder: input.placeholder.clone(),
+        password: input.password,
+        selection: input.input_box.selection,
+        caret_at_end: input.input_box.caret_at_end(),
+    }
+}
+
+/// `.quick-input-header`: check-all, input box with count, inline buttons and OK.
+#[derive(Clone, Debug, PartialEq)]
+pub struct HeaderView {
+    pub hide_input: bool,
+    pub padding_x: f32,
+    pub padding_top: f32,
+    pub padding_bottom: f32,
+    pub drag_enabled: bool,
+    pub check_all: Option<CheckAllView>,
+    pub input_box: Option<InputBoxView>,
+    pub inline_buttons: Vec<ButtonView>,
+    pub ok: Option<ActionButtonView>,
+    pub custom: Option<ActionButtonView>,
+    pub checked_count: usize,
+    pub pickable_count: usize,
+    pub all_checked: bool,
+}
+
+/// upstream `quick_input_header`. `interactive` and `widget_focused` decide the input box's focus border.
+pub fn header_view(input: &QuickInput, interactive: bool, widget_focused: bool) -> HeaderView {
+    let checked = input.checked_count();
+    let pickable_count = input.rows.iter().filter(|row| row.item.pickable && !row.hidden).count();
+    let all_checked = pickable_count > 0
+        && input.order.iter().filter(|row| input.rows[**row].item.pickable).all(|row| input.rows[*row].checked);
+    let check_all = if input.can_select_many && !input.hide_check_all {
+        Some(CheckAllView {
+            checked: all_checked,
+            mixed: checked > 0 && !all_checked,
+            size: 18.,
+            margin_top: 4.,
+            checked_count: checked,
+            pickable_count,
+            all_checked,
+        })
+    } else {
+        None
+    };
+    let ok = if input.ok.unwrap_or(input.can_select_many) {
+        Some(ActionButtonView {
+            id: "quick-input-ok",
+            label: input.ok_label.clone().unwrap_or_else(|| {
+                nls::localize_key(Some("vs/platform/quickinput/browser/quickInputController#ok"), "OK").into_owned()
+            }),
+            secondary: false,
+            margin_left: 6.,
+            height: 26.,
+            padding_x: 10.,
+            radius: 4.,
+        })
+    } else {
+        None
+    };
+    let custom = input.custom_label.clone().map(|label| ActionButtonView {
+        id: "quick-input-custom",
+        label,
+        secondary: input.custom_secondary,
+        margin_left: 6.,
+        height: 26.,
+        padding_x: 10.,
+        radius: 4.,
+    });
+    let input_box = if input.hide_input { None } else { Some(input_box_view(input, interactive, widget_focused)) };
+    HeaderView {
+        hide_input: input.hide_input,
+        padding_x: if input.hide_input { 0. } else { 6. },
+        padding_top: if input.hide_input { 0. } else { 6. },
+        padding_bottom: if input.hide_input { 0. } else { 4. },
+        drag_enabled: true,
+        check_all,
+        input_box,
+        inline_buttons: inline_buttons(input),
+        ok,
+        custom,
+        checked_count: checked,
+        pickable_count,
+        all_checked,
+    }
+}
+
+/// `.quick-input-message`: the prompt, or the validation message in its severity's colors.
+#[derive(Clone, Debug, PartialEq)]
+pub struct MessageView {
+    pub text: String,
+    pub severity: Severity,
+    pub background: Option<&'static str>,
+    pub foreground: Option<&'static str>,
+    pub border: Option<&'static str>,
+    pub margin_x: f32,
+    pub margin_top: f32,
+    pub padding: f32,
+    /// `-2px` only for a color-bearing severity (upstream pulls the box into the following list).
+    pub margin_bottom: f32,
+}
+
+/// upstream `quick_input_message`: `None` when the input has no message.
+pub fn message_view(input: &QuickInput) -> Option<MessageView> {
+    let text = input.message()?;
+    let (background, foreground, border) = match input.severity {
+        Severity::Info => (
+            Some("inputValidation.infoBackground"),
+            Some("inputValidation.infoForeground"),
+            Some("inputValidation.infoBorder"),
+        ),
+        Severity::Warning => (
+            Some("inputValidation.warningBackground"),
+            Some("inputValidation.warningForeground"),
+            Some("inputValidation.warningBorder"),
+        ),
+        Severity::Error => (
+            Some("inputValidation.errorBackground"),
+            Some("inputValidation.errorForeground"),
+            Some("inputValidation.errorBorder"),
+        ),
+        Severity::Ignore => (None, None, None),
+    };
+    Some(MessageView {
+        text,
+        severity: input.severity,
+        background,
+        foreground,
+        border,
+        margin_x: 6.,
+        margin_top: -1.,
+        padding: 5.,
+        margin_bottom: if input.severity == Severity::Ignore { 0. } else { -2. },
+    })
+}
+
+/// The 2px infinite progress bar.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ProgressView {
+    pub shown: bool,
+    pub height: f32,
+}
+
+/// `quick_input_progress`'s visibility: the bar exists for an input box and for a quick pick whose input is
+/// shown or whose description is non-empty (`QuickPick.update`); a quick widget has none.
+pub fn shows_progress(input: &QuickInput) -> bool {
+    input.kind == Kind::InputBox
+        || input.kind == Kind::QuickPick && (!input.hide_input || input.description.as_ref().is_some_and(|description| !description.is_empty()))
+}
+
+/// `quick_input_progress`: shown while the busy bar's 800ms delay elapsed for this very input.
+pub fn progress_view(input_id: i64, busy_shown: bool, busy_id: Option<i64>) -> ProgressView {
+    ProgressView { shown: busy_shown && busy_id == Some(input_id), height: 2. }
+}
+
+// ---------------------------------------------------------------------------------------------------------
+// Context keys (the quickInputController.ts / quickInputService.ts state keys)
+// ---------------------------------------------------------------------------------------------------------
+
+pub fn quick_input_type(kind: Kind) -> &'static str {
+    match kind {
+        Kind::QuickPick => "quickPick",
+        Kind::InputBox => "inputBox",
+        Kind::Widget => "quickWidget",
+    }
+}
+
+/// The owner-independent context keys upstream sets for the shown input. `inQuickOpen` is true whenever a
+/// current input exists; the rest are only set while the widget's focus handle is focused.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct QuickInputContext {
+    pub in_quick_open: bool,
+    pub in_quick_input: bool,
+    /// `!list_focused && !hide_input`.
+    pub input_focus: bool,
+    pub quick_input_type: &'static str,
+    pub cursor_at_end_of_quick_input_box: bool,
+}
+
+pub fn quick_input_context(input: &QuickInput, widget_focused: bool) -> QuickInputContext {
+    QuickInputContext {
+        in_quick_open: true,
+        in_quick_input: widget_focused,
+        input_focus: widget_focused && !input.list_focused && !input.hide_input,
+        quick_input_type: quick_input_type(input.kind),
+        cursor_at_end_of_quick_input_box: widget_focused && input.input_box.caret_at_end(),
+    }
+}
+
+// ---------------------------------------------------------------------------------------------------------
+// Rows and headers
+// ---------------------------------------------------------------------------------------------------------
+
+/// keybindingLabel.css `.monaco-keybinding-key` and `.monaco-keybinding`.
+#[derive(Clone, Debug, PartialEq)]
+pub struct KeyCapView {
+    pub label: String,
+    /// Upstream passes `focused || hovered`: an active row's keys lose their own background.
+    pub row_active: bool,
+    pub focused: bool,
+    /// A focused or hovered row outside high contrast outlines the keys with its own color at 30% alpha.
+    pub mixed_border: bool,
+}
+
+impl KeyCapView {
+    fn row_color(&self) -> ColorKeys {
+        if self.focused {
+            ColorKeys(&["quickInputList.focusForeground", "quickInput.foreground"])
+        } else {
+            ColorKeys(&["keybindingLabel.foreground"])
+        }
+    }
+
+    pub fn text_color(&self) -> ColorKeys {
+        if self.focused {
+            self.row_color()
+        } else {
+            ColorKeys(&["keybindingLabel.foreground"])
+        }
+    }
+
+    pub fn border_color(&self) -> ColorKeys {
+        if self.mixed_border {
+            self.row_color()
+        } else {
+            ColorKeys(&["keybindingLabel.border"])
+        }
+    }
+
+    pub fn border_alpha(&self) -> f32 {
+        if self.mixed_border {
+            0.3
+        } else {
+            1.
+        }
+    }
+
+    pub fn background(&self) -> ColorKeys {
+        if self.row_active {
+            ColorKeys::NONE
+        } else {
+            ColorKeys(&["keybindingLabel.background"])
+        }
+    }
+
+    /// The 1px inset shadow above the key's bottom edge (`keybindingLabel.ts borderBottomColor`).
+    pub fn shadow_color(&self) -> ColorKeys {
+        ColorKeys(&["widget.shadow"])
+    }
+
+    pub fn bottom_border_color(&self) -> ColorKeys {
+        ColorKeys(&["keybindingLabel.bottomBorder"])
+    }
+}
+
+/// The `.monaco-keybinding` of a row: a box per key, chords 5px apart.
+#[derive(Clone, Debug, PartialEq)]
+pub struct KeybindingView {
+    pub chords: Vec<Vec<KeyCapView>>,
+    pub focused: bool,
+    pub hovered: bool,
+    pub mixed_border: bool,
+    pub chord_gap: f32,
+}
+
+impl KeybindingView {
+    pub fn new(chords: &[Vec<String>], focused: bool, hovered: bool, high_contrast: bool) -> KeybindingView {
+        let mixed_border = (focused || hovered) && !high_contrast;
+        let row_active = focused || hovered;
+        let chords = chords
+            .iter()
+            .map(|chord| {
+                chord
+                    .iter()
+                    .map(|label| KeyCapView { label: label.clone(), row_active, focused, mixed_border })
+                    .collect()
+            })
+            .collect();
+        KeybindingView { chords, focused, hovered, mixed_border, chord_gap: CHORD_GAP }
+    }
+}
+
+/// A row's item icon: a codicon or a light/dark image path (codicon wins when both are set, as upstream).
+#[derive(Clone, Debug, PartialEq)]
+pub enum RowIcon {
+    Codicon { name: String, spin: bool },
+    Image { light: PathBuf, dark: PathBuf },
+}
+
+impl RowIcon {
+    /// The image path for a theme kind; `None` for a codicon.
+    pub fn image_path(&self, theme: ThemeKind) -> Option<&PathBuf> {
+        match self {
+            RowIcon::Codicon { .. } => None,
+            RowIcon::Image { light, dark } => Some(if theme.is_light() { light } else { dark }),
+        }
+    }
+}
+
+/// A description or detail line: highlighted segments, opacity and the label's decorations.
+#[derive(Clone, Debug, PartialEq)]
+pub struct RowText {
+    pub text: String,
+    pub segments: Vec<InlineSegment>,
+    pub opacity: f32,
+    pub strikethrough: bool,
+    pub italic: bool,
+    /// 14px for the description/detail icon in upstream's `highlighted_label` call.
+    pub icon_size: f32,
+    /// Description is `0.9em` of 13px; detail inherits the row's font size (`None`).
+    pub font_size: Option<f32>,
+    pub margin_left: f32,
+}
+
+/// The labels and icons of a row's entry.
+#[derive(Clone, Debug, PartialEq)]
+pub struct RowLabelView {
+    pub item_icon: Option<RowIcon>,
+    /// A file icon the renderer's icon theme resolves (13px wide, 22px tall in upstream).
+    pub file_icon: Option<PathBuf>,
+    pub file_icon_folder: bool,
+    pub file_icon_root: bool,
+    pub language_icon: Option<String>,
+    pub label: Vec<InlineSegment>,
+    pub label_strikethrough: bool,
+    pub label_italic: bool,
+    pub description: Option<RowText>,
+    pub detail: Option<RowText>,
+    /// `interactive && item.tooltip.is_none()`: description/detail get their own text hover targets.
+    pub text_hovers: bool,
+    pub icon_color: ColorKeys,
+    /// `Item.icon_color` (a theme color key that wins over the focused row's icon color when the theme has it).
+    pub icon_color_override: Option<String>,
+    pub highlight_color: ColorKeys,
+    pub margin_left: f32,
+    pub line_height: f32,
+    pub icon_size: f32,
+    pub icon_margin_right: f32,
+    pub description_margin_left: f32,
+    pub description_font_size: f32,
+}
+
+/// `QuickPickSeparatorElementRenderer`'s header row above a section's first visible item.
+#[derive(Clone, Debug, PartialEq)]
+pub struct HeaderRowView {
+    pub handle: i64,
+    pub label: String,
+    pub description: Option<String>,
+    pub buttons_shown: bool,
+    pub buttons: Vec<ButtonView>,
+    pub color: ColorKeys,
+    pub border_top: bool,
+    pub border_color: ColorKeys,
+    pub height: f32,
+    pub padding_left: f32,
+    pub padding_right: f32,
+    pub text_size: f32,
+    pub label_semibold: bool,
+    pub description_margin_left: f32,
+    pub description_text_size: f32,
+}
+
+/// A row's trailing separator label (`.quick-input-list-separator`).
+#[derive(Clone, Debug, PartialEq)]
+pub struct RowSeparatorLabel {
+    pub text: String,
+    pub color: ColorKeys,
+    pub margin_left: f32,
+    pub margin_right: f32,
+    pub text_size: f32,
+}
+
+/// The outline upstream draws over the focused row: solid `list.focusOutline` when the list itself has focus
+/// (hidden input), dashed `contrastActiveBorder` when only the widget is focused.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RowOutline {
+    None,
+    Dashed,
+    Solid,
+}
+
+impl RowOutline {
+    pub fn color(&self) -> ColorKeys {
+        match self {
+            RowOutline::None => ColorKeys::NONE,
+            RowOutline::Dashed => ColorKeys(&["contrastActiveBorder"]),
+            RowOutline::Solid => ColorKeys(&["list.focusOutline"]),
+        }
+    }
+}
+
+/// The controller-owned state `quick_input_row` reads besides the input itself.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RowParams {
+    pub interactive: bool,
+    pub hovered: Option<usize>,
+    pub hovered_header: Option<usize>,
+    /// `input.hide_input && widget root focused`.
+    pub list_focused: bool,
+    pub theme: ThemeKind,
+}
+
+impl RowParams {
+    pub fn new(interactive: bool, hovered: Option<usize>, hovered_header: Option<usize>, list_focused: bool, theme: ThemeKind) -> RowParams {
+        RowParams { interactive, hovered, hovered_header, list_focused, theme }
+    }
+}
+
+/// A `.quick-input-list-entry` row, ready to lay out. `position` is the row's index in `input.order`.
+#[derive(Clone, Debug, PartialEq)]
+pub struct RowView {
+    /// Index into `input.rows`.
+    pub row_index: usize,
+    pub position: usize,
+    pub focused: bool,
+    pub hovered: bool,
+    /// The row element's height (22 or 44).
+    pub height: f32,
+    /// `row_height(row)`: the row element plus its 30px header, when the row has one.
+    pub total_height: f32,
+    pub header: Option<HeaderRowView>,
+    pub aria_label: String,
+    pub tooltip: Option<String>,
+    pub background: ColorKeys,
+    pub foreground: ColorKeys,
+    pub outline: RowOutline,
+    pub entry_padding_left: f32,
+    pub entry_padding_right: f32,
+    /// `.border_t_1()` with `pickerGroup.border` when the row has a separator and is not first.
+    pub entry_top_border: bool,
+    pub entry_top_border_color: ColorKeys,
+    pub checkbox: Option<CheckboxView>,
+    pub checkbox_margin_top: f32,
+    pub checkbox_pickable: bool,
+    pub label: RowLabelView,
+    pub keybinding: Option<KeybindingView>,
+    pub separator: Option<RowSeparatorLabel>,
+    pub row_buttons_shown: bool,
+    pub row_buttons: Vec<ButtonView>,
+    pub row_button_gap: f32,
+    pub row_button_margin_top: f32,
+    pub cursor_pointer: bool,
+    pub radius: f32,
+}
+
+fn row_icon(item: &crate::quick_input::Item) -> Option<RowIcon> {
+    if let Some(codicon) = &item.icon {
+        return Some(RowIcon::Codicon { name: codicon.clone(), spin: false });
+    }
+    item.icon_path.as_ref().map(|path| RowIcon::Image { light: path.light.clone(), dark: path.dark.clone() })
+}
+
+/// upstream `quick_input_row`: the view of `input.order[position]`, or `None` for a stale position.
+pub fn row_view(input: &QuickInput, position: usize, params: &RowParams) -> Option<RowView> {
+    let row_index = *input.order.get(position)?;
+    let row = input.rows.get(row_index)?;
+    let focused = input.focused == Some(row_index);
+    let hovered = params.hovered == Some(row_index);
+    let can_select_many = input.can_select_many;
+    let highlight_color = if focused {
+        ColorKeys(&["quickInputList.focusHighlightForeground"])
+    } else {
+        ColorKeys(&["list.highlightForeground"])
+    };
+    let icon_color = if focused {
+        ColorKeys(&["quickInputList.focusIconForeground", "quickInputList.focusForeground", "icon.foreground"])
+    } else {
+        ColorKeys(&["icon.foreground"])
+    };
+    let foreground = if focused { ColorKeys(&["quickInputList.focusForeground"]) } else { ColorKeys::NONE };
+    let text_hovers = params.interactive && row.item.tooltip.is_none();
+    let icon = row_icon(&row.item);
+    let opacity = if focused { 1. } else { 0.7 };
+    let description = row.item.description.as_ref().filter(|description| !description.is_empty()).map(|description| RowText {
+        text: description.clone(),
+        segments: highlighted_segments(description, &row.description_highlights),
+        opacity,
+        strikethrough: row.item.strikethrough,
+        italic: row.item.italic,
+        icon_size: DESCRIPTION_ICON_SIZE,
+        font_size: Some(DESCRIPTION_FONT_SIZE),
+        margin_left: DESCRIPTION_MARGIN_LEFT,
+    });
+    let detail = row.item.detail.as_ref().filter(|detail| !detail.is_empty()).map(|detail| RowText {
+        text: detail.clone(),
+        segments: highlighted_segments(detail, &row.detail_highlights),
+        opacity,
+        strikethrough: false,
+        italic: false,
+        icon_size: DESCRIPTION_ICON_SIZE,
+        font_size: None,
+        margin_left: 0.,
+    });
+    let label = RowLabelView {
+        item_icon: icon,
+        file_icon: row.item.file_icon.clone(),
+        file_icon_folder: row.item.folder_icon,
+        file_icon_root: row.item.root_folder_icon,
+        language_icon: row.item.language_icon.clone(),
+        label: highlighted_segments(&row.item.label, &row.label_highlights),
+        label_strikethrough: row.item.strikethrough,
+        label_italic: row.item.italic,
+        description,
+        detail,
+        text_hovers,
+        icon_color,
+        icon_color_override: row.item.icon_color.clone(),
+        highlight_color,
+        margin_left: 5.,
+        line_height: ROW_HEIGHT,
+        icon_size: LABEL_ICON_SIZE,
+        icon_margin_right: 6.,
+        description_margin_left: DESCRIPTION_MARGIN_LEFT,
+        description_font_size: DESCRIPTION_FONT_SIZE,
+    };
+    let buttons_shown = focused || hovered;
+    let any_button_shown = row.item.buttons.iter().any(|button| buttons_shown || button.always_visible);
+    let row_buttons: Vec<ButtonView> = if any_button_shown {
+        row.item
+            .buttons
+            .iter()
+            .enumerate()
+            .filter(|(_, button)| buttons_shown || button.always_visible)
+            .map(|(index, button)| item_button_view(button, index))
+            .collect()
+    } else {
+        Vec::new()
+    };
+    let separator = row.separator.clone().filter(|label| !label.is_empty()).map(|text| RowSeparatorLabel {
+        text,
+        color: if focused {
+            ColorKeys(&["quickInputList.focusForeground", "quickInput.foreground"])
+        } else {
+            ColorKeys(&["descriptionForeground"])
+        },
+        margin_left: 4.,
+        margin_right: if any_button_shown { 4. } else { 2. },
+        text_size: 11.,
+    });
+    let header = row.header.as_ref().map(|header| {
+        let mut focus_inside = false;
+        if let Some(other) = input.focused {
+            if input.rows.get(other).is_some_and(|other| other.section == row.section) {
+                focus_inside = true;
+            }
+        }
+        if let Some(other) = params.hovered {
+            if input.rows.get(other).is_some_and(|other| other.section == row.section) {
+                focus_inside = true;
+            }
+        }
+        let buttons_shown = focus_inside || params.hovered_header == Some(row_index);
+        let buttons = if buttons_shown {
+            header.buttons.iter().enumerate().map(|(index, button)| item_button_view(button, index)).collect()
+        } else {
+            Vec::new()
+        };
+        HeaderRowView {
+            handle: header.handle,
+            label: header.label.clone(),
+            description: header.description.clone(),
+            buttons_shown,
+            buttons,
+            color: ColorKeys(&["descriptionForeground"]),
+            border_top: position > 0,
+            border_color: ColorKeys(&["pickerGroup.border"]),
+            height: HEADER_HEIGHT,
+            padding_left: 9.,
+            padding_right: 2.,
+            text_size: 12.,
+            label_semibold: true,
+            description_margin_left: 5.4,
+            description_text_size: 10.8,
+        }
+    });
+    let outline = if focused {
+        if params.list_focused {
+            RowOutline::Solid
+        } else {
+            RowOutline::Dashed
+        }
+    } else {
+        RowOutline::None
+    };
+    let background = if focused {
+        ColorKeys(&["quickInputList.focusBackground"])
+    } else if hovered {
+        ColorKeys(&["list.hoverBackground"])
+    } else {
+        ColorKeys::NONE
+    };
+    let aria_label = row
+        .item
+        .aria_label
+        .as_deref()
+        .map(|label| label.to_owned())
+        .unwrap_or_else(|| quick_pick_aria_label(row));
+    Some(RowView {
+        row_index,
+        position,
+        focused,
+        hovered,
+        height: item_height(row),
+        total_height: row_height(row),
+        header,
+        aria_label,
+        tooltip: if params.interactive { row.item.tooltip.clone() } else { None },
+        background,
+        foreground,
+        outline,
+        entry_padding_left: 4.,
+        entry_padding_right: 2.,
+        entry_top_border: row.separator.is_some() && position > 0,
+        entry_top_border_color: ColorKeys(&["pickerGroup.border"]),
+        checkbox: can_select_many.then(|| CheckboxView::new(row.checked, false)),
+        checkbox_margin_top: 4. / 2.,
+        checkbox_pickable: row.item.pickable,
+        label,
+        keybinding: if row.item.keybinding.is_empty() {
+            None
+        } else {
+            Some(KeybindingView::new(&row.item.keybinding, focused, hovered, params.theme.is_high_contrast()))
+        },
+        separator,
+        row_buttons_shown: any_button_shown,
+        row_buttons,
+        row_button_gap: 2.,
+        row_button_margin_top: 1.,
+        cursor_pointer: true,
+        radius: 4.,
+    })
+}
+
+// ---------------------------------------------------------------------------------------------------------
+// The whole widget
+// ---------------------------------------------------------------------------------------------------------
+
+/// Which of upstream's two widget draws this is: the current input or the closing one during its 150ms fade.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum WidgetMode {
+    Interactive,
+    Closing,
+}
+
+/// `quick_input_widget`'s early decision: the current input wins; with only a closing input, the widget is
+/// drawn without interaction unless frosted glass is on (Modern UI drops it). `None` draws nothing.
+pub fn widget_mode(has_current: bool, has_closing: bool, frosted: bool) -> Option<WidgetMode> {
+    let mode = if has_current {
+        WidgetMode::Interactive
+    } else if has_closing {
+        WidgetMode::Closing
+    } else {
+        return None;
+    };
+    if frosted && mode == WidgetMode::Closing {
+        return None;
+    }
+    Some(mode)
+}
+
+/// Inputs the whole-widget view needs besides the `QuickInput` itself.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct WidgetParams {
+    pub window: (f32, f32),
+    pub view_state: Option<ViewState>,
+    pub has_widget_border: bool,
+    pub frosted: bool,
+    pub reduced_motion: bool,
+    pub root_focused: bool,
+    pub busy_shown: bool,
+    pub busy_id: Option<i64>,
+    pub scroll_top: f32,
+    /// Elapsed time of the open/close animation the renderer is drawing.
+    pub elapsed_ms: f32,
+}
+
+/// `.quick-input-widget` and its children, as layout/decision data.
+#[derive(Clone, Debug, PartialEq)]
+pub struct WidgetView {
+    pub mode: WidgetMode,
+    /// Content width (`widget_width`); the outer box adds the border.
+    pub width: f32,
+    pub outer_width: f32,
+    pub top: f32,
+    pub left: f32,
+    pub radius: f32,
+    pub border_width: f32,
+    pub background: ColorKeys,
+    pub foreground: ColorKeys,
+    pub border: ColorKeys,
+    pub frosted: bool,
+    pub animations: bool,
+    /// Open fade-in or close fade-out opacity at `elapsed_ms`; 1 when animations are disabled.
+    pub opacity: f32,
+    pub title: Option<TitleView>,
+    pub description: Option<String>,
+    pub header: Option<HeaderView>,
+    pub message: Option<MessageView>,
+    pub progress: Option<ProgressView>,
+    pub list: Option<ListGeometry>,
+    /// A quick pick with a hidden input keeps the widget's focus handle for the list: `track_focus`.
+    pub tracks_list_focus: bool,
+    /// A `Widget` kind (`QuickWidget`) tracks the widget's focus handle for its owner-drawn body.
+    pub tracks_widget_focus: bool,
+    pub drag_tracking: bool,
+    pub shadow_blur_radius: f32,
+    pub shadow_color: u32,
+}
+
+/// upstream `quick_input_widget`: the description/header/message/progress/list decisions and placement.
+pub fn widget_view(input: &QuickInput, mode: WidgetMode, params: &WidgetParams) -> WidgetView {
+    let interactive = mode == WidgetMode::Interactive;
+    let placement = widget_placement(params.window, params.view_state);
+    let animations = animations_enabled(params.frosted, params.reduced_motion);
+    let opacity = if animations {
+        match mode {
+            WidgetMode::Interactive => open_opacity(params.elapsed_ms),
+            WidgetMode::Closing => close_opacity(params.elapsed_ms),
+        }
+    } else {
+        1.
+    };
+    let description = input.description.as_ref().filter(|description| !description.is_empty()).cloned();
+    let header = if input.kind != Kind::Widget { Some(header_view(input, interactive, params.root_focused)) } else { None };
+    let message = if input.kind != Kind::Widget { message_view(input) } else { None };
+    let progress = if shows_progress(input) { Some(progress_view(input.id, params.busy_shown, params.busy_id)) } else { None };
+    let list = if input.kind == Kind::QuickPick { Some(list_geometry(input, params.window.1, params.scroll_top)) } else { None };
+    WidgetView {
+        mode,
+        width: placement.width,
+        outer_width: widget_outer_width(params.window.0, params.has_widget_border),
+        top: placement.top,
+        left: placement.left,
+        radius: RADIUS,
+        border_width: if params.has_widget_border { 1. } else { 0. },
+        background: ColorKeys(&["quickInput.background"]),
+        foreground: ColorKeys(&["quickInput.foreground"]),
+        border: ColorKeys(&["widget.border"]),
+        frosted: params.frosted,
+        animations,
+        opacity,
+        title: title_view(input),
+        description,
+        header,
+        message,
+        progress,
+        list,
+        tracks_list_focus: input.kind == Kind::QuickPick && input.hide_input,
+        tracks_widget_focus: input.kind == Kind::Widget,
+        drag_tracking: interactive,
+        shadow_blur_radius: WIDGET_SHADOW_BLUR,
+        shadow_color: WIDGET_SHADOW_COLOR,
+    }
+}
+
+// ---------------------------------------------------------------------------------------------------------
+// Controller state and list cache
+// ---------------------------------------------------------------------------------------------------------
+
+/// `QuickInputs.listed` / `revealed` plus the list's logical scroll position: what upstream keeps in its GPUI
+/// `ListState` and the fields around it. The renderer paints rows; this state decides resets and reveals.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct QuickListState {
+    listed_input: Option<i64>,
+    listed_order: Vec<usize>,
+    listed_updates: u64,
+    revealed: Option<usize>,
+    scroll: ScrollOffset,
+    row_count: usize,
+}
+
+impl QuickListState {
+    pub fn new() -> QuickListState {
+        QuickListState::default()
+    }
+
+    pub fn listed_input(&self) -> Option<i64> {
+        self.listed_input
+    }
+
+    pub fn listed_order(&self) -> &[usize] {
+        &self.listed_order
+    }
+
+    pub fn listed_updates(&self) -> u64 {
+        self.listed_updates
+    }
+
+    pub fn revealed(&self) -> Option<usize> {
+        self.revealed
+    }
+
+    pub fn scroll(&self) -> ScrollOffset {
+        self.scroll
+    }
+
+    pub fn row_count(&self) -> usize {
+        self.row_count
+    }
+
+    pub fn clear_revealed(&mut self) {
+        self.revealed = None;
+    }
+
+    /// `quickInput.ts update`'s list branch: when the shown input, its order or its `list_updates` changed,
+    /// reset the list (rows and scroll) on an input/order change and either restore the old scroll and mark
+    /// the focused row revealed (`keep_scroll_position`, same input) or scroll to the top and forget the
+    /// reveal. Returns true when the tracked listing changed.
+    pub fn sync(&mut self, input: &QuickInput) -> bool {
+        let same_input = self.listed_input == Some(input.id);
+        let order_changed = self.listed_order != input.order;
+        let updates_changed = self.listed_updates != input.list_updates;
+        if same_input && !order_changed && !updates_changed {
+            return false;
+        }
+        let scroll_top = self.scroll;
+        let focused_position = input.focused.and_then(|row| input.order.iter().position(|shown| *shown == row));
+        if !same_input || order_changed {
+            self.row_count = input.order.len();
+            self.scroll = ScrollOffset::default();
+        }
+        if same_input && input.keep_scroll_position {
+            self.scroll = scroll_top;
+            self.revealed = focused_position;
+        } else {
+            self.scroll = ScrollOffset::default();
+            self.revealed = None;
+        }
+        self.listed_input = Some(input.id);
+        self.listed_order = input.order.clone();
+        self.listed_updates = input.list_updates;
+        true
+    }
+
+    /// Upstream's `if interactive && let Some(position) = focused_position.filter(|p| revealed != Some(*p))`.
+    /// Scrolls the focused row into `viewport` (`renderHeight`) and remembers it; returns whether the reveal
+    /// marker changed. It is set even when the row was already visible.
+    pub fn reveal_focused(&mut self, input: &QuickInput, viewport: f32) -> bool {
+        let Some(position) = input.focused.and_then(|row| input.order.iter().position(|shown| *shown == row)) else {
+            return false;
+        };
+        if self.revealed == Some(position) {
+            return false;
+        }
+        let heights = row_heights(input);
+        let current_top = scroll_top_px(&heights, self.scroll);
+        if let Some(offset) = reveal_row(&heights, position, viewport, current_top) {
+            self.scroll = offset;
+        }
+        self.revealed = Some(position);
+        true
+    }
+
+    /// The list's current pixel scroll top for the given row heights.
+    pub fn scroll_top_px(&self, heights: &[f32]) -> f32 {
+        scroll_top_px(heights, self.scroll)
+    }
+
+    /// The renderer/user moved the list; `revealed` stays as upstream leaves it.
+    pub fn set_scroll(&mut self, offset: ScrollOffset) {
+        self.scroll = offset;
+    }
+
+    pub fn reset(&mut self) {
+        self.listed_input = None;
+        self.listed_order.clear();
+        self.listed_updates = 0;
+        self.revealed = None;
+        self.scroll = ScrollOffset::default();
+        self.row_count = 0;
+    }
+}
+
+/// `show`'s result: whether the requested input showed, whether the previously shown one was hidden, and
+/// whether the open animation counter advanced (only when nothing was visible before).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ShowOutcome {
+    pub shown: bool,
+    pub hid_previous: bool,
+    pub opened: bool,
+}
+
+/// `hide`'s result. `previous_focus` is only some when the widget owned focus at the time and focus should
+/// be restored; the renderer focuses that opaque token (or clears focus when it is absent).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct HideOutcome {
+    pub hidden: bool,
+    pub restore_focus: bool,
+    pub previous_focus: Option<u64>,
+}
+
+/// `dispose_quick_input`: the hide outcome and the events that must be delivered before forgetting the input.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct DisposeOutcome {
+    pub hide: HideOutcome,
+    pub events: Vec<(i64, Event)>,
+}
+
+/// `QuickInputs`: the controller state of upstream's `QuickInputs`, with every quick input it holds, the shown
+/// one, focus/previous focus, hover, closing copy, busy timer, drag and the persisted view state.
+pub struct QuickInputs {
+    inputs: Vec<QuickInput>,
+    next_id: i64,
+    visible: Option<i64>,
+    previous_focus: Option<u64>,
+    focus: bool,
+    list: QuickListState,
+    closing: Option<QuickInput>,
+    opened: usize,
+    busy_id: Option<i64>,
+    busy_elapsed_ms: u64,
+    busy_shown: bool,
+    hovered: Option<usize>,
+    hovered_header: Option<usize>,
+    view_state: Option<ViewState>,
+    drag: Option<(f32, f32)>,
+    bounds: WidgetBounds,
+}
+
+impl Default for QuickInputs {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl QuickInputs {
+    pub fn new() -> QuickInputs {
+        QuickInputs {
+            inputs: Vec::new(),
+            next_id: 1,
+            visible: None,
+            previous_focus: None,
+            focus: false,
+            list: QuickListState::new(),
+            closing: None,
+            opened: 0,
+            busy_id: None,
+            busy_elapsed_ms: 0,
+            busy_shown: false,
+            hovered: None,
+            hovered_header: None,
+            view_state: None,
+            drag: None,
+            bounds: WidgetBounds::default(),
+        }
+    }
+
+    pub fn inputs(&self) -> &[QuickInput] {
+        &self.inputs
+    }
+
+    /// Gives the input the next id and stores it (upstream `add`).
+    pub fn add(&mut self, mut input: QuickInput) -> i64 {
+        let id = self.next_id;
+        self.next_id += 1;
+        input.id = id;
+        self.inputs.push(input);
+        id
+    }
+
+    pub fn remove(&mut self, id: i64) {
+        self.inputs.retain(|input| input.id != id);
+    }
+
+    pub fn get(&self, id: i64) -> Option<&QuickInput> {
+        self.inputs.iter().find(|input| input.id == id)
+    }
+
+    pub fn get_mut(&mut self, id: i64) -> Option<&mut QuickInput> {
+        self.inputs.iter_mut().find(|input| input.id == id)
+    }
+
+    pub fn current(&self) -> Option<&QuickInput> {
+        self.get(self.visible?)
+    }
+
+    pub fn current_mut(&mut self) -> Option<&mut QuickInput> {
+        self.get_mut(self.visible?)
+    }
+
+    pub fn visible_id(&self) -> Option<i64> {
+        self.visible
+    }
+
+    pub fn closing(&self) -> Option<&QuickInput> {
+        self.closing.as_ref()
+    }
+
+    pub fn opened(&self) -> usize {
+        self.opened
+    }
+
+    pub fn is_focused(&self) -> bool {
+        self.focus
+    }
+
+    pub fn set_focused(&mut self, focused: bool) {
+        self.focus = focused;
+    }
+
+    /// The closing animation's 150ms elapsed: upstream clears its closing copy and redraws.
+    pub fn clear_closing(&mut self) -> bool {
+        self.closing.take().is_some()
+    }
+
+    /// `QuickInputController.show`: hides the previous input, shows this one, resets hover/reveal, and makes
+    /// the widget focused. Showing the already visible input does nothing. `focused_before` is the renderer's
+    /// focus token to restore on hide (captured only when nothing was visible before).
+    pub fn show(&mut self, id: i64, focused_before: Option<u64>) -> ShowOutcome {
+        if self.visible == Some(id) {
+            return ShowOutcome::default();
+        }
+        let mut hid_previous = false;
+        let mut opened = false;
+        match self.visible.take() {
+            Some(previous) => {
+                if let Some(input) = self.get_mut(previous) {
+                    input.did_hide();
+                    hid_previous = true;
+                }
+            }
+            None => {
+                self.previous_focus = focused_before;
+                self.closing = None;
+                self.drag = None;
+                self.opened += 1;
+                opened = true;
+            }
+        }
+        let Some(input) = self.get_mut(id) else {
+            return ShowOutcome { shown: false, hid_previous, opened };
+        };
+        input.show();
+        self.visible = Some(id);
+        self.hovered = None;
+        self.list.clear_revealed();
+        self.focus = true;
+        ShowOutcome { shown: true, hid_previous, opened }
+    }
+
+    /// `QuickInputController.hide`: removes the shown input, keeps its copy for the close animation, fires
+    /// `did_hide`, and returns whether focus should be restored to the token the renderer gave on show.
+    pub fn hide(&mut self, restore_focus: bool) -> HideOutcome {
+        let Some(id) = self.visible.take() else {
+            return HideOutcome::default();
+        };
+        let Some(input) = self.get_mut(id) else {
+            return HideOutcome::default();
+        };
+        let closing = input.clone();
+        input.did_hide();
+        self.closing = Some(closing);
+        let previous = self.previous_focus.take();
+        let restore = restore_focus && self.focus;
+        self.focus = false;
+        HideOutcome { hidden: true, restore_focus: restore, previous_focus: if restore { previous } else { None } }
+    }
+
+    /// `hide_quick_input_by_id`: hides only when that id is the shown one.
+    pub fn hide_by_id(&mut self, id: i64, restore_focus: bool) -> HideOutcome {
+        if self.visible == Some(id) {
+            self.hide(restore_focus)
+        } else {
+            HideOutcome::default()
+        }
+    }
+
+    /// `quick_input_focus_lost`: when the widget no longer has focus and the current input does not ignore
+    /// focus out, hide without restoring focus. Returns true when it hid something.
+    pub fn focus_lost(&mut self) -> bool {
+        if self.focus {
+            return false;
+        }
+        let hides = self.current().is_some_and(|input| !input.ignore_focus_out);
+        if hides {
+            self.hide(false);
+            true
+        } else {
+            false
+        }
+    }
+
+    /// The events of every input, oldest input first and within it in firing order, removed as they are
+    /// collected (upstream's `flush_quick_input_events` delivery loop).
+    pub fn take_events(&mut self) -> Vec<(i64, Event)> {
+        let mut events = Vec::new();
+        loop {
+            let Some(index) = self.inputs.iter().position(|input| !input.events.is_empty()) else {
+                break;
+            };
+            let id = self.inputs[index].id;
+            let taken = std::mem::take(&mut self.inputs[index].events);
+            for event in taken {
+                events.push((id, event));
+            }
+        }
+        events
+    }
+
+    /// `flush_quick_input_events`: deliver all pending events, then sync the busy timer with the shown input.
+    pub fn flush(&mut self) -> Vec<(i64, Event)> {
+        let events = self.take_events();
+        self.sync_busy();
+        events
+    }
+
+    /// `QuickInput.dispose`: hide if shown, flush the events, forget the input.
+    pub fn dispose(&mut self, id: i64) -> DisposeOutcome {
+        let hide = self.hide_by_id(id, true);
+        let events = self.take_events();
+        self.remove(id);
+        DisposeOutcome { hide, events }
+    }
+
+    pub fn hovered(&self) -> Option<usize> {
+        self.hovered
+    }
+
+    pub fn hovered_header(&self) -> Option<usize> {
+        self.hovered_header
+    }
+
+    /// A row hover event: entering sets the hovered row, leaving clears it only if it is still that row.
+    pub fn hover_row(&mut self, row_index: usize, entered: bool) -> bool {
+        let before = self.hovered;
+        if entered {
+            self.hovered = Some(row_index);
+        } else if self.hovered == Some(row_index) {
+            self.hovered = None;
+        }
+        self.hovered != before
+    }
+
+    pub fn set_hovered(&mut self, row_index: Option<usize>) {
+        self.hovered = row_index;
+    }
+
+    /// The pointer over a section header row.
+    pub fn hover_header(&mut self, row_index: usize, entered: bool) -> bool {
+        let before = self.hovered_header;
+        if entered {
+            self.hovered_header = Some(row_index);
+        } else if self.hovered_header == Some(row_index) {
+            self.hovered_header = None;
+        }
+        self.hovered_header != before
+    }
+
+    pub fn set_hovered_header(&mut self, row_index: Option<usize>) {
+        self.hovered_header = row_index;
+    }
+
+    /// `flush_quick_input_events`'s busy branch: the shown input's `.busy` flag selects the timer; a change of
+    /// the busy input resets the 800ms delay and hides the bar. Returns true when a timer started/reset.
+    pub fn sync_busy(&mut self) -> bool {
+        let busy = self.current().filter(|input| input.busy).map(|input| input.id);
+        if busy != self.busy_id {
+            self.busy_shown = false;
+            self.busy_id = busy;
+            self.busy_elapsed_ms = 0;
+            return true;
+        }
+        false
+    }
+
+    /// The renderer's 800ms timer: advance the running busy timer; true when the bar just became shown.
+    pub fn advance_busy(&mut self, elapsed_ms: u64) -> bool {
+        if self.busy_id.is_none() {
+            return false;
+        }
+        self.busy_elapsed_ms = self.busy_elapsed_ms.saturating_add(elapsed_ms);
+        if !self.busy_shown && self.busy_elapsed_ms >= BUSY_DELAY_MS {
+            self.busy_shown = true;
+            return true;
+        }
+        false
+    }
+
+    pub fn busy_id(&self) -> Option<i64> {
+        self.busy_id
+    }
+
+    pub fn busy_shown(&self) -> bool {
+        self.busy_shown
+    }
+
+    pub fn busy_elapsed_ms(&self) -> u64 {
+        self.busy_elapsed_ms
+    }
+
+    pub fn list_state(&self) -> &QuickListState {
+        &self.list
+    }
+
+    pub fn list_state_mut(&mut self) -> &mut QuickListState {
+        &mut self.list
+    }
+
+    pub fn view_state(&self) -> Option<ViewState> {
+        self.view_state
+    }
+
+    pub fn set_view_state(&mut self, state: Option<ViewState>) {
+        self.view_state = state;
+    }
+
+    /// `loadViewState`: reads the stored JSON into the view state.
+    pub fn load_view_state(&mut self, raw: Option<&str>) {
+        self.view_state = view_state_from_json(raw);
+    }
+
+    /// `saveViewState`: the JSON to store, or `None` to delete the key.
+    pub fn view_state_json(&self) -> Option<String> {
+        view_state_to_json(self.view_state)
+    }
+
+    pub fn bounds(&self) -> WidgetBounds {
+        self.bounds
+    }
+
+    /// The last painted padding box (`Rc<Cell<Bounds>>` upstream).
+    pub fn set_bounds(&mut self, bounds: WidgetBounds) {
+        self.bounds = bounds;
+    }
+
+    pub fn is_dragging(&self) -> bool {
+        self.drag.is_some()
+    }
+
+    pub fn drag_offset(&self) -> Option<(f32, f32)> {
+        self.drag
+    }
+
+    /// `quick_input_drag_start`: a second click resets to the default placement (true); otherwise remembers
+    /// the pointer offset, border included.
+    pub fn drag_start(&mut self, pointer: (f32, f32), click_count: u32, border: f32) -> bool {
+        if click_count == 2 {
+            self.view_state = None;
+            self.drag = None;
+            return true;
+        }
+        self.drag = Some(drag_start_offset(pointer, (self.bounds.x, self.bounds.y), border));
+        false
+    }
+
+    /// `quick_input_drag_to`: places the widget under the pointer with the remembered offset through
+    /// `drag_layout`, storing the resulting view state.
+    pub fn drag_to(&mut self, pointer: (f32, f32), window: (f32, f32)) -> Option<ViewState> {
+        let offset = self.drag?;
+        let state = dragged_view_state(pointer, offset, window, (self.bounds.width, self.bounds.height));
+        self.view_state = Some(state);
+        Some(state)
+    }
+
+    /// The mouse button released after a drag.
+    pub fn drag_end(&mut self) -> bool {
+        self.drag.take().is_some()
+    }
+
+    /// `set_quick_input_alignment`: snaps to the top/center line and stores the view state.
+    pub fn set_alignment(&mut self, center: bool, window: (f32, f32)) -> ViewState {
+        let state = alignment_view_state(center, window);
+        self.view_state = Some(state);
+        state
+    }
+
+    /// `quick_input_alignment`: `Some("top" | "center")` while on a snap line centered across.
+    pub fn alignment(&self, window: (f32, f32)) -> Option<&'static str> {
+        alignment_name(self.view_state, window)
+    }
+
+    /// The renderer's scroll top for the shown input (in pixels).
+    pub fn scroll_top(&self) -> f32 {
+        match self.current() {
+            Some(input) => self.list.scroll_top_px(&row_heights(input)),
+            None => 0.,
+        }
+    }
+
+    /// The full row list view for the shown input at the current set of `RowParams`-like decisions is
+    /// assembled by the renderer: `list_state_mut().sync(input)`, `reveal_focused(input, geometry.height)`,
+    /// then `row_view(input, position, &params)` for each `input.order` position.
+    pub fn list_row_views(&self, input: &QuickInput, params: &RowParams) -> Vec<RowView> {
+        (0..input.order.len()).filter_map(|position| row_view(input, position, params)).collect()
+    }
+}
+
+/// The view-state JSON upstream stores can be recovered from the key it uses.
+pub fn is_quick_input_view_state_key(key: &str) -> bool {
+    key == VIEWSTATE_STORAGE_KEY
+}

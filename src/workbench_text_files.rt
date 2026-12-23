@@ -1,0 +1,1694 @@
+//! Workbench text file service: the non-GPUI part of RSCode's
+//! `native/crates/app/src/workbench/text_files.rs` (textFileService.ts, textFileSaveErrorHandler.ts,
+//! untitledTextEditorService.ts, textFileEditorModel.ts `onDidFilesChange`, editorService.ts watchers).
+//!
+//! Adapted from upstream:
+//! - `read_document` / `read_file_editor_document`: disk reads, the large-file limit and the binary placeholder.
+//! - `save_model_with` / `write_text_file` / `finish_save`: save participants, the mtime+size stale check with
+//!   `files.saveConflictResolution`, `unlock`, and the `ModifiedSince` / `WriteLocked` / `PermissionDenied` /
+//!   `Other` classification of a failed write.
+//! - `show_save_error` / `close_save_error`: the save error notification, its actions and the one-notice-per-model
+//!   map; `active_conflict_path` requests conflict editor help instead of another stale-save notification.
+//! - `save_untitled` / `save_as` / `save_as_to` / `do_save_as`: the save path suggestion, the read-only and
+//!   overwrite confirmations, and the target model taking over the source text, encoding, EOL, indentation and
+//!   (when the target is plaintext) language.
+//! - `close_destination` / `track_file_save` / `reserve_draft_close`: destination checks and pending-save tokens
+//!   for a closing draft, with `close_destination_unavailable_message` and `closing_draft_error_message`.
+//! - `revert_text_file` / `revert_untitled` / `update_model`: reload through one minimal edit, clean marking, the
+//!   missing-file and read-error cases, and the untitled reset.
+//! - `files_changed` / `file_deleted` / `reload_model`: clean-model reloads, the orphan state, closing clean
+//!   models under `workbench.editor.closeOnFileDelete`, and reopening a missing file's placeholder.
+//! - `reload_provider_model`: the provider generation guard without the async reply.
+//! - `suggest_save_path`, `untitled_description`, `untitled_language`, the first free `Untitled-N` name, and the
+//!   `untitled.rs` first-line naming (UTF-16 limits, whitespace folding, U+202E removal, the default word test).
+//!
+//! Adaptations and limits:
+//! - No GPUI, async runtime, extension host, dialog, notification service or setting storage is touched here.
+//!   `SaveOutcome::NeedsConfirmation` and `SaveOutcome::NeedsDestination` say what the window has to ask the user;
+//!   `save_as_confirmed` continues after the confirmation. The window renders `SaveErrorNotice` and runs its
+//!   action ids. Code actions on save and format on save are not ported: `skip_participants` skips the save
+//!   participants. Elevated (sudo) writes, elevated retry actions, UNC path checks and Windows read-only
+//!   attributes are not modelled: this target is Linux and the mode bit is the owner write bit.
+//! - The 100 ms delayed delete confirmation is modelled by `files_changed` calling `file_deleted` only while the
+//!   path is still missing, and by `file_deleted` being public for a caller that polls again.
+//! - `workbench.editor.closeOnFileDelete`, `files.defaultLanguage`, `workbench.editor.untitled.labelFormat`
+//!   (`content` unless `name`), `workbench.editorLargeFileConfirmation` and the registered languages with their
+//!   extensions and names come from `TextFileSettings`; `files.saveConflictResolution == "overwriteFileOnDisk"`
+//!   is `TextFileSettings::prevent_conflicts = false`.
+//! - The editor's EOL is fixed at model creation (`Editor` has no EOL setter): a reload whose text uses another
+//!   EOL rebuilds that model's editor, losing its undo history in that one case; `do_save_as` does the same when
+//!   the source EOL differs from the target's. Otherwise edits go through `model_service::compute_edits` and keep
+//!   undo, as `updateModel` does.
+//! - `vscode-userdata` models share the path helpers; other providers (`git:`, search editors, webviews, trusted
+//!   domains, conflict editors, layout settings) have no portable persistence here and answer `UnsupportedScheme`
+//!   or skip. Workspace view-state storage, the workspace file watcher itself and the provider host call of
+//!   `reload_provider_model` are outside this service: the native `file_watcher` feeds `files_changed`.
+//! - `SaveOptions.close` / `destination` / `pending` / `close_guard` (a closing editor's identity, checked by
+//!   `CloseOrigin::is_current`) are not modelled: the caller owns editor identity and calls `save_as` on a draft
+//!   it is closing. `skip_code_actions` has no stage to skip here.
+
+use std::collections::{HashMap, HashSet};
+use std::path::{Path, PathBuf};
+use std::time::UNIX_EPOCH;
+
+use crate::document_editor::{EditReason, Editor};
+use crate::file_watcher::{Change, ChangeType};
+use crate::model_service::compute_edits;
+use crate::save_participants::SaveParticipants;
+use crate::text_file_model::{TextFile, conflict_message, locked_message};
+
+pub const FILE_SCHEME: &str = "file";
+pub const UNTITLED_SCHEME: &str = "untitled";
+pub const SETTINGS_SCHEME: &str = "vscode-settings";
+pub const SEARCH_SCHEME: &str = "search-editor";
+pub const TRUSTED_DOMAINS_SCHEME: &str = "trustedDomains";
+pub const WEBVIEW_PANEL_SCHEME: &str = "webview-panel";
+pub const CONFLICT_RESOLUTION_SCHEME: &str = "conflictResolution";
+pub const USER_DATA_SCHEME: &str = "vscode-userdata";
+pub const LAYOUT_SETTINGS_SCHEME: &str = "vscode-layout-settings";
+pub const PLAINTEXT: &str = "plaintext";
+
+pub const HISTORY_BUDGET_BYTES: usize = 8 * 1024 * 1024;
+pub const UNTITLED_NAME_MAX_UTF16: usize = 40;
+pub const UNTITLED_NAME_CANDIDATE_MAX_UTF16: usize = 400;
+pub const UNTITLED_PREFIX: &str = "Untitled-";
+pub const SAVE_CONFLICT_SETTING: &str = "files.saveConflictResolution";
+pub const SAVE_CONFLICT_OVERWRITE: &str = "overwriteFileOnDisk";
+pub const CLOSE_ON_FILE_DELETE_SETTING: &str = "workbench.editor.closeOnFileDelete";
+pub const DEFAULT_LANGUAGE_SETTING: &str = "files.defaultLanguage";
+pub const ACTIVE_EDITOR_LANGUAGE: &str = "${activeEditorLanguage}";
+pub const UNTITLED_LABEL_FORMAT_SETTING: &str = "workbench.editor.untitled.labelFormat";
+pub const UNTITLED_LABEL_NAME: &str = "name";
+pub const LARGE_FILE_SETTING: &str = "workbench.editorLargeFileConfirmation";
+pub const DEFAULT_LARGE_FILE_LIMIT_MB: u64 = 1024;
+/// `textFileSaveErrorHandler.ts` notifies that a closing draft already has a save in flight with this text.
+pub const DRAFT_ALREADY_SAVING: &str = "This draft is already being saved.";
+
+/// The command ids the save error notification actions run (`text_files.rs`).
+pub const CMD_RESOLVE_CONFLICT: &str = "workbench.files.action.resolveConflict";
+pub const CMD_SAVE_IGNORE_MODIFIED_SINCE: &str = "workbench.files.action.saveIgnoreModifiedSince";
+pub const CMD_CONFIGURE_SAVE_CONFLICT: &str = "workbench.files.action.configureSaveConflict";
+pub const CMD_SAVE_MODEL_ELEVATED: &str = "workbench.files.action.saveModelElevated";
+pub const CMD_UNLOCK: &str = "workbench.files.action.unlock";
+pub const CMD_SAVE_MODEL: &str = "workbench.files.action.saveModel";
+pub const CMD_SAVE_MODEL_AS: &str = "workbench.files.action.saveModelAs";
+pub const CMD_REVERT_MODEL: &str = "workbench.files.action.revertModel";
+pub const CMD_OPEN_SETTINGS: &str = "workbench.action.openSettings";
+
+/// A model is addressed the way upstream `TextFiles` keys its stats and editors model it: (scheme, path).
+/// An untitled draft's path is its `Untitled-N` name until a file association gives it a real path.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct ModelKey {
+    pub scheme: String,
+    pub path: PathBuf,
+}
+
+impl ModelKey {
+    pub fn new(scheme: &str, path: impl Into<PathBuf>) -> Self {
+        ModelKey { scheme: scheme.to_owned(), path: path.into() }
+    }
+
+    pub fn file(path: impl Into<PathBuf>) -> Self {
+        Self::new(FILE_SCHEME, path)
+    }
+
+    pub fn untitled(path: impl Into<PathBuf>) -> Self {
+        Self::new(UNTITLED_SCHEME, path)
+    }
+
+    pub fn is_on_disk(&self) -> bool {
+        is_disk_scheme(&self.scheme)
+    }
+
+    pub fn is_untitled(&self) -> bool {
+        self.scheme == UNTITLED_SCHEME
+    }
+
+    /// The model's file name, or its whole path when it has none (`untitled::name`'s fallback).
+    pub fn name(&self) -> String {
+        match self.path.file_name() {
+            Some(name) => name.to_string_lossy().into_owned(),
+            None => self.path.to_string_lossy().into_owned(),
+        }
+    }
+
+    /// The key of `textFileSaveErrorHandler.ts messages`: `uri_string(scheme, path)` in upstream.
+    pub fn resource(&self) -> String {
+        match self.scheme.as_str() {
+            FILE_SCHEME => format!("file://{}", self.path.to_string_lossy()),
+            _ => format!("{}:{}", self.scheme, self.path.to_string_lossy()),
+        }
+    }
+}
+
+/// `onDisk(scheme)` of text_files.rs: the providers the workbench reads and writes itself.
+pub fn is_disk_scheme(scheme: &str) -> bool {
+    scheme == FILE_SCHEME || scheme == USER_DATA_SCHEME
+}
+
+/// The parts of a file's etag that the conflict check compares: modification time in milliseconds and size.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DiskStat {
+    pub mtime_ms: u64,
+    pub size: u64,
+}
+
+impl DiskStat {
+    pub fn same(&self, other: &DiskStat) -> bool {
+        self.mtime_ms == other.mtime_ms && self.size == other.size
+    }
+}
+
+fn modified_ms(metadata: &std::fs::Metadata) -> Option<u64> {
+    let modified = metadata.modified().ok()?;
+    let since = modified.duration_since(UNIX_EPOCH).ok()?;
+    Some(since.as_millis() as u64)
+}
+
+/// `stat(path)`: `(modified, len)` of text_files.rs, or `None` when the metadata or its time is unavailable.
+pub fn disk_stat(path: &Path) -> Option<DiskStat> {
+    let metadata = std::fs::metadata(path).ok()?;
+    Some(DiskStat { mtime_ms: modified_ms(&metadata)?, size: metadata.len() })
+}
+
+/// Why a write failed: the `FileOperationResult` the save error message depends on, or another error's message.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum SaveError {
+    ModifiedSince,
+    /// `FILE_WRITE_LOCKED`, after a write with `unlock` when it is true.
+    WriteLocked { tried_unlock: bool },
+    PermissionDenied,
+    Other(String),
+}
+
+/// `ITextFileSaveOptions` without GPUI's close origin, destination, pending token and the two stages this
+/// service does not run. `force` writes a clean model too, `skip_participants` skips the save participants,
+/// `ignore_modified_since` overwrites a newer file and `unlock` gives the owner write permission first.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct SaveOptions {
+    pub force: bool,
+    pub skip_participants: bool,
+    pub ignore_modified_since: bool,
+    pub unlock: bool,
+}
+
+/// What a save or Save As did, or what the window still has to do before it can finish.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum SaveOutcome {
+    Saved { bytes: usize, created: bool },
+    /// A clean model without `force`; `finish_save` of upstream accepts this as saved.
+    SkippedClean,
+    NoModel,
+    /// The model's read-only flag or a read-only path setting refused the save (upstream returns false silently).
+    Refused,
+    /// Saving a plain untitled draft needs the Save As dialog.
+    NeedsDestination,
+    /// The window must show these confirmations; `save_as_confirmed` continues when they were accepted.
+    NeedsConfirmation(SaveAsConfirmations),
+    /// A settings/preferences placeholder or a provider without portable persistence here.
+    UnsupportedScheme,
+    Failed(SaveError),
+}
+
+impl SaveOutcome {
+    pub fn is_saved(&self) -> bool {
+        matches!(self, SaveOutcome::Saved { .. })
+    }
+}
+
+/// An action of the save error notification (`notifications::Action`): the action id, its label and the command
+/// it runs. `command` is the id itself except for Configure, which runs `workbench.action.openSettings` with the
+/// `files.saveConflictResolution` setting id in `argument`. `elevated` is the boolean `unlock` argument only the
+/// elevated save action carries.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct NoticeAction {
+    pub id: &'static str,
+    pub label: &'static str,
+    pub command: &'static str,
+    pub argument: Option<&'static str>,
+    pub elevated: Option<bool>,
+}
+
+/// `textFileSaveErrorHandler.ts` notification: one per model, keyed by `ModelKey::resource()`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SaveErrorNotice {
+    /// `Notification.id = hash(model.resource)` in upstream: the resource key of the model.
+    pub id: String,
+    pub message: String,
+    pub primary: Vec<NoticeAction>,
+    pub secondary: Vec<NoticeAction>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SaveAsConfirmation {
+    pub message: String,
+    pub detail: String,
+    pub primary: String,
+}
+
+/// `confirmMakeWriteable` is answered before `confirmOverwrite` asks, so `readonly` comes first.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct SaveAsConfirmations {
+    pub readonly: Option<SaveAsConfirmation>,
+    pub replace: Option<SaveAsConfirmation>,
+}
+
+impl SaveAsConfirmations {
+    pub fn any(&self) -> bool {
+        self.readonly.is_some() || self.replace.is_some()
+    }
+}
+
+/// Why a file editor's placeholder model has no text (`editorPlaceholder.ts`'s OpenError).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum OpenError {
+    Failed,
+    NotFound,
+    TooLarge(u64),
+    Binary(u64),
+}
+
+fn open_error_for(error: &std::io::Error) -> OpenError {
+    if error.kind() == std::io::ErrorKind::NotFound { OpenError::NotFound } else { OpenError::Failed }
+}
+
+/// The bytes of a disk document decoded as `read_document` does: detected encoding, text, and its stat when known.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LoadedFile {
+    pub text: String,
+    pub encoding: String,
+    pub stat: Option<DiskStat>,
+}
+
+/// `Workbench.read_document` for the disk: read the bytes, detect the encoding and decode; the error stays the
+/// `std::io::Error` so `do_save_as` can show its message.
+pub fn read_document(path: &Path) -> Result<LoadedFile, std::io::Error> {
+    let bytes = std::fs::read(path)?;
+    let detected = crate::text_encoding::detect(&bytes);
+    let encoding = detected.encoding.unwrap_or(crate::text_encoding::UTF8).to_owned();
+    let text = crate::text_encoding::decode(&bytes, &encoding);
+    Ok(LoadedFile { text, encoding, stat: disk_stat(path) })
+}
+
+/// `read_file_editor_document` of text_files.rs: a file over the limit (unless `unlimited`), a file that looks
+/// binary (unless `as_text`) or a file that does not read is an `OpenError` for the editor placeholder.
+pub fn read_file_editor_document(path: &Path, unlimited: bool, as_text: bool, limit_mb: u64) -> Result<LoadedFile, OpenError> {
+    let metadata = match std::fs::metadata(path) {
+        Ok(metadata) => metadata,
+        Err(error) => return Err(open_error_for(&error)),
+    };
+    if !unlimited && metadata.len() > limit_mb.saturating_mul(1024 * 1024) {
+        return Err(OpenError::TooLarge(metadata.len()));
+    }
+    let bytes = match std::fs::read(path) {
+        Ok(bytes) => bytes,
+        Err(error) => return Err(open_error_for(&error)),
+    };
+    let detected = crate::text_encoding::detect(&bytes);
+    if !as_text && detected.seems_binary {
+        return Err(OpenError::Binary(bytes.len() as u64));
+    }
+    let encoding = detected.encoding.unwrap_or(crate::text_encoding::UTF8).to_owned();
+    let text = crate::text_encoding::decode(&bytes, &encoding);
+    Ok(LoadedFile { text, encoding, stat: disk_stat(path) })
+}
+
+/// `write_error` of text_files.rs: no permission on a file without the owner's write bit is `FILE_WRITE_LOCKED`.
+pub fn classify_write_error(path: &Path, error: &std::io::Error, tried_unlock: bool) -> SaveError {
+    if error.kind() != std::io::ErrorKind::PermissionDenied {
+        return SaveError::Other(error.to_string());
+    }
+    match std::fs::metadata(path) {
+        Ok(metadata) if crate::file_service::disk::write_locked(&metadata) => SaveError::WriteLocked { tried_unlock },
+        _ => SaveError::PermissionDenied,
+    }
+}
+
+/// `unlock` on Linux: give the owner the write bit again. Errors that only a log needs are the caller's.
+pub fn unlock(path: &Path) -> std::io::Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+    let mut permissions = std::fs::metadata(path)?.permissions();
+    let mode = PermissionsExt::mode(&permissions);
+    if mode & 0o200 == 0 {
+        PermissionsExt::set_mode(&mut permissions, mode | 0o200);
+        std::fs::set_permissions(path, permissions)?;
+    }
+    Ok(())
+}
+
+fn action(id: &'static str, label: &'static str) -> NoticeAction {
+    NoticeAction { id, label, command: id, argument: None, elevated: None }
+}
+
+fn configure_action() -> NoticeAction {
+    NoticeAction {
+        id: CMD_CONFIGURE_SAVE_CONFLICT,
+        label: "Configure",
+        command: CMD_OPEN_SETTINGS,
+        argument: Some(SAVE_CONFLICT_SETTING),
+        elevated: None,
+    }
+}
+
+fn elevated(label: &'static str, unlock_argument: bool) -> NoticeAction {
+    NoticeAction { id: CMD_SAVE_MODEL_ELEVATED, label, command: CMD_SAVE_MODEL_ELEVATED, argument: None, elevated: Some(unlock_argument) }
+}
+
+fn target_name(path: &Path) -> String {
+    match path.file_name() {
+        Some(name) => name.to_string_lossy().into_owned(),
+        None => path.to_string_lossy().into_owned(),
+    }
+}
+
+/// `textFileSaveErrorHandler.onSaveError`: the severity is always Error, so a notice only carries the message
+/// and the actions. The `other` branch's elevated action id and unlock argument match upstream even though
+/// this build has no sudo helper.
+pub fn save_error_notice(resource: &str, name: &str, error: &SaveError) -> SaveErrorNotice {
+    let (message, primary, secondary) = match error {
+        SaveError::ModifiedSince => (
+            conflict_message(name),
+            vec![action(CMD_RESOLVE_CONFLICT, "Compare"), action(CMD_SAVE_IGNORE_MODIFIED_SINCE, "Overwrite")],
+            vec![configure_action()],
+        ),
+        SaveError::WriteLocked { tried_unlock: true } => (
+            format!("Failed to save '{name}': File is read-only. Select 'Overwrite as Sudo' to retry as superuser."),
+            vec![elevated("Overwrite as Sudo...", true), action(CMD_SAVE_MODEL_AS, "Save As..."), action(CMD_REVERT_MODEL, "Revert")],
+            Vec::new(),
+        ),
+        SaveError::WriteLocked { tried_unlock: false } => (
+            locked_message(name),
+            vec![action(CMD_UNLOCK, "Overwrite"), action(CMD_SAVE_MODEL_AS, "Save As..."), action(CMD_REVERT_MODEL, "Revert")],
+            Vec::new(),
+        ),
+        SaveError::PermissionDenied => (
+            format!("Failed to save '{name}': Insufficient permissions. Select 'Retry as Sudo' to retry as superuser."),
+            vec![elevated("Retry as Sudo...", false), action(CMD_SAVE_MODEL_AS, "Save As..."), action(CMD_REVERT_MODEL, "Revert")],
+            Vec::new(),
+        ),
+        SaveError::Other(text) => (
+            format!("Failed to save '{name}': {text}"),
+            vec![action(CMD_SAVE_MODEL, "Retry"), action(CMD_SAVE_MODEL_AS, "Save As..."), action(CMD_REVERT_MODEL, "Revert")],
+            Vec::new(),
+        ),
+    };
+    SaveErrorNotice { id: resource.to_owned(), message, primary, secondary }
+}
+
+/// The `textFileEditorModel.ts` model state for one open resource. `file` is the migrated single-model
+/// decision type (`text_file_model::TextFile`); `stat` is the stat of the version the editor last saw, the
+/// entry `TextFiles.stats` keeps in upstream.
+pub struct OpenTextFile {
+    pub file: TextFile,
+    pub stat: Option<DiskStat>,
+    /// untitledTextEditorModel.ts `associatedFile`: the draft is tied to the file at its path.
+    pub associated_file: bool,
+    /// `host_reference`: the host's reference to the file once the untitled draft has one.
+    pub host_reference: Option<PathBuf>,
+    /// `editorPlaceholder.ts`'s OpenError of an empty placeholder model.
+    pub open_error: Option<OpenError>,
+}
+
+impl OpenTextFile {
+    pub fn is_dirty(&self) -> bool {
+        self.file.editor.is_dirty()
+    }
+
+    pub fn is_orphan(&self) -> bool {
+        self.file.orphan
+    }
+
+    pub fn is_placeholder(&self) -> bool {
+        self.open_error.is_some()
+    }
+}
+
+/// The settings the service reads at the point upstream reads its configuration service.
+#[derive(Clone, Debug, PartialEq)]
+pub struct TextFileSettings {
+    /// `files.saveConflictResolution != "overwriteFileOnDisk"`.
+    pub prevent_conflicts: bool,
+    /// `workbench.editor.closeOnFileDelete`.
+    pub close_on_file_delete: bool,
+    /// `files.defaultLanguage`.
+    pub default_language: Option<String>,
+    /// Languages the language service knows: `untitled_language` keeps only these ids, and the language
+    /// dropped from an association becomes plaintext.
+    pub registered_languages: Vec<String>,
+    /// `Languages.suggest_file_name`: the extensions (with their dot, primary first) of each language.
+    pub language_extensions: HashMap<String, Vec<String>>,
+    /// The file names a language owns (for example `Dockerfile`), used when no extension applies.
+    pub language_filenames: HashMap<String, Vec<String>>,
+    /// `workbench.editor.untitled.labelFormat != "name"`: content-derived untitled names.
+    pub untitled_label_from_content: bool,
+    /// `workbench.editorLargeFileConfirmation`, in MiB.
+    pub large_file_limit_mb: u64,
+}
+
+impl Default for TextFileSettings {
+    fn default() -> Self {
+        TextFileSettings {
+            prevent_conflicts: true,
+            close_on_file_delete: false,
+            default_language: None,
+            registered_languages: Vec::new(),
+            language_extensions: HashMap::new(),
+            language_filenames: HashMap::new(),
+            untitled_label_from_content: true,
+            large_file_limit_mb: DEFAULT_LARGE_FILE_LIMIT_MB,
+        }
+    }
+}
+
+impl TextFileSettings {
+    /// `files.saveConflictResolution`: `Some("overwriteFileOnDisk")` turns conflict prevention off.
+    pub fn set_conflict_resolution(&mut self, resolution: Option<&str>) {
+        self.prevent_conflicts = resolution != Some(SAVE_CONFLICT_OVERWRITE);
+    }
+
+    /// `workbench.editor.untitled.labelFormat`: `"name"` keeps the `Untitled-N` path as the label.
+    pub fn set_untitled_label_format(&mut self, format: Option<&str>) {
+        self.untitled_label_from_content = format != Some(UNTITLED_LABEL_NAME);
+    }
+
+    /// Register a language with the extensions and file names it suggests for a save (`Languages`).
+    pub fn register_language(&mut self, id: &str, extensions: &[&str], filenames: &[&str]) {
+        if !self.registered_languages.iter().any(|known| known == id) {
+            self.registered_languages.push(id.to_owned());
+        }
+        if !extensions.is_empty() {
+            self.language_extensions.insert(id.to_owned(), extensions.iter().map(|extension| extension.to_string()).collect());
+        }
+        if !filenames.is_empty() {
+            self.language_filenames.insert(id.to_owned(), filenames.iter().map(|name| name.to_string()).collect());
+        }
+    }
+
+    pub fn is_registered(&self, id: &str) -> bool {
+        self.registered_languages.iter().any(|known| known == id)
+    }
+
+    /// `Languages::suggest_file_name`: a name with an extension the language owns stays; otherwise its
+    /// extension comes from the language's primary extension (replacing another one), or its file name list.
+    pub fn suggest_file_name(&self, id: &str, untitled_name: &str) -> String {
+        if !self.is_registered(id) {
+            return untitled_name.to_owned();
+        }
+        let extension: &str = match untitled_name.rfind('.') {
+            Some(dot) if dot > 0 => &untitled_name[dot..],
+            _ => "",
+        };
+        if let Some(extensions) = self.language_extensions.get(id) {
+            if extensions.iter().any(|known| known == extension) {
+                return untitled_name.to_owned();
+            }
+            if let Some(primary) = extensions.first() {
+                if extension.is_empty() {
+                    return format!("{untitled_name}{primary}");
+                }
+                let stem = match untitled_name.find(extension) {
+                    Some(at) => &untitled_name[..at],
+                    None => untitled_name,
+                };
+                return format!("{stem}{primary}");
+            }
+        }
+        if let Some(filenames) = self.language_filenames.get(id) {
+            if filenames.iter().any(|name| name == untitled_name) {
+                return untitled_name.to_owned();
+            }
+            if let Some(first) = filenames.first() {
+                return first.clone();
+            }
+        }
+        untitled_name.to_owned()
+    }
+}
+
+struct PendingSave {
+    id: u64,
+    path: PathBuf,
+}
+
+/// The state `close_destination` compares: the target's path and its stat when it exists.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CloseDestination {
+    pub path: PathBuf,
+    pub stat: Option<DiskStat>,
+}
+
+/// What `onDidFilesChange` did for one model's change.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FileChangeOutcome {
+    NoModel,
+    Ignored,
+    Reloaded,
+    OrphanCleared,
+    Orphaned,
+    Closed,
+    Reopened,
+}
+
+/// What the delete confirmation of `file_deleted` did.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FileDeletedOutcome {
+    NoModel,
+    AlreadyOrphaned,
+    Orphaned,
+    Closed,
+}
+
+/// The workbench-wide text file service: open models, their stats, the save error notices, read-only paths,
+/// provider reload generations and pending saves. One instance is a workbench's `TextFiles` state.
+pub struct TextFileService {
+    pub settings: TextFileSettings,
+    /// The save participants of `files.*` settings: whitespace trimming and final newline insertion.
+    pub participants: SaveParticipants,
+    /// The saved notification of each model by `ModelKey::resource()`, like `textFileSaveErrorHandler.ts messages`.
+    pub last_notice: Option<SaveErrorNotice>,
+    /// `activeConflictResolutionResource`: a save from this conflict editor shows its help again.
+    pub active_conflict_path: Option<PathBuf>,
+    models: HashMap<ModelKey, OpenTextFile>,
+    save_errors: HashMap<String, SaveErrorNotice>,
+    readonly_paths: HashSet<PathBuf>,
+    provider_reload_generations: HashMap<ModelKey, u64>,
+    next_provider_reload: u64,
+    pending_saves: Vec<PendingSave>,
+    next_pending_save: u64,
+    conflict_help_requests: usize,
+}
+
+impl Default for TextFileService {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl TextFileService {
+    pub fn new() -> Self {
+        TextFileService {
+            settings: TextFileSettings::default(),
+            participants: default_participants(),
+            last_notice: None,
+            active_conflict_path: None,
+            models: HashMap::new(),
+            save_errors: HashMap::new(),
+            readonly_paths: HashSet::new(),
+            provider_reload_generations: HashMap::new(),
+            next_provider_reload: 0,
+            pending_saves: Vec::new(),
+            next_pending_save: 0,
+            conflict_help_requests: 0,
+        }
+    }
+
+    pub fn model(&self, key: &ModelKey) -> Option<&OpenTextFile> {
+        self.models.get(key)
+    }
+
+    /// Mutable access to a model for the flags the workbench sets outside a save: `file.readonly`,
+    /// `file.preferred_language`, `associated_file`, `host_reference` and the placeholder error.
+    pub fn model_mut(&mut self, key: &ModelKey) -> Option<&mut OpenTextFile> {
+        self.models.get_mut(key)
+    }
+
+    pub fn editor_mut(&mut self, key: &ModelKey) -> Option<&mut Editor> {
+        match self.models.get_mut(key) {
+            Some(model) => Some(&mut model.file.editor),
+            None => None,
+        }
+    }
+
+    pub fn contains(&self, key: &ModelKey) -> bool {
+        self.models.contains_key(key)
+    }
+
+    pub fn is_dirty(&self, key: &ModelKey) -> bool {
+        match self.models.get(key) {
+            Some(model) => model.file.editor.is_dirty(),
+            None => false,
+        }
+    }
+
+    pub fn open_count(&self) -> usize {
+        self.models.len()
+    }
+
+    /// Every open model key, sorted, so a caller can iterate deterministically.
+    pub fn keys(&self) -> Vec<ModelKey> {
+        let mut keys: Vec<ModelKey> = self.models.keys().cloned().collect();
+        keys.sort_by(|left, right| left.resource().cmp(&right.resource()));
+        keys
+    }
+
+    // ---- Read-only path settings, language, preferred language -----------------------------------------
+
+    /// A path the workbench's read-only settings mark (upstream `readonly_overrides` / `self.readonly`).
+    pub fn set_path_readonly(&mut self, path: &Path, readonly: bool) {
+        if readonly {
+            self.readonly_paths.insert(path.to_path_buf());
+        } else {
+            self.readonly_paths.remove(path);
+        }
+    }
+
+    pub fn is_path_readonly(&self, path: &Path) -> bool {
+        if self.readonly_paths.contains(path) {
+            return true;
+        }
+        match self.models.get(&ModelKey::file(path)) {
+            Some(model) => model.file.readonly,
+            None => false,
+        }
+    }
+
+    /// The model's read-only flag or a read-only path setting: upstream's `readonly(scheme, path)`.
+    pub fn is_readonly(&self, key: &ModelKey) -> bool {
+        match self.models.get(key) {
+            Some(model) => model.file.readonly || self.readonly_paths.contains(&key.path),
+            None => self.readonly_paths.contains(&key.path),
+        }
+    }
+
+    /// `setPreferredLanguageId`: a language the user picked is no longer changed by `files.associations`.
+    pub fn mark_preferred_language(&mut self, key: &ModelKey) -> bool {
+        match self.models.get_mut(key) {
+            Some(model) => {
+                model.file.preferred_language = true;
+                true
+            }
+            None => false,
+        }
+    }
+
+    /// `set_model_language`: set the editor's language, optionally as the preferred one.
+    pub fn set_language(&mut self, key: &ModelKey, language: &str, preferred: bool) -> bool {
+        match self.models.get_mut(key) {
+            Some(model) => {
+                model.file.editor.set_language(language);
+                if preferred {
+                    model.file.preferred_language = true;
+                }
+                true
+            }
+            None => false,
+        }
+    }
+
+    /// `onDidChangeFilesAssociation` for one model: a model without a preferred language takes the language its
+    /// name and first line give now. Answers the new language when it changed.
+    pub fn reassign_language(&mut self, key: &ModelKey, detected: &str) -> Option<String> {
+        let model = self.models.get_mut(key)?;
+        let language = model.file.reassigned_language(detected)?;
+        model.file.editor.set_language(&language);
+        Some(language)
+    }
+
+    // ---- Untitled drafts ---------------------------------------------------------------------------------
+
+    pub fn untitled_name(index: usize) -> String {
+        format!("{UNTITLED_PREFIX}{index}")
+    }
+
+    /// The first free `Untitled-N` among the open untitled models (`untitled_document` in text_files.rs).
+    pub fn free_untitled_name(&self) -> String {
+        let mut index = 1usize;
+        while index <= self.models.len() + 1 {
+            let name = Self::untitled_name(index);
+            if !self.models.contains_key(&ModelKey::untitled(name.as_str())) {
+                return name;
+            }
+            index += 1;
+        }
+        Self::untitled_name(self.models.len() + 1)
+    }
+
+    /// `untitled_language` / `untitledTextEditorService.massageOptions`: the explicit language, else
+    /// `files.defaultLanguage` (`${activeEditorLanguage}` is the active editor's language), kept only when the
+    /// language service knows the id. Unknown ids and an empty default are plaintext (`None`).
+    pub fn untitled_language(&self, language: Option<&str>, active_language: Option<&str>) -> Option<String> {
+        let configured = match &self.settings.default_language {
+            Some(value) => Some(value.as_str()),
+            None => None,
+        };
+        let chosen = match language.or(configured) {
+            Some(value) if !value.is_empty() => value,
+            _ => return None,
+        };
+        let resolved = if chosen == ACTIVE_EDITOR_LANGUAGE {
+            match active_language {
+                Some(value) => value,
+                None => return None,
+            }
+        } else {
+            chosen
+        };
+        if self.settings.is_registered(resolved) { Some(resolved.to_owned()) } else { None }
+    }
+
+    /// `editorService.openEditor` for a new untitled model: the first free `Untitled-N` name and the language.
+    pub fn open_untitled(&mut self, language: Option<&str>, active_language: Option<&str>) -> ModelKey {
+        let name = self.free_untitled_name();
+        let key = ModelKey::untitled(name.as_str());
+        let chosen = self.untitled_language(language, active_language);
+        let mut model = build_model(&key, "", crate::text_encoding::UTF8, None, "\n");
+        if let Some(language) = chosen {
+            model.file.editor.set_language(&language);
+        }
+        self.models.insert(key.clone(), model);
+        key
+    }
+
+    /// `untitledTextEditorService.associate`: tie the draft to a file at `target`; the model's path becomes the
+    /// target (upstream save_untitled then calls save_as_to with the same path as source and target).
+    pub fn associate_untitled(&mut self, name: &str, target: &Path) -> Option<ModelKey> {
+        let old = ModelKey::untitled(name);
+        let mut model = self.models.remove(&old)?;
+        model.associated_file = true;
+        model.host_reference = Some(target.to_path_buf());
+        let key = ModelKey::untitled(target);
+        self.save_errors.remove(&old.resource());
+        self.provider_reload_generations.remove(&old);
+        self.models.insert(key.clone(), model);
+        Some(key)
+    }
+
+    // ---- Disk reads and model lifecycle ------------------------------------------------------------------
+
+    fn insert_placeholder(&mut self, key: ModelKey, error: OpenError) {
+        let mut model = build_model(&key, "", crate::text_encoding::UTF8, None, "\n");
+        model.open_error = Some(error);
+        self.models.insert(key, model);
+    }
+
+    fn open_on_disk(&mut self, key: ModelKey) -> Result<ModelKey, OpenError> {
+        if self.models.contains_key(&key) {
+            return Ok(key);
+        }
+        let loaded = match read_document(&key.path) {
+            Ok(loaded) => loaded,
+            Err(error) => return Err(open_error_for(&error)),
+        };
+        let eol = preferred_eol(&loaded.text);
+        let model = build_model(&key, &loaded.text, &loaded.encoding, loaded.stat, eol);
+        self.models.insert(key.clone(), model);
+        Ok(key)
+    }
+
+    /// `read_document("file", path)` as a model: the text's detected encoding and EOL and the disk stat of the
+    /// version the editor sees. A second call for an open model returns the existing model.
+    pub fn open_file(&mut self, path: &Path) -> Result<ModelKey, OpenError> {
+        let key = ModelKey::file(path);
+        self.open_on_disk(key)
+    }
+
+    /// The `vscode-userdata` model of the same path (`FileUserDataProvider` reads the disk too).
+    pub fn open_user_data_file(&mut self, path: &Path) -> Result<ModelKey, OpenError> {
+        let key = ModelKey::new(USER_DATA_SCHEME, path);
+        self.open_on_disk(key)
+    }
+
+    /// A file editor's document as `TextFileEditor.setInput` resolves it: over the large-file confirmation limit
+    /// (unless `unlimited`), binary (unless `as_text`) or unreadable files open an empty placeholder model with
+    /// its `OpenError`. `as_text` sets the binary text-file language, as upstream's BINARY_TEXT_FILE_MODE does.
+    pub fn open_file_editor(&mut self, path: &Path, unlimited: bool, as_text: bool) -> ModelKey {
+        let key = ModelKey::file(path);
+        if self.models.contains_key(&key) {
+            return key;
+        }
+        match read_file_editor_document(path, unlimited, as_text, self.settings.large_file_limit_mb) {
+            Ok(loaded) => {
+                let eol = preferred_eol(&loaded.text);
+                let mut model = build_model(&key, &loaded.text, &loaded.encoding, loaded.stat, eol);
+                if as_text {
+                    model.file.editor.set_language(crate::language_registry::BINARY_TEXT_FILE_MODE);
+                }
+                self.models.insert(key.clone(), model);
+            }
+            Err(error) => self.insert_placeholder(key.clone(), error),
+        }
+        key
+    }
+
+    /// A model of a provider that is neither the disk nor untitled, whose text the extension host resolved
+    /// (`editors.open_model(TextDocument)` upstream, e.g. a `git:` resource). Provider models are clean at
+    /// creation, so `begin_provider_reload` can guard their refresh.
+    pub fn open_provider_model(&mut self, key: &ModelKey, text: &str, language: Option<&str>) -> bool {
+        if key.is_on_disk() || key.is_untitled() || self.models.contains_key(key) {
+            return false;
+        }
+        let eol = preferred_eol(text);
+        let mut model = build_model(key, text, crate::text_encoding::UTF8, None, eol);
+        if let Some(language) = language {
+            model.file.editor.set_language(language);
+        }
+        self.models.insert(key.clone(), model);
+        true
+    }
+
+    /// `reopen_file_editor`: read the file again into the existing model and clear its placeholder error. A read
+    /// failure keeps the text and records the error again.
+    pub fn reopen_file_editor(&mut self, key: &ModelKey) -> bool {
+        if !key.is_on_disk() || !self.models.contains_key(key) {
+            return false;
+        }
+        let loaded = match read_document(&key.path) {
+            Ok(loaded) => loaded,
+            Err(error) => {
+                if let Some(model) = self.models.get_mut(key) {
+                    model.open_error = Some(open_error_for(&error));
+                }
+                return false;
+            }
+        };
+        self.update_model(key, &loaded.text, true);
+        if let Some(model) = self.models.get_mut(key) {
+            model.file.encoding = loaded.encoding;
+            model.stat = loaded.stat;
+            if let Some(stat) = loaded.stat {
+                model.file.mtime = stat.mtime_ms;
+                model.file.size = stat.size;
+            }
+            model.open_error = None;
+            model.file.orphan = false;
+            model.file.editor.mark_saved();
+        }
+        true
+    }
+
+    fn forget_model(&mut self, key: &ModelKey) -> Option<OpenTextFile> {
+        let model = self.models.remove(key)?;
+        self.save_errors.remove(&key.resource());
+        self.provider_reload_generations.remove(key);
+        Some(model)
+    }
+
+    /// Close a model's editor: the model goes, and its save error and provider generations are pruned
+    /// (`text_files_editors_changed` does this for stats and orphan state upstream). Whether the close needs a
+    /// "save changes?" prompt is the editor's business.
+    pub fn close_model(&mut self, key: &ModelKey) -> bool {
+        self.forget_model(key).is_some()
+    }
+
+    // ---- Save --------------------------------------------------------------------------------------------
+
+    fn publish_save_error(&mut self, key: &ModelKey, error: SaveError) -> Option<SaveErrorNotice> {
+        if error == SaveError::ModifiedSince && self.active_conflict_path.as_ref().map_or(false, |path| path == &key.path) {
+            self.conflict_help_requests += 1;
+            return None;
+        }
+        let notice = save_error_notice(&key.resource(), &key.name(), &error);
+        self.save_errors.insert(key.resource(), notice.clone());
+        self.last_notice = Some(notice.clone());
+        Some(notice)
+    }
+
+    /// The open save error notification of a model, if any.
+    pub fn save_error(&self, key: &ModelKey) -> Option<&SaveErrorNotice> {
+        self.save_errors.get(&key.resource())
+    }
+
+    /// `onFileSavedOrReverted`: the model's save error notification closes.
+    pub fn clear_save_error(&mut self, key: &ModelKey) -> Option<SaveErrorNotice> {
+        self.save_errors.remove(&key.resource())
+    }
+
+    pub fn save_error_count(&self) -> usize {
+        self.save_errors.len()
+    }
+
+    /// How many saves from the active conflict editor asked to show its help again.
+    pub fn conflict_help_requests(&self) -> usize {
+        self.conflict_help_requests
+    }
+
+    /// `save_model_with` for a disk model: an untitled draft asks for a path (Save As), a clean model is written
+    /// only with `force`, a read-only one is refused, save participants run first unless skipped, the stale check
+    /// compares the last seen stat with the disk's, and the write marks the model clean up to the written text.
+    pub fn save(&mut self, key: &ModelKey, options: &SaveOptions) -> SaveOutcome {
+        if key.scheme == SETTINGS_SCHEME {
+            return SaveOutcome::SkippedClean;
+        }
+        if key.scheme == SEARCH_SCHEME
+            || key.scheme == TRUSTED_DOMAINS_SCHEME
+            || key.scheme == WEBVIEW_PANEL_SCHEME
+            || key.scheme == LAYOUT_SETTINGS_SCHEME
+            || key.scheme == CONFLICT_RESOLUTION_SCHEME
+        {
+            return SaveOutcome::UnsupportedScheme;
+        }
+        if key.is_untitled() {
+            let associated = match self.models.get(key) {
+                Some(model) => model.associated_file,
+                None => return SaveOutcome::NoModel,
+            };
+            if !associated {
+                return SaveOutcome::NeedsDestination;
+            }
+            let target = key.path.clone();
+            return self.save_as(key, &target, options, false);
+        }
+        if key.is_on_disk() {
+            return self.save_model(key, options);
+        }
+        SaveOutcome::UnsupportedScheme
+    }
+
+    fn save_model(&mut self, key: &ModelKey, options: &SaveOptions) -> SaveOutcome {
+        let dirty = match self.models.get(key) {
+            Some(model) => model.file.editor.is_dirty(),
+            None => return SaveOutcome::NoModel,
+        };
+        if !options.force && !dirty {
+            return SaveOutcome::SkippedClean;
+        }
+        if self.is_readonly(key) {
+            return SaveOutcome::Refused;
+        }
+        // textFileEditorModel.ts doSave: the edits so far undo as one step back to the saved text.
+        if let Some(model) = self.models.get_mut(key) {
+            model.file.editor.push_undo_stop();
+        }
+        if !options.skip_participants {
+            let participants = &self.participants;
+            if let Some(model) = self.models.get_mut(key) {
+                model.file.editor.run_save_participants(participants, |_, _| false);
+            }
+        }
+        let current = disk_stat(&key.path);
+        let conflict = match (self.models.get(key), current) {
+            (Some(model), Some(disk)) => {
+                model.stat.map_or(false, |seen| {
+                    self.settings.prevent_conflicts
+                        && !options.ignore_modified_since
+                        && seen.mtime_ms < disk.mtime_ms
+                        && seen.size != disk.size
+                })
+            }
+            _ => false,
+        };
+        if conflict {
+            let error = SaveError::ModifiedSince;
+            self.publish_save_error(key, error.clone());
+            return SaveOutcome::Failed(error);
+        }
+        let (text, encoding) = match self.models.get(key) {
+            Some(model) => (model.file.editor.document().text(), model.file.encoding.clone()),
+            None => return SaveOutcome::NoModel,
+        };
+        let bytes = crate::text_encoding::encode(&text, &encoding, crate::text_encoding::has_bom(&encoding));
+        if options.unlock {
+            let _ = unlock(&key.path);
+        }
+        let created = !key.path.exists();
+        match std::fs::write(&key.path, &bytes) {
+            Err(error) => {
+                let save_error = classify_write_error(&key.path, &error, options.unlock);
+                self.publish_save_error(key, save_error.clone());
+                SaveOutcome::Failed(save_error)
+            }
+            Ok(()) => {
+                let stat = disk_stat(&key.path);
+                if let Some(model) = self.models.get_mut(key) {
+                    model.stat = stat;
+                    match stat {
+                        Some(stat) => {
+                            model.file.mtime = stat.mtime_ms;
+                            model.file.size = stat.size;
+                        }
+                        None => model.file.size = bytes.len() as u64,
+                    }
+                    model.file.orphan = false;
+                    model.file.editor.mark_saved();
+                }
+                self.clear_save_error(key);
+                SaveOutcome::Saved { bytes: bytes.len(), created }
+            }
+        }
+    }
+
+    // ---- Save As -----------------------------------------------------------------------------------------
+
+    /// The confirmations `save_as_to` shows: a read-only target ("Save Anyway") and, for an associated untitled
+    /// draft overwritten at its own path, the folder's existing file ("Replace"). `skip_dialogs` skips both.
+    pub fn save_as_confirmations(&self, source: &ModelKey, target: &Path) -> SaveAsConfirmations {
+        let mut confirmations = SaveAsConfirmations::default();
+        let name = target_name(target);
+        if self.is_path_readonly(target) {
+            confirmations.readonly = Some(SaveAsConfirmation {
+                message: format!("'{name}' is marked as read-only. Do you want to save anyway?"),
+                detail: "Paths can be configured as read-only via settings.".to_owned(),
+                primary: "&&Save Anyway".to_owned(),
+            });
+        }
+        let associated = match self.models.get(source) {
+            Some(model) => source.is_untitled() && model.associated_file,
+            None => false,
+        };
+        if associated && target == source.path.as_path() && target.exists() {
+            let folder = target.parent().and_then(|parent| parent.file_name()).unwrap_or_default().to_string_lossy().into_owned();
+            confirmations.replace = Some(SaveAsConfirmation {
+                message: format!("'{name}' already exists. Do you want to replace it?"),
+                detail: format!("A file or folder with the name '{name}' already exists in the folder '{folder}'. Replacing it will overwrite its current contents."),
+                primary: "&&Replace".to_owned(),
+            });
+        }
+        confirmations
+    }
+
+    /// `saveAs(source, target)`: the source's own file saves in place; otherwise the target's read-only and
+    /// replacement confirmations come first (unless `skip_dialogs`), then `do_save_as`.
+    pub fn save_as(&mut self, source: &ModelKey, target: &Path, options: &SaveOptions, skip_dialogs: bool) -> SaveOutcome {
+        if source.scheme == SETTINGS_SCHEME {
+            return SaveOutcome::SkippedClean;
+        }
+        if !self.models.contains_key(source) {
+            return SaveOutcome::NoModel;
+        }
+        if !source.is_on_disk() && !source.is_untitled() {
+            return SaveOutcome::UnsupportedScheme;
+        }
+        if source.is_on_disk() && source.path == target {
+            let mut forced = options.clone();
+            forced.force = true;
+            return self.save_model(source, &forced);
+        }
+        let confirmations = self.save_as_confirmations(source, target);
+        if !skip_dialogs && confirmations.any() {
+            return SaveOutcome::NeedsConfirmation(confirmations);
+        }
+        // save_as_to drops the read-only override before do_save_as once the confirmation is accepted
+        // (or skipped), so the target is writable for this save.
+        if confirmations.readonly.is_some() {
+            self.readonly_paths.remove(target);
+        }
+        self.do_save_as(source, target, options)
+    }
+
+    /// `save_as_to` after the user accepted its confirmations: the read-only override of the target is dropped
+    /// and the Save As proceeds.
+    pub fn save_as_confirmed(&mut self, source: &ModelKey, target: &Path, options: &SaveOptions) -> SaveOutcome {
+        self.readonly_paths.remove(target);
+        self.do_save_as(source, target, options)
+    }
+
+    /// `doSaveAsTextFile` / `editorService.saveAs`: the target's model takes the source's text, encoding, EOL,
+    /// indentation and (when the target is plaintext) language and is saved; the source reverts and, when it was
+    /// an untitled draft, is disposed. The window moves the editor over to the target itself.
+    fn do_save_as(&mut self, source: &ModelKey, target: &Path, options: &SaveOptions) -> SaveOutcome {
+        if source.is_on_disk() && source.path == target {
+            let mut forced = options.clone();
+            forced.force = true;
+            return self.save_model(source, &forced);
+        }
+        let (text, encoding, language, indentation, eol) = {
+            let Some(model) = self.models.get(source) else { return SaveOutcome::NoModel };
+            let document = model.file.editor.document();
+            let eol = if document.eol() == "\r\n" { "\r\n" } else { "\n" };
+            (document.text(), model.file.encoding.clone(), document.language_id().to_owned(), document.indentation(), eol)
+        };
+        let target_key = ModelKey::file(target);
+        if !self.models.contains_key(&target_key) {
+            if target.exists() {
+                match read_document(target) {
+                    Ok(loaded) => {
+                        let target_eol = preferred_eol(&loaded.text);
+                        let model = build_model(&target_key, &loaded.text, &loaded.encoding, loaded.stat, target_eol);
+                        self.models.insert(target_key.clone(), model);
+                    }
+                    Err(error) => {
+                        let save_error = SaveError::Other(error.to_string());
+                        self.publish_save_error(&target_key, save_error.clone());
+                        return SaveOutcome::Failed(save_error);
+                    }
+                }
+            } else {
+                let model = build_model(&target_key, "", &encoding, None, "\n");
+                self.models.insert(target_key.clone(), model);
+            }
+        }
+        let target_eol: String = match self.models.get(&target_key) {
+            Some(model) => model.file.editor.document().eol().to_owned(),
+            None => return SaveOutcome::NoModel,
+        };
+        if target_eol != eol {
+            if let Some(model) = self.models.get_mut(&target_key) {
+                let language_before = model.file.editor.document().language_id().to_owned();
+                let mut replacement = Editor::new(&text, eol, HISTORY_BUDGET_BYTES).expect("valid eol");
+                replacement.set_language(&language_before);
+                replacement.set_indentation(indentation);
+                model.file.editor = replacement;
+            }
+        } else {
+            self.update_model(&target_key, &text, false);
+        }
+        if let Some(model) = self.models.get_mut(&target_key) {
+            model.file.encoding = encoding;
+            let language_now = model.file.editor.document().language_id().to_owned();
+            if language != PLAINTEXT && language_now == PLAINTEXT {
+                model.file.editor.set_language(&language);
+            }
+            model.file.editor.set_indentation(indentation);
+        }
+        let mut forced = options.clone();
+        forced.force = true;
+        let outcome = self.save_model(&target_key, &forced);
+        if !outcome.is_saved() {
+            return outcome;
+        }
+        if source.is_untitled() {
+            self.revert_untitled(source);
+            self.forget_model(source);
+        } else if source.is_on_disk() {
+            let _ = self.revert(source);
+        }
+        outcome
+    }
+
+    // ---- Revert, reload, model text ----------------------------------------------------------------------
+
+    /// `textFileService.revert`: read the file again in the model's encoding and clean the model; a file that is
+    /// gone leaves the text and only cleans the model; another read failure is the localized message.
+    /// Answers whether the model's text changed.
+    pub fn revert(&mut self, key: &ModelKey) -> Result<bool, String> {
+        if !key.is_on_disk() {
+            if let Some(model) = self.models.get_mut(key) {
+                model.file.editor.mark_saved();
+            }
+            return Ok(false);
+        }
+        let encoding = match self.models.get(key) {
+            Some(model) => model.file.encoding.clone(),
+            None => return Ok(false),
+        };
+        let (changed, stat) = match std::fs::read(&key.path) {
+            Ok(bytes) => {
+                let text = crate::text_encoding::decode(&bytes, &encoding);
+                let changed = self.update_model(key, &text, true);
+                (changed, disk_stat(&key.path))
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => (false, None),
+            Err(error) => {
+                return Err(format!("Unable to read file '{}' ({})", key.path.to_string_lossy(), error.to_string()));
+            }
+        };
+        if let Some(model) = self.models.get_mut(key) {
+            if let Some(stat) = stat {
+                model.stat = Some(stat);
+                model.file.mtime = stat.mtime_ms;
+                model.file.size = stat.size;
+            }
+            model.file.editor.mark_saved();
+        }
+        self.clear_save_error(key);
+        Ok(changed)
+    }
+
+    /// untitledTextEditorModel.ts `revert`: the text is emptied, the file association and the host reference go.
+    /// As upstream's `update_model(..., false)` + `associated_file = false`, an emptied draft that had text is
+    /// still dirty until the caller closes it; the caller disposes the editor.
+    pub fn revert_untitled(&mut self, key: &ModelKey) {
+        self.update_model(key, "", false);
+        if let Some(model) = self.models.get_mut(key) {
+            model.associated_file = false;
+            model.host_reference = None;
+        }
+    }
+
+    /// `modelService.updateModel`: one edit over the lines that differ (`compute_edits`) and the text's EOL; the
+    /// same text changes nothing. With `clean` the model is clean afterwards. Answers whether the text changed.
+    /// An EOL change rebuilds the editor (the native Editor keeps one EOL), which drops its undo history.
+    pub fn update_model(&mut self, key: &ModelKey, text: &str, clean: bool) -> bool {
+        let (lines, eol, current_eol) = {
+            let Some(model) = self.models.get(key) else { return false };
+            let (lines, eol) = split_lines(text);
+            (lines, eol, model.file.editor.document().eol().to_owned())
+        };
+        let new_eol: &'static str = match eol {
+            Some(eol) => eol,
+            None => {
+                if current_eol == "\r\n" {
+                    "\r\n"
+                } else {
+                    "\n"
+                }
+            }
+        };
+        if new_eol != current_eol {
+            let Some(model) = self.models.get_mut(key) else { return false };
+            let language = model.file.editor.document().language_id().to_owned();
+            let indentation = model.file.editor.document().indentation();
+            let selections = model.file.editor.selections().to_vec();
+            let mut replacement = Editor::new(text, new_eol, HISTORY_BUDGET_BYTES).expect("valid eol");
+            replacement.set_language(&language);
+            replacement.set_indentation(indentation);
+            replacement.set_selections(selections);
+            if clean {
+                replacement.mark_saved();
+            }
+            model.file.editor = replacement;
+            return true;
+        }
+        let Some(model) = self.models.get_mut(key) else { return false };
+        let edit = compute_edits(model.file.editor.document().lines(), &lines, new_eol);
+        let differs = edit.is_some();
+        if differs {
+            model.file.editor.push_undo_stop();
+        }
+        let change = match edit {
+            Some(edit) => model.file.editor.execute_edits(vec![(edit.start, edit.end, edit.text, true)], None, EditReason::Unknown("updateModel")),
+            None => None,
+        };
+        if differs {
+            model.file.editor.push_undo_stop();
+        }
+        if clean {
+            model.file.editor.mark_saved();
+        }
+        change.is_some()
+    }
+
+    /// `reload_model` after a change on disk: a file whose stat equals the stat the model last saw is not read
+    /// again (`FILE_NOT_MODIFIED_SINCE`); a dirty model is not reloaded; otherwise the text replaces the model's
+    /// as `update_model` does and the model is clean.
+    pub fn reload_model(&mut self, key: &ModelKey) -> bool {
+        if !key.is_on_disk() {
+            return false;
+        }
+        let Some(disk) = disk_stat(&key.path) else { return false };
+        let (encoding, same, dirty) = match self.models.get(key) {
+            Some(model) => (model.file.encoding.clone(), model.stat.map_or(false, |seen| seen.same(&disk)), model.file.editor.is_dirty()),
+            None => return false,
+        };
+        if same || dirty {
+            return false;
+        }
+        let Ok(bytes) = std::fs::read(&key.path) else { return false };
+        let text = crate::text_encoding::decode(&bytes, &encoding);
+        let changed = self.update_model(key, &text, true);
+        if let Some(model) = self.models.get_mut(key) {
+            model.stat = Some(disk);
+            model.file.mtime = disk.mtime_ms;
+            model.file.size = disk.size;
+            model.file.editor.mark_saved();
+        }
+        changed
+    }
+
+    // ---- Disk changes and deleted files ------------------------------------------------------------------
+
+    fn apply_file_change(&mut self, key: &ModelKey, kind: ChangeType) -> FileChangeOutcome {
+        let (open_error, dirty, was_orphan) = match self.models.get(key) {
+            Some(model) => (model.open_error.clone(), model.file.editor.is_dirty(), model.file.orphan),
+            None => return FileChangeOutcome::NoModel,
+        };
+        if let Some(error) = open_error {
+            // editorPlaceholder.ts: a missing file's placeholder reopens once the file is there.
+            let reopen = error == OpenError::NotFound && matches!(kind, ChangeType::Added | ChangeType::Updated);
+            if reopen {
+                return if self.reopen_file_editor(key) { FileChangeOutcome::Reopened } else { FileChangeOutcome::Ignored };
+            }
+            return FileChangeOutcome::Ignored;
+        }
+        match kind {
+            ChangeType::Updated | ChangeType::Added => {
+                if was_orphan {
+                    if let Some(model) = self.models.get_mut(key) {
+                        model.file.orphan = false;
+                    }
+                }
+                if !dirty {
+                    let changed = self.reload_model(key);
+                    if was_orphan {
+                        FileChangeOutcome::OrphanCleared
+                    } else if changed {
+                        FileChangeOutcome::Reloaded
+                    } else {
+                        FileChangeOutcome::Ignored
+                    }
+                } else if was_orphan {
+                    FileChangeOutcome::OrphanCleared
+                } else {
+                    FileChangeOutcome::Ignored
+                }
+            }
+            ChangeType::Deleted => {
+                if was_orphan {
+                    return FileChangeOutcome::Ignored;
+                }
+                // Upstream waits 100 ms and calls file_deleted only when the path is still missing.
+                if key.path.exists() {
+                    return FileChangeOutcome::Ignored;
+                }
+                match self.file_deleted(key) {
+                    FileDeletedOutcome::Closed => FileChangeOutcome::Closed,
+                    FileDeletedOutcome::Orphaned => FileChangeOutcome::Orphaned,
+                    _ => FileChangeOutcome::Ignored,
+                }
+            }
+        }
+    }
+
+    /// `onDidFilesChange` for disk models (both `file` and `vscode-userdata`): a clean model whose file was
+    /// updated or added reads it again; a deleted file orphans its model; a file added back ends the orphan
+    /// state; a missing file's placeholder reopens. Returns one outcome per model of each change.
+    pub fn files_changed(&mut self, changes: &[Change]) -> Vec<FileChangeOutcome> {
+        let mut outcomes = Vec::new();
+        for change in changes {
+            let keys = [ModelKey::file(change.path.clone()), ModelKey::new(USER_DATA_SCHEME, change.path.clone())];
+            for key in keys {
+                outcomes.push(self.apply_file_change(&key, change.kind));
+            }
+        }
+        outcomes
+    }
+
+    /// `file_deleted`: a clean model with `workbench.editor.closeOnFileDelete` closes; anything else, dirty or
+    /// not, is orphaned (kept with its text and the orphan flag).
+    pub fn file_deleted(&mut self, key: &ModelKey) -> FileDeletedOutcome {
+        let (dirty, orphan) = match self.models.get(key) {
+            Some(model) => (model.file.editor.is_dirty(), model.file.orphan),
+            None => return FileDeletedOutcome::NoModel,
+        };
+        if orphan {
+            return FileDeletedOutcome::AlreadyOrphaned;
+        }
+        if !dirty && self.settings.close_on_file_delete {
+            self.close_model(key);
+            return FileDeletedOutcome::Closed;
+        }
+        if let Some(model) = self.models.get_mut(key) {
+            model.file.orphan = true;
+        }
+        FileDeletedOutcome::Orphaned
+    }
+
+    // ---- Non-disk provider reload (generation guard) -----------------------------------------------------
+
+    /// `reload_provider_model` before the host call: a clean model of a non-disk, non-untitled provider gets a
+    /// generation; its reply is applied only while that generation is still the latest.
+    pub fn begin_provider_reload(&mut self, key: &ModelKey) -> Option<u64> {
+        if key.is_on_disk() || key.is_untitled() {
+            return None;
+        }
+        let clean = match self.models.get(key) {
+            Some(model) => !model.file.editor.is_dirty(),
+            None => return None,
+        };
+        if !clean {
+            return None;
+        }
+        self.next_provider_reload = self.next_provider_reload.wrapping_add(1);
+        let generation = self.next_provider_reload;
+        self.provider_reload_generations.insert(key.clone(), generation);
+        Some(generation)
+    }
+
+    /// `reload_provider_model`'s reply: applied only when the generation is still the latest, the model is
+    /// still open and clean, and the provider returned text. A stale or failed reply changes nothing.
+    /// Answers whether the reply was applied (the same text is applied and changes nothing).
+    pub fn finish_provider_reload(&mut self, key: &ModelKey, generation: u64, text: Option<&str>) -> bool {
+        if self.provider_reload_generations.get(key) != Some(&generation) {
+            return false;
+        }
+        if !self.models.contains_key(key) {
+            return false;
+        }
+        let clean = match self.models.get(key) {
+            Some(model) => !model.file.editor.is_dirty(),
+            None => return false,
+        };
+        let Some(text) = text else { return false };
+        if !clean {
+            return false;
+        }
+        self.update_model(key, text, true);
+        true
+    }
+
+    // ---- Untitled naming and save path suggestions -------------------------------------------------------
+
+    /// `untitledTextEditorModel.name` with the `content` label format: the first-line words of the text (when the
+    /// draft has no associated file), else the document's own name.
+    pub fn untitled_name_for(&self, key: &ModelKey) -> String {
+        let Some(model) = self.models.get(key) else { return key.name() };
+        if self.settings.untitled_label_from_content && !model.associated_file {
+            if let Some(first_line) = model.file.editor.document().lines().first() {
+                if let Some(name) = first_line_words(first_line) {
+                    return name;
+                }
+            }
+        }
+        key.name()
+    }
+
+    /// `labels.ts`: an untitled model named by its content has its resource path as its label's description.
+    pub fn untitled_description(&self, key: &ModelKey) -> Option<String> {
+        if !key.is_untitled() {
+            return None;
+        }
+        let model = self.models.get(key)?;
+        if model.associated_file {
+            return None;
+        }
+        let path = key.path.to_string_lossy().into_owned();
+        if self.untitled_name_for(key) != path { Some(path) } else { None }
+    }
+
+    /// `suggestSavePath`: an associated or disk model's own path; else the content-derived untitled name (a name
+    /// with `/` or made only of dots falls back to the document name), with the language's extension when it has
+    /// none of its own (`suggestFilename`), in the dialog's default folder.
+    pub fn suggest_save_path(&self, key: &ModelKey, default_folder: &Path) -> PathBuf {
+        let Some(model) = self.models.get(key) else { return key.path.clone() };
+        if key.is_on_disk() || model.associated_file {
+            return key.path.clone();
+        }
+        let mut name = self.untitled_name_for(key);
+        let only_dots = name.starts_with('.') && name.chars().all(|character| character == '.');
+        if name.contains('/') || only_dots {
+            name = key.name();
+        }
+        let language = model.file.editor.document().language_id().to_owned();
+        let name = if language != PLAINTEXT { self.settings.suggest_file_name(&language, &name) } else { name };
+        default_folder.join(name)
+    }
+
+    // ---- Closing drafts: destination checks and pending saves --------------------------------------------
+
+    /// `track_file_save`: the weak token of a save in flight; its id is what `finish_pending_save` takes.
+    pub fn track_pending_save(&mut self, path: &Path) -> u64 {
+        self.next_pending_save = self.next_pending_save.wrapping_add(1);
+        let id = self.next_pending_save;
+        self.pending_saves.push(PendingSave { id, path: path.to_path_buf() });
+        id
+    }
+
+    /// Drop a pending save when its write finished (upstream's `Rc<PathBuf>` going out of scope).
+    pub fn finish_pending_save(&mut self, id: u64) -> bool {
+        let before = self.pending_saves.len();
+        self.pending_saves.retain(|save| save.id != id);
+        self.pending_saves.len() != before
+    }
+
+    pub fn pending_save_count(&self) -> usize {
+        self.pending_saves.len()
+    }
+
+    pub fn is_pending_save(&self, path: &Path) -> bool {
+        self.pending_saves.iter().any(|save| same_disk_path(&save.path, path))
+    }
+
+    /// `reserve_draft_close`: one closing draft per path; a second reservation is `DRAFT_ALREADY_SAVING`.
+    pub fn reserve_closing_draft(&mut self, path: &Path) -> Option<u64> {
+        if self.is_pending_save(path) {
+            return None;
+        }
+        Some(self.track_pending_save(path))
+    }
+
+    /// `close_destination`: a target that another editor shows (or a dirty editor has under another name of the
+    /// same file) or that already has a pending save cannot take a closing draft.
+    pub fn close_destination(&self, target: &Path) -> Option<CloseDestination> {
+        for (key, model) in &self.models {
+            if !key.is_on_disk() {
+                continue;
+            }
+            if key.path == target {
+                return None;
+            }
+            if model.file.editor.is_dirty() && same_disk_path(&key.path, target) {
+                return None;
+            }
+        }
+        if self.pending_saves.iter().any(|save| same_disk_path(&save.path, target)) {
+            return None;
+        }
+        Some(CloseDestination { path: target.to_path_buf(), stat: disk_stat(target) })
+    }
+}
+
+fn default_participants() -> SaveParticipants {
+    SaveParticipants {
+        trim_trailing_whitespace: false,
+        trim_in_regex_and_strings: false,
+        insert_final_newline: false,
+        trim_final_newlines: false,
+        spared_cursors: Vec::new(),
+    }
+}
+
+/// A model with the version the editor sees: the text's preferred EOL and the disk stat when there is one.
+fn build_model(key: &ModelKey, text: &str, encoding: &str, stat: Option<DiskStat>, eol: &'static str) -> OpenTextFile {
+    let mut file = TextFile::open(&key.resource(), text, encoding, stat.map_or(0, |value| value.mtime_ms)).expect("valid eol");
+    file.editor = Editor::new(text, eol, HISTORY_BUDGET_BYTES).expect("valid eol");
+    file.size = stat.map_or(text.len() as u64, |value| value.size);
+    OpenTextFile { file, stat, associated_file: false, host_reference: None, open_error: None }
+}
+
+fn resolve_disk_path(path: &Path) -> Option<PathBuf> {
+    if let Ok(real) = std::fs::canonicalize(path) {
+        return Some(real);
+    }
+    let parent = path.parent()?;
+    let name = path.file_name()?;
+    Some(std::fs::canonicalize(parent).ok()?.join(name))
+}
+
+fn same_file_identity(left: &Path, right: &Path) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    match (std::fs::metadata(left), std::fs::metadata(right)) {
+        (Ok(left), Ok(right)) => left.dev() == right.dev() && left.ino() == right.ino(),
+        _ => false,
+    }
+}
+
+/// `save_disk_path` + `hard_link_id` of text_files.rs as one comparison: the same canonical path or the same
+/// inode through a hard link. A path whose file does not exist is compared through its canonical parent.
+pub fn same_disk_path(left: &Path, right: &Path) -> bool {
+    if left == right {
+        return true;
+    }
+    match (resolve_disk_path(left), resolve_disk_path(right)) {
+        (Some(left), Some(right)) => left == right || same_file_identity(&left, &right),
+        _ => false,
+    }
+}
+
+/// `close_destination_unavailable`: the message a window shows for a denied closing destination.
+pub fn close_destination_unavailable_message(target: &Path) -> String {
+    let name = target_name(target);
+    format!("Cannot safely save '{name}' while closing. The destination is open, read-only, or has changed. Try Save As or choose a different destination.")
+}
+
+/// `write_closing_draft`'s reason mapping: the io error's text, the stale destination, else "not writable".
+pub fn closing_draft_error_message(target: &Path, error: &SaveError) -> String {
+    let reason = match error {
+        SaveError::Other(text) => text.clone(),
+        SaveError::ModifiedSince => "The destination changed on disk.".to_owned(),
+        _ => "The destination is not writable.".to_owned(),
+    };
+    format!("Could not save '{}'. {reason}", target.to_string_lossy())
+}
+
+/// `editor::split_lines` of upstream: the text's lines and its EOL by majority of the line breaks (with a bare
+/// CR counted with CRLF), `None` when the text has no line break.
+pub fn split_lines(text: &str) -> (Vec<String>, Option<&'static str>) {
+    let characters: Vec<char> = text.chars().collect();
+    let mut lines: Vec<String> = Vec::new();
+    let mut line = String::new();
+    let (mut breaks, mut with_cr) = (0usize, 0usize);
+    let mut index = 0usize;
+    while index < characters.len() {
+        let character = characters[index];
+        index += 1;
+        if character == '\r' {
+            breaks += 1;
+            with_cr += 1;
+            if index < characters.len() && characters[index] == '\n' {
+                index += 1;
+            }
+            lines.push(std::mem::take(&mut line));
+        } else if character == '\n' {
+            breaks += 1;
+            lines.push(std::mem::take(&mut line));
+        } else {
+            line.push(character);
+        }
+    }
+    lines.push(line);
+    let eol = if breaks == 0 {
+        None
+    } else if with_cr * 2 > breaks {
+        Some("\r\n")
+    } else {
+        Some("\n")
+    };
+    (lines, eol)
+}
+
+/// The EOL a fresh editor starts with: the majority line break of the text, LF when there is none.
+pub fn preferred_eol(text: &str) -> &'static str {
+    match split_lines(text).1 {
+        Some(eol) => eol,
+        None => "\n",
+    }
+}
+
+/// JavaScript's `\s` and `trim()` set: Unicode white space and U+FEFF (`untitled.rs`).
+pub fn is_js_whitespace(character: char) -> bool {
+    character.is_whitespace() || character == '\u{FEFF}'
+}
+
+/// Whether the default word regexp's `[^...]` run can contain this character. The excluded set is the separator
+/// class of `DEFAULT_WORD_REGEXP_SOURCE`; digits and word characters (including `_`) are not in it.
+pub fn is_default_word_char(character: char) -> bool {
+    if is_js_whitespace(character) {
+        return false;
+    }
+    !matches!(
+        character,
+        '`' | '~' | '!' | '@' | '#' | '$' | '%' | '^' | '&' | '*' | '(' | ')' | '-' | '=' | '+' | '[' | '{' | ']' | '}' | '\\' | '|' | ';' | ':' | '\'' | '"' | ',' | '.' | '<' | '>' | '/' | '?'
+    )
+}
+
+/// The longest prefix of whole characters within `units` UTF-16 code units.
+pub fn take_utf16(text: &str, units: usize) -> &str {
+    let mut length = 0usize;
+    for (index, character) in text.char_indices() {
+        length += character.len_utf16();
+        if length > units {
+            return &text[..index];
+        }
+    }
+    text
+}
+
+/// `untitled::first_line_words`: the first 400 UTF-16 units, trimmed, whitespace runs as one space, no U+202E,
+/// cut at 40 units; `None` when that has no word (`DEFAULT_WORD_REGEXP`).
+pub fn first_line_words(line: &str) -> Option<String> {
+    let candidate = take_utf16(line, UNTITLED_NAME_CANDIDATE_MAX_UTF16);
+    let mut normalized = String::new();
+    let mut word = String::new();
+    for character in candidate.chars() {
+        if is_js_whitespace(character) {
+            if !word.is_empty() {
+                if !normalized.is_empty() {
+                    normalized.push(' ');
+                }
+                normalized.push_str(&word);
+                word.clear();
+            }
+        } else {
+            word.push(character);
+        }
+    }
+    if !word.is_empty() {
+        if !normalized.is_empty() {
+            normalized.push(' ');
+        }
+        normalized.push_str(&word);
+    }
+    let normalized = normalized.replace('\u{202E}', "");
+    let name = take_utf16(&normalized, UNTITLED_NAME_MAX_UTF16);
+    if name.chars().any(is_default_word_char) { Some(name.to_owned()) } else { None }
+}

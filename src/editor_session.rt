@@ -1,0 +1,593 @@
+//! An interactive editing session over the migrated `document_editor::Editor`.
+//!
+//! The session is the workbench-facing boundary between window input, a single
+//! document and its file on disk. It owns cursor movement, simple indentation,
+//! local clipboard helpers, find/replace controller wiring, dirty tracking and
+//! deterministic save/reload behavior. It intentionally contains no X11 code.
+//!
+//! Adapted from RSCode's editor/workbench command flows:
+//! - `native/crates/app/src/editor/edit.rs` (as already represented by document_editor.rt)
+//! - `native/crates/app/src/workbench/text_files.rs` (save/reload/conflict rules)
+//! - `native/crates/app/src/workbench/find_widget.rs` (controller invocation)
+//! - `native/crates/app/src/workbench/editor_view.rs` (cursor movement, reveal)
+
+use std::path::Path;
+use std::time::UNIX_EPOCH;
+
+use crate::document_editor::{ContentChanged, EditReason, Editor};
+use crate::editor_coords::{Position, Selection, text_between};
+use crate::find_controller::{FindController, FindOptions, FocusAction, QueryOptions};
+use crate::find_state::NewFindState;
+
+pub const HISTORY_BUDGET_BYTES: usize = 8 * 1024 * 1024;
+pub const TAB_WIDTH: usize = 4;
+
+/// The find widget has two text fields and both are driven by the window.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FindField {
+    Query,
+    Replace,
+}
+
+/// The find options exposed by the compact native widget.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FindOption {
+    MatchCase,
+    WholeWord,
+    Regex,
+    PreserveCase,
+}
+
+/// A renderer-independent cursor movement request.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CursorMove {
+    Left,
+    Right,
+    Up,
+    Down,
+    Home,
+    End,
+    DocumentStart,
+    DocumentEnd,
+    WordLeft,
+    WordRight,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SaveReceipt {
+    pub path: String,
+    pub bytes: usize,
+    /// Whether the save created the target file.
+    pub created: bool,
+}
+
+/// The editor-facing session. The workbench owns focus and overlays; this type owns
+/// the document, its history, the find controller and persistence invariants.
+pub struct EditorSession {
+    pub path: Option<String>,
+    pub editor: Editor,
+    pub find: FindController,
+    pub saved_modified: Option<u64>,
+    pub saved_len: Option<u64>,
+    pub scroll_line: usize,
+    pub last_message: String,
+    preferred_column: Option<usize>,
+}
+
+impl EditorSession {
+    pub fn new_untitled() -> Self {
+        Self::from_text(None, "")
+    }
+
+    /// Create a session from already loaded text. The document's EOL is preserved.
+    pub fn from_text(path: Option<String>, text: &str) -> Self {
+        let eol = detect_eol(text);
+        let editor = Editor::new(text, eol, HISTORY_BUDGET_BYTES).expect("valid editor EOL");
+        EditorSession {
+            path,
+            editor,
+            find: FindController::new(FindOptions::default(), QueryOptions::default()),
+            saved_modified: None,
+            saved_len: None,
+            scroll_line: 0,
+            last_message: "Ready".to_string(),
+            preferred_column: None,
+        }
+    }
+
+    /// Open a UTF-8 text file and remember its on-disk stamp for conflict checks.
+    pub fn open(path: &str) -> Result<Self, String> {
+        let file = Path::new(path);
+        let metadata = std::fs::metadata(file).map_err(|error| format!("Cannot read {path}: {error}"))?;
+        if metadata.is_dir() {
+            return Err(format!("Cannot open {path}: it is a folder"));
+        }
+        let text = std::fs::read_to_string(file).map_err(|error| format!("Cannot open {path}: {error}"))?;
+        let mut session = Self::from_text(Some(path.to_string()), &text);
+        session.saved_modified = modified_stamp(file);
+        session.saved_len = Some(metadata.len());
+        session.last_message = format!("Opened {}", session.title());
+        Ok(session)
+    }
+
+    pub fn title(&self) -> String {
+        self.path
+            .as_deref()
+            .and_then(|path| Path::new(path).file_name())
+            .and_then(|name| name.to_str())
+            .filter(|name| !name.is_empty())
+            .unwrap_or("Untitled")
+            .to_string()
+    }
+
+    pub fn is_untitled(&self) -> bool {
+        self.path.is_none()
+    }
+
+    pub fn is_dirty(&self) -> bool {
+        self.editor.is_dirty()
+    }
+
+    pub fn lines(&self) -> &[String] {
+        self.editor.document().lines()
+    }
+
+    pub fn text(&self) -> String {
+        self.editor.document().text()
+    }
+
+    pub fn eol(&self) -> &str {
+        self.editor.document().eol()
+    }
+
+    pub fn cursor(&self) -> Position {
+        self.editor.selection().head
+    }
+
+    pub fn selection(&self) -> Selection {
+        self.editor.selection()
+    }
+
+    pub fn can_undo(&self) -> bool {
+        self.editor.can_undo()
+    }
+
+    pub fn can_redo(&self) -> bool {
+        self.editor.can_redo()
+    }
+
+    pub fn history_bytes(&self) -> usize {
+        self.editor.history_bytes()
+    }
+
+    pub fn version(&self) -> u64 {
+        self.editor.version()
+    }
+
+    fn changed(&mut self, change: Option<ContentChanged>, message: &str) -> bool {
+        let Some(change) = change else {
+            self.last_message = "No change".to_string();
+            return false;
+        };
+        self.preferred_column = None;
+        self.find.content_changed(&mut self.editor, &change);
+        self.last_message = message.to_string();
+        true
+    }
+
+    /// Insert literal text at the current selection (single or multi-cursor).
+    pub fn insert_text(&mut self, text: &str) -> bool {
+        if text.is_empty() {
+            return false;
+        }
+        self.preferred_column = None;
+        let normalized = text.replace("\r\n", "\n").replace('\r', "\n");
+        let change = self.editor.type_text(&normalized);
+        self.changed(change, "Edited")
+    }
+
+    /// Put a single printable character into the document.
+    pub fn type_character(&mut self, character: char) -> bool {
+        let mut buffer = [0u8; 4];
+        let encoded = character.encode_utf8(&mut buffer);
+        self.insert_text(encoded)
+    }
+
+    /// Backspace or forward delete for the current selection(s).
+    pub fn delete(&mut self, left: bool) -> bool {
+        let change = self.editor.delete(left);
+        self.changed(change, if left { "Deleted left" } else { "Deleted right" })
+    }
+
+    /// Enter with the simple indentation rule used by the native editor: retain
+    /// the leading whitespace of the caret line (tabs remain tabs). More advanced
+    /// language indentation remains available through document_editor::Editor::shift.
+    pub fn newline(&mut self) -> bool {
+        let selection = self.editor.selection();
+        let lines = self.editor.document().lines();
+        let indent: String = lines[selection.start().line]
+            .chars()
+            .take_while(|character| *character == ' ' || *character == '\t')
+            .collect();
+        let mut text = String::from("\n");
+        text.push_str(&indent);
+        let change = self.editor.type_text(&text);
+        self.changed(change, "Inserted line break")
+    }
+
+    pub fn tab(&mut self) -> bool {
+        let spaces = " ".repeat(TAB_WIDTH);
+        let change = self.editor.type_text(&spaces);
+        self.changed(change, "Inserted indentation")
+    }
+
+    pub fn undo(&mut self) -> bool {
+        let change = self.editor.undo();
+        self.changed(change, "Undo")
+    }
+
+    pub fn redo(&mut self) -> bool {
+        let change = self.editor.redo();
+        self.changed(change, "Redo")
+    }
+
+    pub fn select_all(&mut self) {
+        let lines = self.editor.document().lines();
+        let end = last_position(lines);
+        self.editor.set_selections(vec![Selection { anchor: Position::default(), head: end }]);
+        self.last_message = "Selected all".to_string();
+    }
+
+    pub fn collapse_selection(&mut self, to_end: bool) {
+        let selection = self.editor.selection();
+        let caret = if to_end { selection.end() } else { selection.start() };
+        self.editor.set_selections(vec![Selection::caret(caret)]);
+    }
+
+    /// Copy the primary selection without changing the document.
+    pub fn copy_selection(&self) -> String {
+        let selection = self.editor.selection();
+        if selection.is_empty() {
+            return String::new();
+        }
+        text_between(self.editor.document().lines(), selection.start(), selection.end())
+            .replace('\n', self.editor.document().eol())
+    }
+
+    /// Cut the primary selection through the document model so it is one undo step.
+    pub fn cut_selection(&mut self) -> String {
+        let copied = self.copy_selection();
+        if copied.is_empty() {
+            return copied;
+        }
+        let change = self.editor.cut(false);
+        self.changed(change, "Cut");
+        copied
+    }
+
+    pub fn paste_text(&mut self, text: &str) -> bool {
+        let change = self.editor.type_text(text);
+        self.changed(change, "Pasted")
+    }
+
+    /// Move the primary cursor. Keeps the anchor only when `select` is true.
+    pub fn move_cursor(&mut self, movement: CursorMove, select: bool) {
+        let selection = self.editor.selection();
+        let lines = self.editor.document().lines();
+        let old = selection.head;
+        let vertical = matches!(movement, CursorMove::Up | CursorMove::Down);
+        let goal = if vertical { self.preferred_column.unwrap_or(old.column) } else { old.column };
+        let target = match movement {
+            CursorMove::Left => {
+                if !select && !selection.is_empty() {
+                    selection.start()
+                } else {
+                    step_left(lines, old)
+                }
+            }
+            CursorMove::Right => {
+                if !select && !selection.is_empty() {
+                    selection.end()
+                } else {
+                    step_right(lines, old)
+                }
+            }
+            CursorMove::Up => step_vertical(lines, old, false, goal),
+            CursorMove::Down => step_vertical(lines, old, true, goal),
+            CursorMove::Home => Position::new(old.line, 0),
+            CursorMove::End => Position::new(old.line, line_chars(lines, old.line)),
+            CursorMove::DocumentStart => Position::default(),
+            CursorMove::DocumentEnd => last_position(lines),
+            CursorMove::WordLeft => step_word(lines, old, false),
+            CursorMove::WordRight => step_word(lines, old, true),
+        };
+        self.preferred_column = if vertical { Some(goal) } else { None };
+        let next = Selection::moved(&selection, self.editor.clamp_position(target), select);
+        self.editor.set_selections(vec![next]);
+        self.find.cursor_moved(&self.editor);
+    }
+
+    /// Mouse placement: the caller already converted screen cell coordinates.
+    pub fn place_cursor(&mut self, line: usize, column: usize, extend: bool) {
+        let position = self.editor.clamp_position(Position::new(line, column));
+        self.preferred_column = None;
+        let next = if extend {
+            let anchor = self.editor.selection().anchor;
+            Selection { anchor, head: position }
+        } else {
+            Selection::caret(position)
+        };
+        self.editor.set_selections(vec![next]);
+        self.find.cursor_moved(&self.editor);
+    }
+
+    /// Keep the primary cursor inside `viewport_lines` rows of the viewport.
+    pub fn reveal_cursor(&mut self, viewport_lines: usize) -> bool {
+        if viewport_lines == 0 {
+            return false;
+        }
+        let cursor_line = self.cursor().line;
+        if cursor_line < self.scroll_line {
+            self.scroll_line = cursor_line;
+            return true;
+        }
+        let bottom = self.scroll_line.saturating_add(viewport_lines);
+        if cursor_line >= bottom {
+            self.scroll_line = cursor_line.saturating_add(1).saturating_sub(viewport_lines);
+            return true;
+        }
+        false
+    }
+
+    /// What the status bar shows for the primary caret.
+    pub fn position_label(&self) -> String {
+        let cursor = self.cursor();
+        format!("Ln {}, Col {}", cursor.line.saturating_add(1), cursor.column.saturating_add(1))
+    }
+
+    /// Describe the document the way the native status bar reports it.
+    pub fn status_label(&self) -> String {
+        let state = if self.is_dirty() { "Modified" } else { "Saved" };
+        format!("{}  {}  {}", self.position_label(), self.title(), state)
+    }
+
+    // ---- Persistence -----------------------------------------------------
+
+    /// Save to the current path. Untitled documents need `save_as`.
+    pub fn save(&mut self) -> Result<SaveReceipt, String> {
+        let path = self.path.clone().ok_or_else(|| "Use Save As for an untitled document".to_string())?;
+        self.write_path(&path, false)
+    }
+
+    /// Save ignoring any external modification of the target file.
+    pub fn save_force(&mut self) -> Result<SaveReceipt, String> {
+        let path = self.path.clone().ok_or_else(|| "Use Save As for an untitled document".to_string())?;
+        self.write_path(&path, true)
+    }
+
+    /// Assign or change the path and then persist.
+    pub fn save_as(&mut self, path: &str) -> Result<SaveReceipt, String> {
+        if path.is_empty() {
+            return Err("A save path is required".to_string());
+        }
+        let previous = self.path.clone();
+        self.path = Some(path.to_string());
+        match self.write_path(path, false) {
+            Ok(receipt) => Ok(receipt),
+            Err(error) => {
+                self.path = previous;
+                Err(error)
+            }
+        }
+    }
+
+    fn write_path(&mut self, path: &str, force: bool) -> Result<SaveReceipt, String> {
+        let target = Path::new(path);
+        let created = !target.exists();
+        if !force && !created {
+            let disk_len = std::fs::metadata(target).map(|metadata| metadata.len()).unwrap_or(0);
+            let disk_modified = modified_stamp(target);
+            let changed_len = self.saved_len.is_some_and(|saved| saved != disk_len);
+            let changed_time = self.saved_modified.is_some_and(|saved| disk_modified.is_some_and(|disk| saved != disk));
+            if changed_len || changed_time {
+                return Err("The file changed on disk. Save again to overwrite it.".to_string());
+            }
+        }
+        let text = self.editor.document().text();
+        let bytes = text.as_bytes();
+        std::fs::write(target, bytes).map_err(|error| format!("Cannot save {path}: {error}"))?;
+        self.saved_len = Some(text.len() as u64);
+        self.saved_modified = modified_stamp(target);
+        self.editor.mark_saved();
+        let message = format!("Saved {}", self.title());
+        self.last_message = message;
+        Ok(SaveReceipt { path: path.to_string(), bytes: bytes.len(), created })
+    }
+
+    /// Reload the current file from disk, replacing the document and its history.
+    pub fn reload(&mut self) -> Result<(), String> {
+        let path = self.path.clone().ok_or_else(|| "An untitled document cannot be reloaded".to_string())?;
+        let text = std::fs::read_to_string(&path).map_err(|error| format!("Cannot reload {path}: {error}"))?;
+        let eol = detect_eol(&text);
+        self.editor = Editor::new(&text, eol, HISTORY_BUDGET_BYTES).map_err(|_| "Cannot reload document".to_string())?;
+        self.saved_len = Some(text.len() as u64);
+        self.saved_modified = modified_stamp(Path::new(&path));
+        self.scroll_line = 0;
+        self.preferred_column = None;
+        self.find = FindController::new(FindOptions::default(), QueryOptions::default());
+        self.last_message = format!("Reloaded {}", self.title());
+        Ok(())
+    }
+
+    // ---- Find and replace ------------------------------------------------
+
+    pub fn begin_find(&mut self, replace: bool) -> FocusAction {
+        let focus = if replace {
+            self.find.start_find_replace(&mut self.editor)
+        } else {
+            self.find.start_find(&mut self.editor)
+        };
+        self.find.find_input_focused = true;
+        focus
+    }
+
+    pub fn set_find_query(&mut self, query: &str) {
+        self.find.change(
+            &mut self.editor,
+            NewFindState { search_string: Some(query.to_string()), ..NewFindState::default() },
+            true,
+        );
+    }
+
+    pub fn set_replace_query(&mut self, query: &str) {
+        self.find.change(
+            &mut self.editor,
+            NewFindState { replace_string: Some(query.to_string()), ..NewFindState::default() },
+            false,
+        );
+    }
+
+    pub fn find_next(&mut self, backward: bool) {
+        self.find.match_find_action(&mut self.editor, !backward);
+    }
+
+    pub fn replace_current(&mut self) -> bool {
+        let change = self.find.replace(&mut self.editor);
+        self.changed(change, "Replaced match")
+    }
+
+    pub fn replace_all(&mut self) -> bool {
+        let change = self.find.replace_all(&mut self.editor);
+        self.changed(change, "Replaced all matches")
+    }
+
+    pub fn close_find(&mut self) {
+        self.find.close_find_widget(&mut self.editor);
+        self.find.find_input_focused = false;
+    }
+
+    pub fn toggle_find_option(&mut self, option: FindOption) {
+        match option {
+            FindOption::MatchCase => self.find.toggle_case_sensitive(&mut self.editor),
+            FindOption::WholeWord => self.find.toggle_whole_words(&mut self.editor),
+            FindOption::Regex => self.find.toggle_regex(&mut self.editor),
+            FindOption::PreserveCase => self.find.toggle_preserve_case(&mut self.editor),
+        }
+    }
+
+    pub fn find_count_label(&self) -> String {
+        let state = &self.find.state;
+        if state.search_string.is_empty() {
+            return "Find".to_string();
+        }
+        if state.matches_count == 0 {
+            return "No results".to_string();
+        }
+        format!("{} of {}", state.matches_position, state.matches_count)
+    }
+
+    pub fn find_options_compact(&self) -> String {
+        let state = &self.find.state;
+        let mut flags = Vec::new();
+        if state.match_case { flags.push("Aa"); }
+        if state.whole_word { flags.push("ab"); }
+        if state.is_regex { flags.push(".*"); }
+        if state.preserve_case { flags.push("PC"); }
+        if flags.is_empty() { "options: off".to_string() } else { flags.join(" ") }
+    }
+}
+
+fn detect_eol(text: &str) -> &'static str {
+    if text.contains("\r\n") { "\r\n" } else { "\n" }
+}
+
+fn modified_stamp(path: &Path) -> Option<u64> {
+    let modified = std::fs::metadata(path).ok()?.modified().ok()?;
+    modified.duration_since(UNIX_EPOCH).ok().map(|duration| duration.as_secs())
+}
+
+fn line_chars(lines: &[String], line: usize) -> usize {
+    lines.get(line).map(|text| text.chars().count()).unwrap_or(0)
+}
+
+fn last_position(lines: &[String]) -> Position {
+    let line = lines.len().saturating_sub(1);
+    Position::new(line, line_chars(lines, line))
+}
+
+fn step_left(lines: &[String], position: Position) -> Position {
+    if position.column > 0 {
+        Position::new(position.line, position.column - 1)
+    } else if position.line > 0 {
+        Position::new(position.line - 1, line_chars(lines, position.line - 1))
+    } else {
+        position
+    }
+}
+
+fn step_right(lines: &[String], position: Position) -> Position {
+    if position.column < line_chars(lines, position.line) {
+        Position::new(position.line, position.column + 1)
+    } else if position.line + 1 < lines.len() {
+        Position::new(position.line + 1, 0)
+    } else {
+        position
+    }
+}
+
+fn step_vertical(lines: &[String], position: Position, down: bool, goal: usize) -> Position {
+    if down {
+        if position.line + 1 < lines.len() {
+            Position::new(position.line + 1, goal.min(line_chars(lines, position.line + 1)))
+        } else {
+            position
+        }
+    } else if position.line > 0 {
+        Position::new(position.line - 1, goal.min(line_chars(lines, position.line - 1)))
+    } else {
+        position
+    }
+}
+
+fn is_word_char(character: char) -> bool {
+    character.is_alphanumeric() || character == '_'
+}
+
+fn step_word(lines: &[String], position: Position, forward: bool) -> Position {
+    let mut current = position;
+    let mut remaining = lines.iter().map(|line| line.chars().count()).sum::<usize>().saturating_add(lines.len()).saturating_add(1);
+    loop {
+        let mut at = current;
+        current = if forward { step_right(lines, current) } else { step_left(lines, current) };
+        if current == at || remaining == 0 {
+            return current;
+        }
+        remaining -= 1;
+        let crosses_line = current.line != at.line;
+        if crosses_line { continue; }
+        let chars: Vec<char> = lines[current.line].chars().collect();
+        let index = if forward { at.column } else { at.column.saturating_sub(1) };
+        if chars.get(index).is_some_and(|character| is_word_char(*character)) {
+            break;
+        }
+    }
+    // Finish the word in the direction of travel.
+    let mut guard = 0usize;
+    loop {
+        let mut at = current;
+        current = if forward { step_right(lines, current) } else { step_left(lines, current) };
+        guard += 1;
+        if current == at || guard > 100_000 {
+            return current;
+        }
+        if current.line != at.line {
+            return at;
+        }
+        let chars: Vec<char> = lines[current.line].chars().collect();
+        let index = if forward { at.column } else { at.column.saturating_sub(1) };
+        if !chars.get(index).is_some_and(|character| is_word_char(*character)) {
+            break;
+        }
+    }
+    current
+}

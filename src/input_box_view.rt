@@ -1,0 +1,1290 @@
+// Adapted from RSCode: native/crates/app/src/workbench/input_box_view.rs
+//! The input element of `InputBox` as the workbench draws it: the value with its selection, IME marked text and
+//! blinking caret, its caret keys, mouse selection, text commands and the platform input handler.
+//!
+//! The X11 workbench has no GPUI, so this is the non-GPUI view model of that file. `InputView` owns the base
+//! `InputBox` (src/input_box.rt) together with what upstream keeps beside it in `Workbench`: the IME marked range,
+//! drag-selection flag, caret blink clock, wrapped-row carets and the laid-out rows. Upstream borrows these through
+//! `Workbench::input_view(id)`, `input_box(id)` and `input_view_mut(id)`; here one object is the input element.
+//!
+//! Deliberate adaptations and limits:
+//! - GPUI runtime types (`Window`, `Context`, `Task`, `FocusHandle`, `ShapedLine`, hitboxes, quads) are not ported.
+//!   `InputMetrics` replaces text shaping with the X11 workbench's fixed 6px/4px cell metrics, and text wrapping is a
+//!   greedy break at whitespace and hyphens (falling back to a character break for a word wider than a row). Upstream
+//!   asks the platform text system for Chromium's advanced line breaks. Glyph shaping and the actual painting stay in
+//!   the workbench; `paint` returns the geometry it draws (`InputPaint`).
+//! - The Workbench is the registry of inputs (`input_view`, `input_view_mut`, `input_focus`, `input_box`,
+//!   `focused_input`, `input_composing`, `apply_input_edit`). The X11 workbench owns its `InputView`s and drives them
+//!   directly. The fixed input ids, `input_ids()` and the per-id predicates are kept.
+//! - Per-widget key handlers that run in the middle of upstream's `input_key_down` (search, explorer, find widget,
+//!   keybindings, notebook, etc.) live in their own modules and are not part of this file. `key_down` ports the
+//!   generic editing tail and the two id-specific line-break rules; the workbench runs the widget-specific handlers
+//!   before/after it as upstream's ordering requires.
+//! - `InputView::snippet` becomes the workbench-filled `placeholders` list (char ranges of the value and whether the
+//!   tabstop is final); the snippet controller itself is out of scope.
+//! - Undo history and typing-group state stay in `InputBox`; this module calls `insert`, `delete`, `move_caret`,
+//!   `select_all`, `select_word_at` and `undo`, so grouping is exactly the base input's.
+//! - The caret blink task and clipboard are runtime concerns: the model exposes the blink clock/decision and takes
+//!   the clipboard string as a parameter.
+
+use std::ops::Range;
+use std::time::{Duration, Instant};
+
+use crate::input_box::{InputBox, Motion};
+
+/// Which input element: the quick input's, the Explorer's inline editor, the find widget's, one of the Search
+/// view's inputs, one of the search editor's query widget, or the Keyboard Shortcuts editor's.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum InputId {
+    QuickInput,
+    Explorer,
+    ExplorerFind,
+    OutlineFind,
+    DebugHoverFind,
+    ReplFind,
+    Find,
+    Replace,
+    Search(SearchField),
+    KeybindingsSearch,
+    KeybindingsWhen,
+    SearchEditor(SearchField),
+    OutputFilter,
+    ProblemsFilter,
+    ScmInput,
+    ExtensionsSearch,
+    SettingsSearch,
+    SettingsValue,
+    SettingsListKey,
+    SettingsListValue,
+    DebugView,
+    BreakpointWidget,
+    DebugConsole,
+    TerminalFind,
+    NotebookFind,
+    NotebookReplace,
+    Rename,
+    ProfileName,
+    AppearanceName,
+    IconSelectSearch,
+    CommentsFilter,
+    DebugConsoleFilter,
+    TestingFilter,
+    TrustedPath,
+    /// One of the custom dialog's inputs (dialog.ts `inputs`).
+    Dialog(usize),
+}
+
+/// The Search view's inputs; upstream declares this in `workbench/search_view.rs`.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum SearchField {
+    Query,
+    Replace,
+    Include,
+    Exclude,
+    /// The search editor's context lines input (`contextLinesInput`).
+    ContextLines,
+}
+
+pub const SEARCH_FIELDS: [SearchField; 4] = [SearchField::Query, SearchField::Replace, SearchField::Include, SearchField::Exclude];
+pub const SEARCH_EDITOR_FIELDS: [SearchField; 4] = [SearchField::Query, SearchField::ContextLines, SearchField::Include, SearchField::Exclude];
+
+pub const INPUTS: [InputId; 32] = [
+    InputId::QuickInput,
+    InputId::Explorer,
+    InputId::ExplorerFind,
+    InputId::OutlineFind,
+    InputId::DebugHoverFind,
+    InputId::ReplFind,
+    InputId::Find,
+    InputId::Replace,
+    InputId::KeybindingsSearch,
+    InputId::KeybindingsWhen,
+    InputId::OutputFilter,
+    InputId::ProblemsFilter,
+    InputId::ScmInput,
+    InputId::ExtensionsSearch,
+    InputId::SettingsSearch,
+    InputId::SettingsValue,
+    InputId::SettingsListKey,
+    InputId::SettingsListValue,
+    InputId::DebugView,
+    InputId::BreakpointWidget,
+    InputId::DebugConsole,
+    InputId::TerminalFind,
+    InputId::NotebookFind,
+    InputId::NotebookReplace,
+    InputId::Rename,
+    InputId::ProfileName,
+    InputId::AppearanceName,
+    InputId::IconSelectSearch,
+    InputId::CommentsFilter,
+    InputId::DebugConsoleFilter,
+    InputId::TestingFilter,
+    InputId::TrustedPath,
+];
+
+/// Every input element: the fixed ones, the Search view's and search editor's fields, and the dialog's.
+pub fn input_ids(dialog_inputs: usize) -> Vec<InputId> {
+    let mut ids = Vec::new();
+    for id in INPUTS {
+        ids.push(id);
+    }
+    for field in SEARCH_FIELDS {
+        ids.push(InputId::Search(field));
+    }
+    for field in SEARCH_EDITOR_FIELDS {
+        ids.push(InputId::SearchEditor(field));
+    }
+    for index in 0..dialog_inputs {
+        ids.push(InputId::Dialog(index));
+    }
+    ids
+}
+
+impl InputId {
+    /// The find widget's textareas and the SCM input editor keep the line breaks of what is pasted; every other
+    /// input is a single-line input that drops them.
+    pub fn keeps_line_breaks(self) -> bool {
+        matches!(self, InputId::Find | InputId::Replace | InputId::ScmInput)
+    }
+
+    /// The inputs that are code editors: `simpleEditorOptions.ts`'s `cursorBlinking` applies to them.
+    pub fn is_code_editor(self) -> bool {
+        matches!(self, InputId::SettingsSearch | InputId::ExtensionsSearch | InputId::ScmInput | InputId::DebugConsole | InputId::BreakpointWidget)
+    }
+}
+
+/// The `[scminput]` `editor.wordWrap` override as `scmInput.ts` reads it: only the SCM input wraps and it defaults to
+/// `on`. Upstream `input_word_wrap` returns `Off` for every other input.
+pub fn word_wrap_for(id: InputId, setting: Option<&str>) -> WordWrap {
+    if id != InputId::ScmInput {
+        return WordWrap::Off;
+    }
+    match setting {
+        Some("off") => WordWrap::Off,
+        Some("wordWrapColumn") => WordWrap::Column,
+        Some("bounded") => WordWrap::Bounded,
+        _ => WordWrap::On,
+    }
+}
+
+/// The modifiers of a key event, as GPUI names them. `platform` is Command on macOS and the Super/Windows key
+/// elsewhere; the upstream key map uses it for the line motions that are macOS's Cmd+arrow.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Modifiers {
+    pub control: bool,
+    pub shift: bool,
+    pub alt: bool,
+    pub platform: bool,
+}
+
+impl Modifiers {
+    pub const fn none() -> Modifiers {
+        Modifiers { control: false, shift: false, alt: false, platform: false }
+    }
+
+    pub const fn shift() -> Modifiers {
+        Modifiers { control: false, shift: true, alt: false, platform: false }
+    }
+
+    pub const fn control() -> Modifiers {
+        Modifiers { control: true, shift: false, alt: false, platform: false }
+    }
+
+    pub const fn alt() -> Modifiers {
+        Modifiers { control: false, shift: false, alt: true, platform: false }
+    }
+
+    pub const fn platform() -> Modifiers {
+        Modifiers { control: false, shift: false, alt: false, platform: true }
+    }
+}
+
+/// The input element: the value (or placeholder) with its selection, marked text and caret, as the X11 workbench
+/// draws it after a paint. Colors and fonts are the workbench's; positions and spans are here.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct InputPaint {
+    /// The rows in the viewport with their window positions, selection/marked spans and snippet tabstop spans.
+    pub rows: Vec<InputRowLayout>,
+    /// The caret rectangle when the blink shows it; the selection replaces the caret when it is not empty.
+    pub caret: Option<CaretRect>,
+    /// The ellipsized placeholder when the value is empty.
+    pub placeholder: Option<PlaceholderLayout>,
+    /// The row the caret shows in, its x in the row, and the byte offset the caret and selection are in.
+    pub caret_row: usize,
+    pub caret_x: f32,
+    pub caret_byte: usize,
+    pub caret_on: bool,
+    pub multiline: bool,
+    /// The wrap changed this paint: upstream notifies the workbench so the input's height follows its rows.
+    pub rewrapped: bool,
+    pub content_width: f32,
+    pub scroll: f32,
+    pub scroll_y: f32,
+    pub max_scroll_y: f32,
+    pub line_height: f32,
+    pub top: f32,
+    pub left: f32,
+    /// Byte range of the value in the display (after password masking) that is selected.
+    pub selection: (usize, usize),
+    /// The display string the rows and byte offsets belong to (bullets for a password input).
+    pub display: String,
+}
+
+/// One visible row of the value, in window coordinates.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct InputRowLayout {
+    pub row: usize,
+    pub text: String,
+    pub byte_start: usize,
+    pub char_start: usize,
+    pub x: f32,
+    pub y: f32,
+    pub width: f32,
+    pub height: f32,
+    /// Window x span of the selection in this row.
+    pub selection: Option<(f32, f32)>,
+    /// Window x span of IME marked text in this row; upstream draws a 1px underline there.
+    pub marked: Option<(f32, f32)>,
+    /// Snippet tabstop spans `(from_x, to_x, is_final)`; empty placeholder ranges are 2px wide unless final.
+    pub placeholders: Vec<(f32, f32, bool)>,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct CaretRect {
+    pub x: f32,
+    pub y: f32,
+    pub width: f32,
+    pub height: f32,
+}
+
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct PlaceholderLayout {
+    pub text: String,
+    pub x: f32,
+    pub y: f32,
+    pub height: f32,
+}
+
+/// What the input element draws besides its value.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct InputLook {
+    pub password: bool,
+    pub placeholder: Option<String>,
+    pub focused: bool,
+}
+
+/// The rectangle the element is painted in, in window coordinates.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct InputBounds {
+    pub x: f32,
+    pub y: f32,
+    pub width: f32,
+    pub height: f32,
+}
+
+impl InputBounds {
+    pub const fn new(x: f32, y: f32, width: f32, height: f32) -> InputBounds {
+        InputBounds { x, y, width, height }
+    }
+}
+
+/// The X11 workbench's fixed-cell text metrics. The bitmap font advances a space by 4px and every other character
+/// by 6px at scale 1; `line_height` is the single-line 18px line box, and `multiline_line_height` is the distance
+/// between lines of a multi-line value (`scmInput`'s editor line height, 19px for the other textareas).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct InputMetrics {
+    pub cell_width: f32,
+    pub space_width: f32,
+    pub line_height: f32,
+    pub multiline_line_height: f32,
+    pub ascent: f32,
+    pub descent: f32,
+}
+
+impl InputMetrics {
+    pub const fn workbench() -> InputMetrics {
+        InputMetrics { cell_width: 6.0, space_width: 4.0, line_height: 18.0, multiline_line_height: 19.0, ascent: 13.0, descent: 5.0 }
+    }
+
+    /// The width of one character: the space glyph is narrower than the rest of the bitmap font.
+    pub fn advance(&self, ch: char) -> f32 {
+        if ch == ' ' { self.space_width } else { self.cell_width }
+    }
+
+    pub fn text_width(&self, text: &str) -> f32 {
+        let mut width = 0.0f32;
+        for ch in text.chars() {
+            width += self.advance(ch);
+        }
+        width
+    }
+
+    /// The x of `byte` in `text`, clamped to the end: `shaped_x_for_byte` of the X11 font.
+    pub fn byte_x(&self, text: &str, byte: usize) -> f32 {
+        let mut x = 0.0f32;
+        for (index, ch) in text.char_indices() {
+            if index >= byte {
+                break;
+            }
+            x += self.advance(ch);
+        }
+        x
+    }
+
+    /// The char boundary closest to `x`: `shaped_closest_byte_for_x` of the X11 font.
+    pub fn closest_byte(&self, text: &str, x: f32) -> usize {
+        if x <= 0.0 {
+            return 0;
+        }
+        let mut pen = 0.0f32;
+        for (byte, ch) in text.char_indices() {
+            let advance = self.advance(ch);
+            if x < pen + advance / 2.0 {
+                return byte;
+            }
+            pen += advance;
+        }
+        text.len()
+    }
+
+    pub fn glyph_height(&self) -> f32 {
+        self.ascent + self.descent
+    }
+}
+
+/// `editor.wordWrap`.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum WordWrap {
+    Off,
+    On,
+    Column,
+    Bounded,
+}
+
+/// The wrapping of an input that is a code editor with `wordWrap`, as it was last drawn.
+#[derive(Clone, Debug, PartialEq)]
+pub struct InputWrap {
+    pub mode: WordWrap,
+    pub box_width: f32,
+    /// The width of a typical halfwidth character ("n") at the input's font size.
+    pub half_width: f32,
+    pub width: f32,
+}
+
+impl InputWrap {
+    /// The SCM input's wrapping in a text box `box_width` wide. `editorOptions.ts` `EditorLayoutInfoComputer`:
+    /// `on` wraps at the content width less the (hidden) 14px scrollbar and 2px for the cursor, in whole
+    /// `typicalHalfwidthCharacterWidth`s; `wordWrapColumn` at 80 of them (scmInput.ts does not pass the setting on)
+    /// and `bounded` at the smaller. The content starts at the 6px `lineDecorationsWidth` and reaches the editor's
+    /// right edge, 6px past the text box.
+    pub fn new(mode: WordWrap, box_width: f32, metrics: &InputMetrics) -> Option<InputWrap> {
+        if mode == WordWrap::Off {
+            return None;
+        }
+        let half_width = metrics.advance('n');
+        let viewport_column = ((box_width + 6.0 - 14.0 - 2.0) / half_width).floor().max(1.0);
+        let column = match mode {
+            WordWrap::Off => return None,
+            WordWrap::On => viewport_column,
+            WordWrap::Column => 80.0,
+            WordWrap::Bounded => viewport_column.min(80.0),
+        };
+        Some(InputWrap { mode, box_width, half_width, width: (column * half_width).round() })
+    }
+
+    /// `domLineBreaksComputer.ts` (`wrappingStrategy: advanced`): the rows Chromium breaks `line` into. The X11 font
+    /// is fixed-cell and has no platform line breaking, so rows end after a whitespace character or a hyphen when one
+    /// fits since the row's start, and inside a word wider than the row otherwise. A line always yields a row, even
+    /// when it is empty.
+    pub fn rows<'a>(&self, line: &'a str, metrics: &InputMetrics) -> Vec<&'a str> {
+        if line.is_empty() {
+            return vec![line];
+        }
+        let mut rows: Vec<&'a str> = Vec::new();
+        let mut start = 0usize;
+        while start < line.len() {
+            let mut width = 0.0f32;
+            let mut last_break: Option<usize> = None;
+            let mut cut: Option<usize> = None;
+            let mut consumed = 0usize;
+            for (rel_byte, ch) in line[start..].char_indices() {
+                let byte = start + rel_byte;
+                let next = byte + ch.len_utf8();
+                let advance = metrics.advance(ch);
+                if width + advance > self.width && consumed > 0 {
+                    if ch.is_whitespace() {
+                        // Trailing whitespace hangs at the end of the row instead of starting the next one.
+                        consumed += 1;
+                        last_break = Some(next);
+                        continue;
+                    }
+                    cut = Some(last_break.unwrap_or(byte));
+                    break;
+                }
+                width += advance;
+                consumed += 1;
+                if ch.is_whitespace() || ch == '-' {
+                    last_break = Some(next);
+                }
+                if width > self.width && consumed == 1 {
+                    // A single glyph wider than the row still takes a row of its own.
+                    cut = Some(next);
+                    break;
+                }
+            }
+            let end = match cut {
+                Some(end) if end > start => end,
+                _ => line.len(),
+            };
+            rows.push(&line[start..end]);
+            start = end;
+        }
+        rows
+    }
+}
+
+/// The cache key of the shaped rows: anything that changes the rows' text or the marked runs' shaping.
+#[derive(Clone, Debug, PartialEq)]
+struct ShapeKey {
+    display: String,
+    marked: Option<Range<usize>>,
+    wrap_width: Option<f32>,
+    cell_width: f32,
+    space_width: f32,
+}
+
+/// One laid-out row of the display, with its byte and char offsets into the display.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct InputRow {
+    pub text: String,
+    pub byte_start: usize,
+    pub char_start: usize,
+}
+
+/// The rows of the value as last laid out, and the scroll offsets of the paint that produced them.
+#[derive(Clone, Debug, Default)]
+pub struct InputText {
+    cache_key: Option<ShapeKey>,
+    /// Each row of the value (the find widget's textarea holds several lines, the SCM input wraps them) with its
+    /// byte and char offsets into `display`.
+    pub rows: Vec<InputRow>,
+    /// How the lines wrapped into the rows.
+    pub wrap: Option<InputWrap>,
+    pub content_width: f32,
+    pub left: f32,
+    /// The window y of the first line's top, and the distance between lines.
+    pub top: f32,
+    pub line_height: f32,
+    pub scroll: f32,
+    pub scroll_y: f32,
+    /// The caret is offscreen from wheel scrolling until the next edit or caret move reveals it.
+    pub wheel_scrolled: bool,
+    /// The last paint's vertical scroll limit, which the wheel handler clamps to.
+    pub max_scroll_y: f32,
+    /// Number of rows laid out so far; upstream counts `shape_line` calls only under `cfg(test)`.
+    pub shape_count: usize,
+    /// Number of `wrap.rows` calls made for the wrap mode so far; upstream counts `shape_text` calls in tests.
+    pub wrap_shape_count: usize,
+}
+
+impl InputText {
+    /// The char offset after row `row`, when the line goes on in the next row.
+    pub fn wraps_at(&self, row: usize) -> Option<usize> {
+        let entry = self.rows.get(row)?;
+        let end = entry.char_start + entry.text.chars().count();
+        self.rows.get(row + 1).is_some_and(|next| next.char_start == end).then_some(end)
+    }
+
+    /// The row the caret at `index` shows in; at a wrap, the next one unless `row_end` keeps it at the row's end.
+    pub fn row_of(&self, index: usize, row_end: Option<usize>) -> Option<usize> {
+        let row = self.rows.partition_point(|entry| entry.char_start <= index).checked_sub(1)?;
+        let at_end = row_end == Some(index) && row > 0 && self.wraps_at(row - 1) == Some(index);
+        Some(if at_end { row - 1 } else { row })
+    }
+
+    /// The row holding the char at `index`, and the index's byte offset in that row's text.
+    pub fn line_of(&self, index: usize, row_end: Option<usize>) -> Option<(usize, usize)> {
+        let row = self.row_of(index, row_end)?;
+        let entry = &self.rows[row];
+        let byte = entry.text.char_indices().nth(index - entry.char_start).map_or(entry.text.len(), |(byte, _)| byte);
+        Some((row, byte))
+    }
+
+    /// The char offset closest to a window point, and the `row_end` of a caret there.
+    pub fn index_at(&self, x: f32, y: f32, metrics: &InputMetrics) -> (usize, Option<usize>) {
+        let row = ((y - self.top) / self.line_height).floor().max(0.0) as usize;
+        let row = row.min(self.rows.len().saturating_sub(1));
+        let Some(entry) = self.rows.get(row) else { return (0, None) };
+        let byte = metrics.closest_byte(&entry.text, x - self.left + self.scroll);
+        let index = entry.char_start + entry.text[..byte.min(entry.text.len())].chars().count();
+        (index, self.wraps_at(row).filter(|end| *end == index))
+    }
+
+    /// Home and End with wrapped rows (`cursorMoveCommands.ts` `_moveToLineStart`, `_moveToLineEnd`): the edge of the
+    /// caret's row, and from there the line's. The char offset and its `row_end`.
+    pub fn row_edge(&self, caret: usize, row_end: Option<usize>, end: bool) -> Option<(usize, Option<usize>)> {
+        let row = self.row_of(caret, row_end)?;
+        if end {
+            let edge = self.rows[row].char_start + self.rows[row].text.chars().count();
+            if caret != edge {
+                return Some((edge, self.wraps_at(row)));
+            }
+            let last = (row..self.rows.len()).find(|row| self.wraps_at(*row).is_none())?;
+            return Some((self.rows[last].char_start + self.rows[last].text.chars().count(), None));
+        }
+        let edge = self.rows[row].char_start;
+        if caret != edge {
+            return Some((edge, None));
+        }
+        let first = (0..=row).rev().find(|row| *row == 0 || self.wraps_at(*row - 1).is_none())?;
+        Some((self.rows[first].char_start, None))
+    }
+}
+
+/// A snippet tabstop range to highlight: char offsets of the value, and whether it is the final tabstop.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SnippetPlaceholder {
+    pub range: Range<usize>,
+    pub is_final: bool,
+}
+
+/// `input_key_down`'s answer: whether the input took the key (upstream `stop_propagation`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum KeyOutcome {
+    Unhandled,
+    Handled,
+}
+
+/// What a Ctrl + caret/delete key does off macOS (`ctrl_edit`): by words, and Home/End to the value's ends.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CtrlEdit {
+    Move(Motion, bool),
+    Delete(Motion),
+}
+
+/// What Chromium does with Ctrl and a caret or delete key in an `<input>` off macOS: by words, and Home and End to
+/// the value's ends. macOS has these on Option and Cmd, which `key_down` takes. `macos` is upstream's `OS == Os::Macintosh`.
+pub fn ctrl_edit(key: &str, modifiers: Modifiers, macos: bool) -> Option<CtrlEdit> {
+    if macos || modifiers.alt || modifiers.platform {
+        return None;
+    }
+    let extend = modifiers.shift;
+    match key {
+        "left" => Some(CtrlEdit::Move(Motion::WordLeft, extend)),
+        "right" => Some(CtrlEdit::Move(Motion::WordRight, extend)),
+        "home" => Some(CtrlEdit::Move(Motion::ValueStart, extend)),
+        "end" => Some(CtrlEdit::Move(Motion::ValueEnd, extend)),
+        "backspace" if !extend => Some(CtrlEdit::Delete(Motion::WordLeft)),
+        "delete" if !extend => Some(CtrlEdit::Delete(Motion::WordRight)),
+        _ => None,
+    }
+}
+
+/// The arrow key's caret motion: Cmd (platform) to the line's ends, Option (alt) by word, else one char.
+fn arrow_motion(back: bool, line: bool, word: bool) -> Motion {
+    match (back, line, word) {
+        (true, true, _) => Motion::Home,
+        (false, true, _) => Motion::End,
+        (true, false, true) => Motion::WordLeft,
+        (false, false, true) => Motion::WordRight,
+        (true, false, false) => Motion::Left,
+        (false, false, false) => Motion::Right,
+    }
+}
+
+/// Whether a native input's caret shows `since_moved` after an edit or move: a 1s blink, hidden in a screenshot.
+pub fn native_caret_on(since_moved: Duration, carets_hidden: bool) -> bool {
+    !carets_hidden && (since_moved.as_millis() / 500) % 2 == 0
+}
+
+/// Whether the focused `id`'s caret shows `since_moved` after an edit or move. Native carets blink at a 1s period;
+/// the inputs that are code editors with `simpleEditorOptions.ts`'s `cursorBlinking` keep it under "solid", and in
+/// a screenshot as ref-screenshot's `editor.cursorBlinking: solid` does.
+pub fn input_caret_on(id: InputId, since_moved: Duration, carets_hidden: bool, cursor_blinking_solid: bool) -> bool {
+    if id.is_code_editor() && (carets_hidden || cursor_blinking_solid) {
+        return true;
+    }
+    native_caret_on(since_moved, carets_hidden)
+}
+
+/// The char offset of a UTF-16 offset into `text`; an offset inside a surrogate pair rounds up.
+pub fn utf16_to_chars(text: &str, offset: usize) -> usize {
+    let mut units = 0;
+    for (index, c) in text.chars().enumerate() {
+        if units >= offset {
+            return index;
+        }
+        units += c.len_utf16();
+    }
+    text.chars().count()
+}
+
+/// The UTF-16 offset of a char offset into `text`.
+pub fn chars_to_utf16(text: &str, chars: usize) -> usize {
+    text.chars().take(chars).map(char::len_utf16).sum()
+}
+
+/// The selection as the platform input handler sees it: UTF-16 offsets, and whether the caret is left of the anchor.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Utf16Selection {
+    pub range: Range<usize>,
+    pub reversed: bool,
+}
+
+/// `find_widget.rs`'s `textarea_value`: the line endings of a textarea's pasted text.
+fn textarea_value(text: &str) -> String {
+    text.replace("\r\n", "\n").replace('\r', "\n")
+}
+
+/// A single-line `<input>` drops every line break of pasted text.
+fn single_line_value(text: &str) -> String {
+    text.chars().filter(|ch| *ch != '\r' && *ch != '\n').collect()
+}
+
+/// The byte offset of a char offset in `display`: `byte_at` of `input_text`.
+fn byte_at(display: &str, chars: usize) -> usize {
+    display.char_indices().nth(chars).map_or(display.len(), |(byte, _)| byte)
+}
+
+/// `text-overflow: ellipsis` on the placeholder: drop characters from the end until the ellipsized text fits.
+pub fn ellipsize_to_width(text: &str, width: f32, metrics: &InputMetrics) -> String {
+    let mut kept: Vec<char> = text.chars().collect();
+    let mut line = text.to_string();
+    while metrics.text_width(&line) > width && !kept.is_empty() {
+        kept.pop();
+        let mut next: String = kept.iter().collect();
+        next.push('\u{2026}');
+        line = next;
+    }
+    line
+}
+
+/// The view state of one input element and the `InputBox` whose value it shows.
+pub struct InputView {
+    pub id: InputId,
+    /// The base input: value, char-offset selection and undo history.
+    pub input: InputBox,
+    /// The IME's marked text, a UTF-16 range of the value.
+    pub marked: Option<Range<usize>>,
+    pub selecting: bool,
+    /// On the workbench's clock: the blink timer reads it in `paint`.
+    caret_moved: Instant,
+    /// Whether the blink task is running (upstream `blink.is_some()`); the workbench's timer reads `caret_on`.
+    pub blinking: bool,
+    /// The caret's char offset while it shows at the end of a wrapped row, not at the start of the next one, which is
+    /// the same offset (the view position's affinity).
+    pub row_end: Option<usize>,
+    /// The snippet session's tabstops, in char offsets of the value; the workbench fills this from its snippet.
+    pub placeholders: Vec<SnippetPlaceholder>,
+    /// The shaped text, its window position, and its scroll offsets.
+    pub text: InputText,
+    pub metrics: InputMetrics,
+    pub bounds: InputBounds,
+    pub look: InputLook,
+    /// `input_word_wrap`: the SCM input's setting; every other input is `Off`.
+    pub word_wrap: WordWrap,
+    /// Which platform's key map `key_down` uses (`true` on macOS): upstream reads `OS == Os::Macintosh`.
+    pub macos: bool,
+}
+
+impl InputView {
+    pub fn new(id: InputId, value: &str) -> InputView {
+        InputView {
+            id,
+            input: InputBox::new(value.to_string()),
+            marked: None,
+            selecting: false,
+            caret_moved: Instant::now(),
+            blinking: false,
+            row_end: None,
+            placeholders: Vec::new(),
+            text: InputText::default(),
+            metrics: InputMetrics::workbench(),
+            bounds: InputBounds::default(),
+            look: InputLook::default(),
+            word_wrap: word_wrap_for(id, None),
+            macos: false,
+        }
+    }
+
+    /// `blink_caret`: the caret blinks while the input has focus; a key restarts the blink.
+    pub fn blink_caret(&mut self, now: Instant) {
+        self.caret_moved = now;
+        self.blinking = true;
+    }
+
+    /// The element hides: the IME composition and the caret blink end.
+    pub fn reset(&mut self) {
+        self.marked = None;
+        self.selecting = false;
+        self.blinking = false;
+        self.row_end = None;
+        self.placeholders.clear();
+        self.text = InputText::default();
+    }
+
+    /// `reveal_caret`: clear the "the wheel scrolled, leave the caret offscreen" flag and say whether it was set.
+    pub fn reveal_caret(&mut self) -> bool {
+        std::mem::take(&mut self.text.wheel_scrolled)
+    }
+
+    /// `apply_input_edit`'s view side: an edit or move restarts the blink clock and forgets the row affinity.
+    fn begin_edit(&mut self, now: Instant) {
+        self.caret_moved = now;
+        self.row_end = None;
+    }
+
+    /// Whether the caret shows at `now`: upstream `look.focused && input_caret_on(...)`.
+    pub fn caret_on(&self, now: Instant, carets_hidden: bool, cursor_blinking_solid: bool) -> bool {
+        self.look.focused
+            && input_caret_on(self.id, now.saturating_duration_since(self.caret_moved), carets_hidden, cursor_blinking_solid)
+    }
+
+    /// The x of the char at `index` of `value` from the input's left edge, as last painted.
+    pub fn x_of_char(&self, value: &str, index: usize) -> f32 {
+        let Some((row, byte)) = self.text.line_of(index.min(value.chars().count()), None) else { return 0.0 };
+        self.metrics.byte_x(&self.text.rows[row].text, byte) - self.text.scroll
+    }
+
+    /// `InputText::row_edge` of an input that wraps.
+    pub fn wrapped_row_edge(&self, caret: usize, end: bool) -> Option<(usize, Option<usize>)> {
+        self.text.wrap.as_ref()?;
+        self.text.row_edge(caret, self.row_end, end)
+    }
+
+    /// Moves the caret to `target`, or with `extend` the selection's moving end (upstream `move_input_caret`).
+    fn move_caret_to(&mut self, target: usize, row_end: Option<usize>, extend: bool, now: Instant) {
+        self.begin_edit(now);
+        self.input.selection = if extend { (self.input.selection.0, target) } else { (target, target) };
+        self.row_end = row_end;
+    }
+
+    fn apply_ctrl_edit(&mut self, edit: CtrlEdit, now: Instant) {
+        self.begin_edit(now);
+        match edit {
+            CtrlEdit::Move(motion, extend) => self.input.move_caret(motion, extend),
+            CtrlEdit::Delete(motion) => self.input.delete(motion),
+        }
+    }
+
+    /// Keys of the input element that no keybinding took: caret moves and deletes (`input_key_down`). Widget-specific
+    /// key handlers run outside this function; see the module header for the ordering seam.
+    pub fn key_down(&mut self, key: &str, modifiers: Modifiers, now: Instant) -> KeyOutcome {
+        // findWidget.ts `_onFindInputKeyDown`: Ctrl+Enter no keybinding took inserts a line break.
+        if matches!(self.id, InputId::Find | InputId::Replace) && key == "enter" && modifiers == Modifiers::control() {
+            self.begin_edit(now);
+            self.input.insert(None, "\n");
+            return KeyOutcome::Handled;
+        }
+        // scmInput.ts: the input is a code editor, where Enter and Shift+Enter type a line break; Ctrl/Cmd+Enter
+        // is `scm.acceptInput`.
+        if self.id == InputId::ScmInput && key == "enter" && !modifiers.control && !modifiers.platform && !modifiers.alt && self.marked.is_none() {
+            self.begin_edit(now);
+            self.input.insert(None, "\n");
+            return KeyOutcome::Handled;
+        }
+        if self.marked.is_some() {
+            return KeyOutcome::Unhandled;
+        }
+        if modifiers.control {
+            if let Some(edit) = ctrl_edit(key, modifiers, self.macos) {
+                self.apply_ctrl_edit(edit, now);
+                return KeyOutcome::Handled;
+            }
+            return KeyOutcome::Unhandled;
+        }
+        let word = modifiers.alt;
+        let line = modifiers.platform;
+        let extend = modifiers.shift;
+        let row_edge = match key {
+            "home" => Some(false),
+            "end" => Some(true),
+            "left" if line => Some(false),
+            "right" if line => Some(true),
+            _ => None,
+        };
+        if let Some(end) = row_edge {
+            if let Some((target, row_end)) = self.wrapped_row_edge(self.input.selection.1, end) {
+                self.move_caret_to(target, row_end, extend, now);
+                return KeyOutcome::Handled;
+            }
+        }
+        match key {
+            "left" => {
+                self.begin_edit(now);
+                self.input.move_caret(arrow_motion(true, line, word), extend);
+            }
+            "right" => {
+                self.begin_edit(now);
+                self.input.move_caret(arrow_motion(false, line, word), extend);
+            }
+            "home" => {
+                self.begin_edit(now);
+                self.input.move_caret(Motion::Home, extend);
+            }
+            "end" => {
+                self.begin_edit(now);
+                self.input.move_caret(Motion::End, extend);
+            }
+            "up" if line => {
+                self.begin_edit(now);
+                self.input.move_caret(Motion::ValueStart, extend);
+            }
+            "down" if line => {
+                self.begin_edit(now);
+                self.input.move_caret(Motion::ValueEnd, extend);
+            }
+            "up" | "down" if self.input.value.contains('\n') || self.text.rows.len() > 1 => {
+                let Some((target, row_end)) = self.vertical_target(key == "down") else { return KeyOutcome::Unhandled };
+                self.move_caret_to(target, row_end, extend, now);
+            }
+            "backspace" => {
+                self.begin_edit(now);
+                self.input.delete(arrow_motion(true, line, word));
+            }
+            "delete" => {
+                self.begin_edit(now);
+                self.input.delete(arrow_motion(false, line, word));
+            }
+            // Tab moves the focus between the widget's controls; the input is the only one the port draws focusable.
+            "tab" => {
+                self.begin_edit(now);
+            }
+            _ => return KeyOutcome::Unhandled,
+        }
+        KeyOutcome::Handled
+    }
+
+    /// The text commands of the focused input element by their editor ids (`MultiCommand`s fall back to the native
+    /// input). `clipboard` is read for a paste and written by copy and cut.
+    pub fn text_command(&mut self, command: &str, clipboard: &mut String, now: Instant) {
+        let selected = self.input.selected_text();
+        let password = self.look.password;
+        match command {
+            "editor.action.clipboardCopyAction" | "editor.action.clipboardCutAction" if selected.is_empty() || password => return,
+            "editor.action.clipboardCopyAction" | "editor.action.clipboardCutAction" => *clipboard = selected,
+            _ => {}
+        }
+        let pasted = clipboard.clone();
+        self.begin_edit(now);
+        match command {
+            "undo" => self.input.undo(false),
+            "redo" => self.input.undo(true),
+            "editor.action.selectAll" => self.input.select_all(),
+            "editor.action.clipboardCutAction" => self.input.insert(None, ""),
+            "editor.action.clipboardPasteAction" if self.id.keeps_line_breaks() => self.input.insert(None, &textarea_value(&pasted)),
+            "editor.action.clipboardPasteAction" => self.input.insert(None, &single_line_value(&pasted)),
+            _ => {}
+        }
+    }
+
+    /// A press in the input text puts the caret there; a double press selects the word, a triple one all.
+    pub fn mouse_down(&mut self, x: f32, y: f32, click_count: usize, shift: bool, now: Instant) {
+        let (index, row_end) = self.text.index_at(x, y, &self.metrics);
+        self.selecting = true;
+        self.begin_edit(now);
+        match click_count {
+            1 if shift => self.input.selection.1 = index,
+            1 => self.input.selection = (index, index),
+            2 => self.input.select_word_at(index),
+            _ => self.input.select_all(),
+        }
+        if click_count == 1 {
+            self.row_end = row_end;
+        }
+    }
+
+    /// A drag with the left button held moves the selection's moving end to the closest char.
+    pub fn mouse_move(&mut self, x: f32, y: f32, left_pressed: bool, now: Instant) {
+        if !self.selecting || !left_pressed {
+            return;
+        }
+        let (index, row_end) = self.text.index_at(x, y, &self.metrics);
+        self.move_caret_to(index, row_end, true, now);
+    }
+
+    pub fn mouse_up(&mut self) {
+        self.selecting = false;
+    }
+
+    /// Up and Down in a textarea: the caret goes to the closest x on the line above or below, past the first or
+    /// last line to the value's start or end. The char offset and its `row_end`.
+    pub fn vertical_target(&self, down: bool) -> Option<(usize, Option<usize>)> {
+        let (row, byte) = self.text.line_of(self.input.selection.1, self.row_end)?;
+        let line_width = self.metrics.byte_x(&self.text.rows[row].text, byte);
+        let x = line_width + self.text.left - self.text.scroll;
+        let target = match (down, row) {
+            (false, 0) => return Some((0, None)),
+            (true, row) if row + 1 == self.text.rows.len() => return Some((self.input.len(), None)),
+            (true, row) => row + 1,
+            (false, row) => row - 1,
+        };
+        Some(self.text.index_at(x, self.text.top + (target as f32 + 0.5) * self.text.line_height, &self.metrics))
+    }
+
+    /// The number of rows `value` shows in for the word wrap mode, reusing the cached shaped rows when `value` and
+    /// wrap mode match (`input_row_count`).
+    pub fn row_count(&mut self, word_wrap: WordWrap, value: &str) -> usize {
+        if value.is_empty() {
+            return 1;
+        }
+        if word_wrap == WordWrap::Off {
+            return value.split('\n').count();
+        }
+        if self.text.cache_key.as_ref().is_some_and(|key| key.display == value) && self.text.wrap.as_ref().is_some_and(|wrap| wrap.mode == word_wrap) {
+            return self.text.rows.len();
+        }
+        let existing = match self.text.wrap.as_ref() {
+            Some(wrap) if wrap.mode == word_wrap => Some(wrap.clone()),
+            _ => None,
+        };
+        match existing {
+            Some(wrap) => {
+                let metrics = self.metrics;
+                let mut count = 0usize;
+                let mut shaped = 0usize;
+                for line in value.split('\n') {
+                    if !line.is_empty() {
+                        shaped += 1;
+                    }
+                    count += wrap.rows(line, &metrics).len();
+                }
+                self.text.wrap_shape_count += shaped;
+                count
+            }
+            None => value.split('\n').count(),
+        }
+    }
+
+    /// The rows `value` shows in, wrapped as the input was last drawn; its lines before the first draw.
+    pub fn rows<'a>(&mut self, word_wrap: WordWrap, value: &'a str) -> Vec<&'a str> {
+        if word_wrap == WordWrap::Off {
+            return value.split('\n').collect();
+        }
+        let existing = match self.text.wrap.as_ref() {
+            Some(wrap) if wrap.mode == word_wrap => Some(wrap.clone()),
+            _ => None,
+        };
+        let metrics = self.metrics;
+        let mut rows: Vec<&'a str> = Vec::new();
+        let mut shaped = 0usize;
+        for line in value.split('\n') {
+            match existing.as_ref() {
+                Some(wrap) => {
+                    if !line.is_empty() {
+                        shaped += 1;
+                    }
+                    for row in wrap.rows(line, &metrics) {
+                        rows.push(row);
+                    }
+                }
+                None => rows.push(line),
+            }
+        }
+        self.text.wrap_shape_count += shaped;
+        rows
+    }
+
+    /// The input handler's view of the value: UTF-16 offsets, clamped to the value, and the adjusted range.
+    pub fn text_for_range(&self, range: Range<usize>) -> (String, Range<usize>) {
+        let units: Vec<u16> = self.input.value.encode_utf16().collect();
+        let start = range.start.min(units.len());
+        let end = range.end.min(units.len());
+        (String::from_utf16_lossy(&units[start..end]), start..end)
+    }
+
+    /// `input_selected_range`: the selection in UTF-16 offsets, and whether the caret is before the anchor.
+    pub fn selected_range_utf16(&self) -> Utf16Selection {
+        let (anchor, head) = (chars_to_utf16(&self.input.value, self.input.selection.0), chars_to_utf16(&self.input.value, self.input.selection.1));
+        Utf16Selection { range: anchor.min(head)..anchor.max(head), reversed: head < anchor }
+    }
+
+    /// Typed text and IME composition (`input_replace`); marked text replaces the previous marked text and stays marked.
+    pub fn replace(&mut self, range: Option<Range<usize>>, text: &str, mark: bool, now: Instant) {
+        let chars = match range {
+            Some(range) => Some(utf16_to_chars(&self.input.value, range.start)..utf16_to_chars(&self.input.value, range.end)),
+            None => match self.marked.clone() {
+                Some(range) => Some(utf16_to_chars(&self.input.value, range.start)..utf16_to_chars(&self.input.value, range.end)),
+                None => None,
+            },
+        };
+        let start = match chars.as_ref() {
+            Some(range) => range.start,
+            None => self.input.selected_range().start,
+        };
+        let start_utf16 = chars_to_utf16(&self.input.value, start);
+        self.marked = if mark && !text.is_empty() { Some(start_utf16..start_utf16 + text.encode_utf16().count()) } else { None };
+        self.begin_edit(now);
+        self.input.insert(chars, text);
+    }
+
+    /// The layout of the input element (`input_text` without GPUI painting): shapes/reuses the rows (or placeholder)
+    /// with the selection, marked text, snippet tabstops and blinking caret, reveals the caret by scrolling, and
+    /// returns the geometry the X11 workbench draws. `rewrapped` asks the workbench to notify for a new height.
+    pub fn paint(&mut self, bounds: InputBounds, now: Instant, carets_hidden: bool, cursor_blinking_solid: bool) -> InputPaint {
+        self.bounds = bounds;
+        let metrics = self.metrics;
+        let look = self.look.clone();
+        let word_wrap = self.word_wrap;
+        let value = self.input.value.clone();
+        let display: String = if look.password { value.chars().map(|_| '\u{2022}').collect() } else { value.clone() };
+        let selected = self.input.selected_range();
+        let selection_start = byte_at(&display, selected.start);
+        let selection_end = byte_at(&display, selected.end);
+        let caret_char = self.input.selection.1;
+        let caret_byte = byte_at(&display, caret_char);
+        let marked: Option<Range<usize>> = self.marked.clone().map(|range| {
+            byte_at(&display, utf16_to_chars(&value, range.start))..byte_at(&display, utf16_to_chars(&value, range.end))
+        });
+        let placeholder = look.placeholder.clone().filter(|_| value.is_empty());
+        let top_aligned = self.id == InputId::ScmInput;
+
+        let box_width = bounds.width;
+        let half_width = metrics.advance('n');
+        let wrap = match word_wrap {
+            WordWrap::Off => None,
+            mode => match self.text.wrap.as_ref() {
+                Some(existing) if existing.mode == mode && existing.box_width == box_width && existing.half_width == half_width => Some(existing.clone()),
+                _ => InputWrap::new(mode, box_width, &metrics),
+            },
+        };
+        let wrap_width = wrap.as_ref().map(|wrap| wrap.width);
+        let cache_hit = self.text.cache_key.as_ref().is_some_and(|key| {
+            key.display == display
+                && key.cell_width == metrics.cell_width
+                && key.space_width == metrics.space_width
+                && key.marked == marked
+                && key.wrap_width == wrap_width
+        });
+        if !cache_hit {
+            let mut rows: Vec<InputRow> = Vec::new();
+            let mut content_width = 0.0f32;
+            let mut byte_start = 0usize;
+            let mut char_start = 0usize;
+            let mut shapes = 0usize;
+            let mut wrap_shapes = 0usize;
+            for logical_line in display.split('\n') {
+                let row_texts: Vec<&str> = match wrap.as_ref() {
+                    Some(w) => {
+                        if !logical_line.is_empty() {
+                            wrap_shapes += 1;
+                        }
+                        w.rows(logical_line, &metrics)
+                    }
+                    None => vec![logical_line],
+                };
+                let last = row_texts.len().saturating_sub(1);
+                for (index, line_text) in row_texts.iter().enumerate() {
+                    let line_ends = index == last;
+                    let byte_end = byte_start + line_text.len();
+                    let width = metrics.text_width(line_text);
+                    if width > content_width {
+                        content_width = width;
+                    }
+                    rows.push(InputRow { text: (*line_text).to_string(), byte_start, char_start });
+                    shapes += 1;
+                    byte_start = byte_end + if line_ends { 1 } else { 0 };
+                    char_start += line_text.chars().count() + if line_ends { 1 } else { 0 };
+                }
+            }
+            self.text.cache_key = Some(ShapeKey { display: display.clone(), marked: marked.clone(), wrap_width, cell_width: metrics.cell_width, space_width: metrics.space_width });
+            self.text.rows = rows;
+            self.text.content_width = content_width;
+            self.text.shape_count += shapes;
+            self.text.wrap_shape_count += wrap_shapes;
+        }
+        let rewrapped = self.text.wrap != wrap;
+        self.text.wrap = wrap;
+
+        // A multi-line value: lines `multiline_line_height` apart below the 2px padding, scrolled to the caret.
+        let rows_count = self.text.rows.len();
+        let multiline = top_aligned || rows_count > 1;
+        let pitch = if multiline { metrics.multiline_line_height } else { metrics.line_height };
+        let origin_y = bounds.y + (bounds.height - metrics.line_height) / 2.0;
+        let content_top = if multiline { bounds.y + 2.0 } else { origin_y };
+
+        let mut caret_row = self.text.rows.partition_point(|entry| entry.byte_start <= caret_byte).saturating_sub(1);
+        // At a wrap the caret shows at the next row's start unless it was put at this one's end.
+        if self.row_end == Some(caret_char) && caret_row > 0 && self.text.rows[caret_row].byte_start == caret_byte {
+            let previous = &self.text.rows[caret_row - 1];
+            if previous.byte_start + previous.text.len() == caret_byte {
+                caret_row -= 1;
+            }
+        }
+        let caret_x = {
+            let entry = &self.text.rows[caret_row];
+            metrics.byte_x(&entry.text, caret_byte - entry.byte_start)
+        };
+        let width = box_width;
+        let content_width = self.text.content_width;
+        let mut scroll = self.text.scroll;
+        if caret_x - scroll > width - 1.0 {
+            scroll = caret_x - width + 1.0;
+        }
+        if caret_x < scroll {
+            scroll = caret_x;
+        }
+        scroll = scroll.min((content_width - width + 1.0).max(0.0)).max(0.0);
+        if self.text.wrap.is_some() {
+            scroll = 0.0;
+        }
+        let left = bounds.x - scroll;
+
+        let mut scroll_y = 0.0f32;
+        let mut max_scroll_y = 0.0f32;
+        if multiline {
+            let height = bounds.height;
+            max_scroll_y = (rows_count as f32 * pitch + 4.0 - height).max(0.0);
+            scroll_y = self.text.scroll_y;
+            if !self.text.wheel_scrolled {
+                // Chromium reveals the caret's glyph box, centered in its line, not the line with the padding.
+                let glyph_height = metrics.ascent + metrics.descent;
+                let caret_top = 2.0 + caret_row as f32 * pitch + (pitch - glyph_height) / 2.0;
+                scroll_y = scroll_y.max(caret_top + glyph_height - height).min(caret_top);
+            }
+            scroll_y = scroll_y.clamp(0.0, max_scroll_y);
+        }
+        let top = content_top - scroll_y;
+
+        let placeholders_byte: Vec<(usize, usize, bool)> = self
+            .placeholders
+            .iter()
+            .map(|placeholder| (byte_at(&display, placeholder.range.start), byte_at(&display, placeholder.range.end), placeholder.is_final))
+            .collect();
+        let viewport_top = bounds.y;
+        let viewport_bottom = bounds.y + bounds.height;
+        let first_row = if pitch > 0.0 { ((viewport_top - top) / pitch).floor().max(0.0) as usize } else { 0 };
+        let mut visible: Vec<InputRowLayout> = Vec::new();
+        for row in first_row..rows_count {
+            let row_top = top + row as f32 * pitch;
+            if row_top >= viewport_bottom {
+                break;
+            }
+            if row_top + pitch <= viewport_top {
+                continue;
+            }
+            let entry = &self.text.rows[row];
+            let start = entry.byte_start;
+            let end = start + entry.text.len();
+            let text_ref = entry.text.as_str();
+            let mut selection_span: Option<(f32, f32)> = None;
+            if selection_start < selection_end && selection_start <= end && selection_end > start {
+                let from = metrics.byte_x(text_ref, selection_start.max(start) - start);
+                let to = metrics.byte_x(text_ref, selection_end.min(end) - start);
+                selection_span = Some((left + from, left + to));
+            }
+            let mut marked_span: Option<(f32, f32)> = None;
+            if let Some(marked) = marked.as_ref() {
+                let from_byte = marked.start.max(start);
+                let to_byte = marked.end.min(end);
+                if from_byte < to_byte {
+                    let from = metrics.byte_x(text_ref, from_byte - start);
+                    let to = metrics.byte_x(text_ref, to_byte - start);
+                    marked_span = Some((left + from, left + to));
+                }
+            }
+            let mut spans: Vec<(f32, f32, bool)> = Vec::new();
+            for (range_start, range_end, is_final) in placeholders_byte.iter() {
+                if *range_start <= end && *range_end >= start {
+                    let from = metrics.byte_x(text_ref, (*range_start).max(start) - start);
+                    let to = metrics.byte_x(text_ref, (*range_end).min(end) - start);
+                    let span_width = (to - from).max(if *is_final { 0.0 } else { 2.0 });
+                    spans.push((left + from, left + from + span_width, *is_final));
+                }
+            }
+            visible.push(InputRowLayout {
+                row,
+                text: entry.text.clone(),
+                byte_start: start,
+                char_start: entry.char_start,
+                x: left,
+                y: row_top,
+                width: metrics.text_width(text_ref),
+                height: pitch,
+                selection: selection_span,
+                marked: marked_span,
+                placeholders: spans,
+            });
+        }
+
+        let caret_on = look.focused && input_caret_on(self.id, now.saturating_duration_since(self.caret_moved), carets_hidden, cursor_blinking_solid);
+        let selection_empty = selection_start == selection_end;
+        let mut caret_rect: Option<CaretRect> = None;
+        if caret_on && selection_empty {
+            let caret_top = top + caret_row as f32 * pitch;
+            // A Monaco cursor is `lineHeight` tall; these inputs' elements are one editor line.
+            let full_height_caret = self.id == InputId::SettingsSearch || self.id == InputId::DebugConsole;
+            let (caret_y, caret_height) = if full_height_caret && !multiline { (bounds.y, bounds.height) } else { (caret_top, pitch) };
+            caret_rect = Some(CaretRect { x: left + caret_x, y: caret_y, width: 1.0, height: caret_height });
+        }
+        let placeholder_layout = match placeholder {
+            Some(text) => {
+                let shown = ellipsize_to_width(&text, bounds.width, &metrics);
+                let (placeholder_y, placeholder_height) = if top_aligned { (bounds.y + 2.0, metrics.multiline_line_height) } else { (origin_y, metrics.line_height) };
+                Some(PlaceholderLayout { text: shown, x: bounds.x, y: placeholder_y, height: placeholder_height })
+            }
+            None => None,
+        };
+
+        self.text.left = bounds.x;
+        self.text.top = top;
+        self.text.line_height = pitch;
+        self.text.scroll = scroll;
+        self.text.scroll_y = scroll_y;
+        self.text.max_scroll_y = max_scroll_y;
+        InputPaint {
+            rows: visible,
+            caret: caret_rect,
+            placeholder: placeholder_layout,
+            caret_row,
+            caret_x,
+            caret_byte,
+            caret_on,
+            multiline,
+            rewrapped,
+            content_width,
+            scroll,
+            scroll_y,
+            max_scroll_y,
+            line_height: pitch,
+            top,
+            left,
+            selection: (selection_start, selection_end),
+            display,
+        }
+    }
+
+    /// The SCM input's wheel scrolling: the caller converts pixel deltas to lines (`/40`) and passes them here.
+    /// Returns whether the scroll offset changed; a change marks the caret unrevealed until an edit.
+    pub fn wheel(&mut self, delta_x_lines: f32, delta_y_lines: f32, alt: bool) -> bool {
+        if self.text.max_scroll_y <= 0.0 {
+            return false;
+        }
+        let (_, delta_top) = crate::list_tree::wheel_scroll_delta(delta_x_lines, delta_y_lines, alt, 1.0, 5.0);
+        let next = (self.text.scroll_y + delta_top).clamp(0.0, self.text.max_scroll_y);
+        if next != self.text.scroll_y {
+            self.text.scroll_y = next;
+            self.text.wheel_scrolled = true;
+            true
+        } else {
+            false
+        }
+    }
+
+    /// The rows of an input and the one its caret shows in, as last drawn, and the window point of that row's start.
+    pub fn drawn_rows(&self) -> (Vec<String>, usize, (f32, f32)) {
+        let rows: Vec<String> = self.text.rows.iter().map(|entry| entry.text.clone()).collect();
+        let row = self.text.row_of(self.input.selection.1, self.row_end).unwrap_or(0);
+        let y = self.text.top + (row as f32 + 0.5) * self.text.line_height;
+        (rows, row, (self.text.left, y))
+    }
+
+    pub fn shape_count(&self) -> usize {
+        self.text.shape_count
+    }
+
+    pub fn wrap_shape_count(&self) -> usize {
+        self.text.wrap_shape_count
+    }
+}

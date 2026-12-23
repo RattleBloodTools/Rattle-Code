@@ -1,0 +1,1171 @@
+//! Checks for the portable Explorer file actions. Every test uses its own temp folder and removes it again.
+
+use super::*;
+use crate::file_actions::IncrementalNaming::{Simple, Smart};
+
+fn temp_dir(name: &str) -> PathBuf {
+    let dir = std::env::temp_dir().join(format!("rattle-explorer-actions-{name}-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    dir
+}
+
+fn write(path: &Path, contents: &str) {
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent).unwrap();
+    }
+    std::fs::write(path, contents).unwrap();
+}
+
+fn read(path: &Path) -> String {
+    std::fs::read_to_string(path).unwrap()
+}
+
+fn listing(path: &Path) -> Vec<String> {
+    child_names(path)
+}
+
+fn cleanup(dir: &Path) {
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+fn local_folder(path: &Path) -> PathBuf {
+    local_folder_for(path)
+}
+
+fn local_exists(path: &Path) -> bool {
+    path.exists()
+}
+
+fn errors_keep_their_kind_message_and_retry_hint() {
+    let exists = ExplorerError::from_file_error(
+        file_service::provider_error(file_service::FILE_EXISTS, "target exists"),
+        Some(PathBuf::from("/tmp/x")),
+    );
+    assert_eq!(exists.kind, ExplorerErrorKind::AlreadyExists);
+    assert_eq!(exists.message, "target exists");
+    assert_eq!(exists.path, Some(PathBuf::from("/tmp/x")));
+    assert!(!exists.retryable());
+    assert_eq!(format!("{exists}"), "target exists");
+    assert_eq!(exists.kind.id(), "already-exists");
+
+    let missing = ExplorerError::from_file_error(
+        FileError { name: "Error".into(), message: "gone".into(), operation: Some(Operation::FileNotFound) },
+        None,
+    );
+    assert_eq!(missing.kind, ExplorerErrorKind::NotFound);
+    let denied = ExplorerError::from_file_error(
+        FileError { name: "Error".into(), message: "no".into(), operation: Some(Operation::PermissionDenied) },
+        None,
+    );
+    assert_eq!(denied.kind, ExplorerErrorKind::PermissionDenied);
+    assert!(denied.retryable());
+    assert_eq!(denied.kind.id(), "permission-denied");
+    let other = ExplorerError::new(ExplorerErrorKind::Other, "boom", None);
+    assert!(other.retryable());
+    assert_eq!(ExplorerErrorKind::InvalidName.id(), "invalid-name");
+    assert_eq!(ExplorerErrorKind::TrashUnavailable.id(), "trash-unavailable");
+
+    let dir = temp_dir("errors");
+    let absent = dir.join("absent.txt");
+    let io = std::fs::metadata(&absent).unwrap_err();
+    let from_io = ExplorerError::from_io(io, &absent, "stat");
+    assert_eq!(from_io.kind, ExplorerErrorKind::NotFound);
+    assert!(from_io.message.contains("Unable to stat"));
+    assert_eq!(from_io.path, Some(absent.clone()));
+
+    let trash = ExplorerError::trash_unavailable();
+    assert_eq!(trash.kind, ExplorerErrorKind::TrashUnavailable);
+    assert_eq!(trash.message, "Failed to delete using the Trash. Do you want to permanently delete instead?");
+    let ancestor = ExplorerError::source_is_ancestor(&dir);
+    assert_eq!(ancestor.kind, ExplorerErrorKind::SourceIsAncestor);
+    assert_eq!(ancestor.message, "File to paste is an ancestor of the destination folder");
+    cleanup(&dir);
+}
+
+fn paths_distinct_parents_and_name_validation() {
+    let root = PathBuf::from("/workspace");
+    let distinct = distinct_parents(&[
+        root.join("a"),
+        root.join("a/b"),
+        root.join("c"),
+        root.join("a"),
+        root.join("c/d.txt"),
+    ]);
+    assert_eq!(distinct, vec![root.join("a"), root.join("c")]);
+    assert_eq!(distinct_parents(&[root.join("x/y"), root.join("x")]), vec![root.join("x")]);
+    assert_eq!(distinct_parents(&[]), Vec::<PathBuf>::new());
+    assert_eq!(file_name(Path::new("/r/a.txt")), "a.txt");
+    assert_eq!(file_name(Path::new("/")), "");
+    let resource = resource(Path::new("/r/a.txt"));
+    assert_eq!(resource.path, "/r/a.txt");
+    assert_eq!(path_of_resource(&resource), PathBuf::from("/r/a.txt"));
+    assert_eq!(root_of(Path::new("/workspace"), &[root.clone()]), true);
+    assert_eq!(root_of(Path::new("/workspace/a"), &[root.clone()]), false);
+
+    let dir = temp_dir("names");
+    write(&dir.join("z.txt"), "z");
+    write(&dir.join("a.txt"), "a");
+    std::fs::create_dir_all(dir.join("m")).unwrap();
+    assert_eq!(listing(&dir), vec!["a.txt".to_string(), "m".to_string(), "z.txt".to_string()]);
+
+    let empty = validate_item_name(&dir, None, "").unwrap();
+    assert_eq!(empty.1, Severity::Error);
+    assert!(empty.0.contains("A file or folder name must be provided."));
+    let slash = validate_item_name(&dir, None, "/abs").unwrap();
+    assert!(slash.0.contains("cannot start with a slash"));
+    let duplicate = validate_item_name(&dir, None, "A.TXT").unwrap();
+    assert_eq!(duplicate.1, Severity::Error);
+    assert!(duplicate.0.contains("already exists"));
+    assert!(validate_item_name(&dir, Some("a.txt"), "A.TXT").is_none());
+    let warning = validate_item_name(&dir, None, " spaced ").unwrap();
+    assert_eq!(warning.1, Severity::Warning);
+    assert!(warning.0.contains("Leading or trailing whitespace"));
+    assert!(validate_item_name(&dir, None, "fresh.txt").is_none());
+    assert!(validate_item_name(&dir, None, "nested/name").is_none());
+    let long = "x".repeat(256);
+    let too_long = validate_item_name(&dir, None, &long).unwrap();
+    assert_eq!(too_long.1, Severity::Error);
+    cleanup(&dir);
+}
+
+fn settings_paste_targets_and_tree_indent() {
+    let dir = temp_dir("settings");
+    write(&dir.join("file.txt"), "x");
+    std::fs::create_dir_all(dir.join("sub")).unwrap();
+    assert_eq!(local_folder(&dir.join("sub")), dir.join("sub"));
+    assert_eq!(local_folder(&dir.join("file.txt")), dir);
+    assert_eq!(incremental_naming(None), Some(Simple));
+    assert_eq!(incremental_naming(Some("smart")), Some(Smart));
+    assert_eq!(incremental_naming(Some("disabled")), None);
+    assert_eq!(incremental_naming(Some("something else")), Some(Simple));
+
+    let folder = PathBuf::from("/paste");
+    let present = vec![folder.join("a.txt"), folder.join("a copy.txt")];
+    let target = valid_paste_target(&folder, "a.txt", false, Simple, |path: &Path| present.contains(&path.to_path_buf()));
+    assert_eq!(file_name(&target), "a copy 2.txt");
+    let folders = vec![folder.join("sub")];
+    assert_eq!(
+        file_name(&valid_paste_target(&folder, "sub", true, Simple, |path: &Path| folders.contains(&path.to_path_buf()))),
+        "sub copy"
+    );
+    let smart = vec![folder.join("a.txt"), folder.join("a.1.txt")];
+    assert_eq!(
+        file_name(&valid_paste_target(&folder, "a.txt", false, Smart, |path: &Path| smart.contains(&path.to_path_buf()))),
+        "a.2.txt"
+    );
+    assert_eq!(file_name(&valid_paste_target(&folder, "fresh.txt", false, Simple, |_: &Path| false)), "fresh.txt");
+
+    assert_eq!(tree_indent(&Value::Null), 8.);
+    assert_eq!(tree_indent(&Value::from(12)), 12.);
+    assert_eq!(tree_indent(&Value::from(-3)), 0.);
+    assert_eq!(tree_indent(&Value::from(100)), 40.);
+    assert_eq!(tree_indent(&Value::String("12".to_string())), 8.);
+    cleanup(&dir);
+}
+
+fn click_modifiers_follow_the_platform_and_the_settings() {
+    assert_eq!(host_is_macos(), std::env::consts::OS == "macos");
+    let ctrl = Modifiers::control();
+    let cmd = Modifiers::command();
+    let alt = Modifiers::alt();
+    assert!(list_multi_select(ctrl, false));
+    assert!(!list_multi_select(ctrl, true));
+    assert!(list_multi_select(cmd, true));
+    assert!(!list_multi_select(cmd, false));
+    assert_eq!(list_multi_select_key(false), ctrl);
+    assert_eq!(list_multi_select_key(true), cmd);
+    assert!(!list_multi_select(Modifiers::none(), false));
+    assert!(!list_multi_select(Modifiers::shift(), true));
+
+    let default = ListClickMode::from_settings(None, None, None);
+    assert!(!default.alt_multi_select);
+    assert!(default.opens(1));
+    assert!(default.expands(1));
+    assert_eq!(default.click(ctrl, false), ClickSelection { toggle: true, range: false });
+    assert_eq!(default.click(Modifiers::shift(), false), ClickSelection { toggle: false, range: true });
+    assert_eq!(default.click(Modifiers::none(), true), ClickSelection { toggle: false, range: false });
+
+    let alt_mode = ListClickMode::from_settings(Some("alt"), Some("doubleClick"), Some("doubleClick"));
+    assert!(alt_mode.alt_multi_select);
+    assert!(alt_mode.multi_select(alt, false));
+    assert!(alt_mode.multi_select(alt, true));
+    assert!(!alt_mode.multi_select(ctrl, false));
+    let ctrl_alt = Modifiers { control: true, shift: false, alt: true, platform: false };
+    assert_eq!(alt_mode.click(ctrl_alt, false), ClickSelection { toggle: true, range: false });
+    assert_eq!(alt_mode.click(Modifiers { control: true, shift: true, alt: true, platform: false }, false), ClickSelection { toggle: true, range: true });
+    assert!(!alt_mode.opens(1));
+    assert!(alt_mode.opens(2));
+    assert!(!alt_mode.expands(1));
+    assert!(alt_mode.expands(2));
+}
+
+fn drag_selection_and_destination_validation() {
+    let dir = temp_dir("drag");
+    let root = dir.join("root");
+    let other = dir.join("other");
+    std::fs::create_dir_all(root.join("sub/deep")).unwrap();
+    std::fs::create_dir_all(&other).unwrap();
+    let a = root.join("a.txt");
+    let sub = root.join("sub");
+    let deep = sub.join("deep");
+    write(&a, "a");
+    write(&sub.join("b.txt"), "b");
+    write(&deep.join("c.txt"), "c");
+    let roots = vec![root.clone(), other.clone()];
+
+    assert_eq!(dragged_items(&a, &[a.clone(), sub.clone()], &[a.clone(), sub.clone()], &roots, false, true), Some(vec![a.clone(), sub.clone()]));
+    assert_eq!(dragged_items(&a, &[sub.clone()], &[sub.clone()], &roots, false, true), Some(vec![a.clone()]));
+    assert_eq!(dragged_items(&a, &[a.clone()], &[a.clone()], &roots, false, false), None);
+    assert_eq!(dragged_items(&root, &[], &[], &roots, false, true), None);
+    assert_eq!(dragged_items(&root, &[], &[], &roots, true, true), Some(vec![root.clone()]));
+
+    let over_sub = drag_over(Some(&sub), false, &[a.clone()], &roots, |path: &Path| local_folder_for(path), false);
+    assert_eq!(over_sub.drop_target, Some(sub.clone()));
+    assert_eq!(over_sub.root_drop, Some(RootDrop { target: None, after: false }));
+    assert!(!over_sub.copy);
+    let over_file = drag_over(Some(&sub.join("b.txt")), false, &[a.clone()], &roots, |path: &Path| local_folder_for(path), false);
+    assert_eq!(over_file.drop_target, Some(sub.clone()));
+    // A move into the folder the items already live in is not offered.
+    let same_folder = drag_over(Some(&root), false, &[a.clone()], &roots, |path: &Path| local_folder_for(path), false);
+    assert_eq!(same_folder.drop_target, None);
+    assert_eq!(same_folder.root_drop, None);
+    let below_rows = drag_over(None, true, &[a.clone()], &roots, |path: &Path| local_folder_for(path), false);
+    assert_eq!(below_rows.drop_target, None);
+    assert_eq!(below_rows.root_drop, None);
+    // Alt copies into the same folder.
+    let copy_same = drag_over(Some(&root), false, &[a.clone()], &roots, |path: &Path| local_folder_for(path), true);
+    assert_eq!(copy_same.drop_target, Some(root.clone()));
+    assert_eq!(copy_same.root_drop, Some(RootDrop { target: Some(root.clone()), after: false }));
+    assert!(copy_same.copy);
+    // A folder onto itself or into its own child is rejected.
+    let onto_itself = drag_over(Some(&sub), false, &[sub.clone()], &roots, |path: &Path| local_folder_for(path), false);
+    assert_eq!(onto_itself.drop_target, None);
+    assert_eq!(onto_itself.root_drop, None);
+    let into_child = drag_over(Some(&deep), false, &[sub.clone()], &roots, |path: &Path| local_folder_for(path), false);
+    assert_eq!(into_child.drop_target, None);
+    assert_eq!(into_child.root_drop, None);
+    let into_child_file = drag_over(Some(&deep.join("c.txt")), false, &[sub.clone()], &roots, |path: &Path| local_folder_for(path), false);
+    assert_eq!(into_child_file.drop_target, None);
+    // Empty area drops into the last root.
+    let empty_area = drag_over(None, true, &[sub.join("b.txt")], &roots, |path: &Path| local_folder_for(path), false);
+    assert_eq!(empty_area.drop_target, Some(other.clone()));
+    assert_eq!(empty_area.root_drop, Some(RootDrop { target: None, after: true }));
+
+    // Roots alone reorder: before/after a root, or to the end; a non-root is no root target.
+    let roots_to_end = drag_over(None, true, &[root.clone()], &roots, |path: &Path| local_folder_for(path), false);
+    assert_eq!(roots_to_end.drop_target, None);
+    assert_eq!(roots_to_end.root_drop, Some(RootDrop { target: None, after: true }));
+    let roots_after = drag_over(Some(&other), true, &[root.clone()], &roots, |path: &Path| local_folder_for(path), false);
+    assert_eq!(roots_after.root_drop, Some(RootDrop { target: Some(other.clone()), after: true }));
+    assert_eq!(roots_after.drop_target, None);
+    let roots_on_file = drag_over(Some(&a), false, &[root.clone()], &roots, |path: &Path| local_folder_for(path), false);
+    assert_eq!(roots_on_file.root_drop, None);
+
+    assert_eq!(external_drag_over(Some(&sub.join("b.txt")), true, &roots, |path: &Path| local_folder_for(path)), Some(sub.clone()));
+    assert_eq!(external_drag_over(None, true, &roots, |path: &Path| local_folder_for(path)), Some(other.clone()));
+    assert_eq!(external_drag_over(Some(&sub), false, &roots, |path: &Path| local_folder_for(path)), None);
+    assert_eq!(last_root(&roots), Some(other.clone()));
+    assert_eq!(last_root(&[]), None);
+
+    // A dragged root hides its own children (they travel with it).
+    let nested = partition_drop(&[root.clone(), sub.clone(), a.clone()], &roots);
+    assert_eq!(nested.roots, vec![root.clone()]);
+    assert!(nested.sources.is_empty());
+    let partition = partition_drop(&[sub.clone(), a.clone(), other.clone(), sub.clone()], &roots);
+    assert_eq!(partition.roots, vec![other.clone()]);
+    assert_eq!(partition.sources, vec![sub.clone(), a.clone()]);
+    cleanup(&dir);
+}
+
+fn roots_reorder_before_after_and_to_the_end() {
+    let folders = vec![
+        (PathBuf::from("/w/A"), "Alpha".to_string()),
+        (PathBuf::from("/w/B"), "Beta".to_string()),
+        (PathBuf::from("/w/C"), "Gamma".to_string()),
+        (PathBuf::from("/w/D"), "Delta".to_string()),
+    ];
+    let moved_a_after_c = reorder_roots(&folders, &[PathBuf::from("/w/A")], &RootDrop { target: Some(PathBuf::from("/w/C")), after: true });
+    assert_eq!(
+        moved_a_after_c.iter().map(|(path, _)| path.clone()).collect::<Vec<_>>(),
+        vec![PathBuf::from("/w/B"), PathBuf::from("/w/C"), PathBuf::from("/w/A"), PathBuf::from("/w/D")]
+    );
+    assert_eq!(moved_a_after_c[2].1, "Alpha");
+    let moved_c_before_a = reorder_roots(&folders, &[PathBuf::from("/w/C")], &RootDrop { target: Some(PathBuf::from("/w/A")), after: false });
+    assert_eq!(
+        moved_c_before_a.iter().map(|(path, _)| path.clone()).collect::<Vec<_>>(),
+        vec![PathBuf::from("/w/C"), PathBuf::from("/w/A"), PathBuf::from("/w/B"), PathBuf::from("/w/D")]
+    );
+    let moved_b_to_end = reorder_roots(&folders, &[PathBuf::from("/w/B")], &RootDrop { target: None, after: false });
+    assert_eq!(
+        moved_b_to_end.iter().map(|(path, _)| path.clone()).collect::<Vec<_>>(),
+        vec![PathBuf::from("/w/A"), PathBuf::from("/w/C"), PathBuf::from("/w/D"), PathBuf::from("/w/B")]
+    );
+    let moved_d_before_c = reorder_roots(&folders, &[PathBuf::from("/w/D")], &RootDrop { target: Some(PathBuf::from("/w/C")), after: false });
+    assert_eq!(
+        moved_d_before_c.iter().map(|(path, _)| path.clone()).collect::<Vec<_>>(),
+        vec![PathBuf::from("/w/A"), PathBuf::from("/w/B"), PathBuf::from("/w/D"), PathBuf::from("/w/C")]
+    );
+    let moved_none = reorder_roots(&folders, &[], &RootDrop { target: Some(PathBuf::from("/w/B")), after: true });
+    assert_eq!(moved_none.len(), 4);
+    assert_eq!(moved_none[0].0, PathBuf::from("/w/A"));
+    let unchanged = reorder_roots(&folders, &[PathBuf::from("/w/B")], &RootDrop { target: Some(PathBuf::from("/w/A")), after: true });
+    assert_eq!(unchanged.iter().map(|(path, _)| path.clone()).collect::<Vec<_>>(), folders.iter().map(|(path, _)| path.clone()).collect::<Vec<_>>());
+}
+
+fn merge_folders_moves_into_the_existing_folder_and_undoes() {
+    let dir = temp_dir("merge");
+    for folder in ["src/f/deep", "dst/f/deep", "elsewhere"] {
+        std::fs::create_dir_all(dir.join(folder)).unwrap();
+    }
+    write(&dir.join("src/f/x.txt"), "new");
+    write(&dir.join("src/f/deep/y.txt"), "y");
+    write(&dir.join("dst/f/x.txt"), "old");
+    write(&dir.join("dst/f/deep/z.txt"), "z");
+    std::os::unix::fs::symlink(dir.join("elsewhere"), dir.join("src/f/link")).unwrap();
+
+    assert!(can_merge_folders(&dir.join("src/f"), &dir.join("dst/f")));
+    assert!(!can_merge_folders(&dir.join("src/f/x.txt"), &dir.join("dst/f/x.txt")));
+    assert!(!is_mergeable_folder(&dir.join("src/f/link")));
+    assert!(is_mergeable_folder(&dir.join("src/f")));
+    assert!(!is_mergeable_folder(&dir.join("missing")));
+
+    let edits = merge_file_edits(&[dir.join("src/f")], &dir.join("dst"), false);
+    let mut applied = apply_edits(edits, "Move f").unwrap();
+    assert!(!dir.join("src/f").exists(), "the emptied source folders are deleted");
+    assert_eq!(read(&dir.join("dst/f/x.txt")), "new");
+    assert_eq!(listing(&dir.join("dst/f/deep")), vec!["y.txt".to_string(), "z.txt".to_string()]);
+    assert!(std::fs::symlink_metadata(dir.join("dst/f/link")).unwrap().file_type().is_symlink());
+
+    applied.undo().unwrap();
+    // The overwrite rename deleted the old dst/f/x.txt; undo moves the merged file back but cannot restore that
+    // replaced target (the file service keeps no copy of a rename destination).
+    assert!(!dir.join("dst/f/x.txt").exists());
+    assert_eq!(read(&dir.join("src/f/x.txt")), "new");
+    assert_eq!(read(&dir.join("src/f/deep/y.txt")), "y");
+    assert_eq!(read(&dir.join("dst/f/deep/z.txt")), "z");
+    assert!(!dir.join("dst/f/deep/y.txt").exists());
+    assert!(std::fs::symlink_metadata(dir.join("src/f/link")).unwrap().file_type().is_symlink());
+    cleanup(&dir);
+}
+
+fn merge_folders_copies_and_replaces_files_without_moving_sources() {
+    let dir = temp_dir("merge-copy");
+    write(&dir.join("src/f/x.txt"), "new");
+    write(&dir.join("src/f/deep/y.txt"), "y");
+    write(&dir.join("dst/f/x.txt"), "old");
+    write(&dir.join("dst/f/deep/z.txt"), "z");
+    let edits = merge_file_edits(&[dir.join("src/f")], &dir.join("dst"), true);
+    assert!(edits.iter().all(|edit| matches!(edit, FileEdit::Copy { .. })));
+    apply_edits(edits, "Copy f").unwrap();
+    assert_eq!(read(&dir.join("dst/f/x.txt")), "new");
+    assert_eq!(listing(&dir.join("dst/f/deep")), vec!["y.txt".to_string(), "z.txt".to_string()]);
+    assert_eq!(read(&dir.join("src/f/x.txt")), "new", "a copy keeps its source");
+    assert_eq!(read(&dir.join("src/f/deep/y.txt")), "y");
+    cleanup(&dir);
+}
+
+fn creating_files_and_folders() {
+    let dir = temp_dir("create");
+    let applied = create_item(&dir, "new.txt", false).unwrap();
+    let file = dir.join("new.txt");
+    assert_eq!(applied.label, "Create new.txt");
+    assert_eq!(applied.targets, vec![file.clone()]);
+    assert!(file.is_file());
+    assert_eq!(read(&file), "");
+    assert_eq!(applied.open, vec![file.clone()]);
+    assert_eq!(applied.select, None);
+    let outcome = applied.outcome();
+    assert_eq!(outcome.kind, OutcomeKind::Done);
+    assert_eq!(outcome.label, "Create new.txt");
+    assert_eq!(outcome.open, vec![file.clone()]);
+    assert!(outcome.undoable);
+    assert_eq!(outcome.errors.len(), 0);
+
+    let folder = dir.join("nested/deep");
+    let made = create_item(&dir, "nested/deep/", true).unwrap();
+    assert!(folder.is_dir());
+    assert_eq!(made.select, Some(folder.clone()));
+    assert_eq!(made.label, "Create nested/deep/");
+    assert_eq!(made.targets, vec![folder.clone()]);
+
+    let duplicate = create_item(&dir, "new.txt", false).err().unwrap();
+    assert_eq!(duplicate.kind, ExplorerErrorKind::AlreadyExists);
+    assert!(duplicate.message.contains("already exists"));
+    let bad = plan_new_item(&dir, "", false).err().unwrap();
+    assert_eq!(bad.kind, ExplorerErrorKind::InvalidName);
+    assert!(bad.message.contains("must be provided"));
+    let slash = plan_new_item(&dir, "/abs.txt", false).err().unwrap();
+    assert_eq!(slash.kind, ExplorerErrorKind::InvalidName);
+    let long = "x".repeat(260);
+    let too_long = plan_new_item(&dir, &long, false).err().unwrap();
+    assert_eq!(too_long.kind, ExplorerErrorKind::InvalidName);
+    let warning = plan_new_item(&dir, " padded.txt ", false).unwrap();
+    assert_eq!(warning.warning.as_deref(), Some("Leading or trailing whitespace detected in file or folder name."));
+    assert_eq!(warning.name, " padded.txt ");
+    assert!(!warning.target.exists());
+    match warning.edit() {
+        FileEdit::Create { options, contents, .. } => {
+            assert_eq!(options.folder, Some(false));
+            assert_eq!(options.overwrite, None);
+            assert_eq!(contents, None);
+        }
+        _ => panic!("a create edit"),
+    }
+
+    let made_folder = create_item(&dir, "plainfolder", true).unwrap();
+    assert!(dir.join("plainfolder").is_dir());
+    assert_eq!(made_folder.select, Some(dir.join("plainfolder")));
+    let duplicate_folder = plan_new_item(&dir, "plainfolder", true).err().unwrap();
+    assert_eq!(duplicate_folder.kind, ExplorerErrorKind::AlreadyExists);
+    cleanup(&dir);
+}
+
+fn renaming_validates_and_applies() {
+    let dir = temp_dir("rename");
+    write(&dir.join("a.txt"), "content");
+    write(&dir.join("b.txt"), "other");
+    std::fs::create_dir_all(dir.join("folder")).unwrap();
+
+    let applied = rename_item(&dir.join("a.txt"), "renamed.md").unwrap();
+    assert_eq!(applied.label, "Rename a.txt to renamed.md");
+    assert_eq!(applied.select, Some(dir.join("renamed.md")));
+    assert!(!dir.join("a.txt").exists());
+    assert_eq!(read(&dir.join("renamed.md")), "content");
+    let outcome = applied.outcome();
+    assert_eq!(outcome.kind, OutcomeKind::Done);
+    assert_eq!(outcome.select, Some(dir.join("renamed.md")));
+
+    let same = rename_item(&dir.join("renamed.md"), "renamed.md").unwrap();
+    assert!(same.is_empty());
+    assert_eq!(same.outcome().kind, OutcomeKind::Ignored);
+    let conflict = rename_item(&dir.join("renamed.md"), "b.txt").err().unwrap();
+    assert_eq!(conflict.kind, ExplorerErrorKind::AlreadyExists);
+    assert!(dir.join("renamed.md").exists());
+    let invalid = rename_item(&dir.join("renamed.md"), "").err().unwrap();
+    assert_eq!(invalid.kind, ExplorerErrorKind::InvalidName);
+    let warning = plan_rename(&dir.join("renamed.md"), "with space.txt ").unwrap();
+    assert!(warning.warning.is_some());
+    assert_eq!(warning.target, dir.join("with space.txt "));
+    assert!(!warning.is_unchanged());
+    assert!(warning.edits.len() == 1);
+    let folder = rename_item(&dir.join("folder"), "moved").unwrap();
+    assert!(dir.join("moved").is_dir());
+    assert_eq!(folder.select, Some(dir.join("moved")));
+    let case_only = rename_item(&dir.join("b.txt"), "B.TXT").unwrap();
+    assert_eq!(case_only.label, "Rename b.txt to B.TXT");
+    assert_eq!(read(&dir.join("B.TXT")), "other");
+    assert!(!dir.join("b.txt").exists());
+    cleanup(&dir);
+}
+
+fn undo_and_redo_a_rename_and_a_delete() {
+    let dir = temp_dir("undo");
+    write(&dir.join("a.txt"), "alpha");
+    let mut renamed = rename_item(&dir.join("a.txt"), "b.txt").unwrap();
+    assert_eq!(moved_items(&renamed.undo), vec![(dir.join("a.txt"), dir.join("b.txt"))]);
+    renamed.undo().unwrap();
+    assert_eq!(read(&dir.join("a.txt")), "alpha");
+    assert!(!dir.join("b.txt").exists());
+    renamed.redo().unwrap();
+    assert!(!dir.join("a.txt").exists());
+    assert_eq!(read(&dir.join("b.txt")), "alpha");
+
+    let mut deleted = delete_items(&[dir.join("b.txt")], false).unwrap();
+    assert_eq!(deleted.label, "Delete b.txt");
+    assert!(!dir.join("b.txt").exists());
+    deleted.undo().unwrap();
+    assert_eq!(read(&dir.join("b.txt")), "alpha");
+    deleted.redo().unwrap();
+    assert!(!dir.join("b.txt").exists());
+
+    write(&dir.join("folder/child.txt"), "child");
+    let mut removed = delete_items(&[dir.join("folder")], false).unwrap();
+    assert_eq!(removed.label, "Delete folder");
+    assert!(!dir.join("folder").exists());
+    removed.undo().unwrap();
+    assert!(dir.join("folder").is_dir());
+    assert!(!dir.join("folder/child.txt").exists(), "the file service's folder undo recreates the folder itself");
+    cleanup(&dir);
+}
+
+fn delete_plans_use_distinct_items_and_refuse_trash() {
+    let dir = temp_dir("delete");
+    let file = dir.join("a.txt");
+    write(&file, "a");
+    write(&dir.join("folder/child.txt"), "child");
+    write(&dir.join("folder/deep/grand.txt"), "grand");
+    let plan = plan_delete(&[dir.join("folder"), dir.join("folder/child.txt"), file.clone(), file.clone()], false).unwrap();
+    assert_eq!(plan.items, vec![dir.join("folder"), file.clone()]);
+    assert_eq!(plan.label, "Delete 2 files");
+    assert_eq!(plan.edits.len(), 2);
+    match &plan.edits[0] {
+        FileEdit::Delete { old, options, undoes_create } => {
+            assert_eq!(path_of_resource(old), dir.join("folder"));
+            assert_eq!(options.recursive, Some(true));
+            assert_eq!(options.folder, Some(true));
+            assert_eq!(options.max_size, Some(MAX_UNDO_FILE_SIZE));
+            assert_eq!(options.skip_trash_bin, Some(true));
+            assert_eq!(options.ignore_if_not_exists, Some(false));
+            assert!(!*undoes_create);
+        }
+        _ => panic!("a delete edit"),
+    }
+    match &plan.edits[1] {
+        FileEdit::Delete { options, .. } => assert_eq!(options.folder, Some(false)),
+        _ => panic!("a file delete edit"),
+    }
+    let mut applied = plan.apply().unwrap();
+    assert!(!dir.join("folder").exists());
+    assert!(!file.exists());
+    assert_eq!(applied.targets.len(), 2);
+    applied.undo().unwrap();
+    assert_eq!(read(&file), "a");
+    assert!(dir.join("folder").is_dir());
+    assert!(!dir.join("folder/child.txt").exists());
+
+    let empty = plan_delete(&[], false).unwrap();
+    assert!(empty.is_empty());
+    assert_eq!(empty.label, "");
+    assert_eq!(empty.apply().unwrap().outcome().kind, OutcomeKind::Ignored);
+    let trash = plan_delete(&[file.clone()], true).err().unwrap();
+    assert_eq!(trash.kind, ExplorerErrorKind::TrashUnavailable);
+    assert!(file.exists());
+    let trash_delete = delete_items(&[file.clone()], true).err().unwrap();
+    assert_eq!(trash_delete.kind, ExplorerErrorKind::TrashUnavailable);
+    assert!(file.exists());
+    cleanup(&dir);
+}
+
+fn paste_copies_increments_and_moves_with_undo() {
+    let dir = temp_dir("paste");
+    let src = dir.join("src");
+    let dst = dir.join("dst");
+    let moved = dir.join("moved");
+    std::fs::create_dir_all(&src).unwrap();
+    std::fs::create_dir_all(&dst).unwrap();
+    std::fs::create_dir_all(&moved).unwrap();
+    let file = src.join("a.txt");
+    write(&file, "A");
+
+    let plan = plan_paste(&[file.clone()], Some(&dst), false, Some(Simple), ConflictChoice::Cancel, local_folder, local_exists).unwrap();
+    assert_eq!(plan.mode, TransferMode::Copy);
+    assert_eq!(plan.label, "Paste a.txt");
+    assert_eq!(plan.targets, vec![dst.join("a.txt")]);
+    assert_eq!(plan.open, vec![dst.join("a.txt")]);
+    assert_eq!(plan.edits.len(), 1);
+    match &plan.edits[0] {
+        FileEdit::Copy { old, new, options } => {
+            assert_eq!(old.path, file.to_string_lossy());
+            assert_eq!(new.path, dst.join("a.txt").to_string_lossy());
+            assert_eq!(options.overwrite, Some(false));
+            assert_eq!(options.copy, Some(true));
+        }
+        _ => panic!("a copy edit"),
+    }
+    let mut copied = plan.apply().unwrap();
+    assert_eq!(read(&dst.join("a.txt")), "A");
+    assert_eq!(read(&file), "A");
+    assert_eq!(copied.open, vec![dst.join("a.txt")]);
+    let finished = copied.outcome();
+    assert_eq!(finished.kind, OutcomeKind::Done);
+    assert_eq!(finished.label, "Paste a.txt");
+    copied.undo().unwrap();
+    assert!(!dst.join("a.txt").exists());
+    assert!(file.exists());
+    copied.redo().unwrap();
+    assert_eq!(read(&dst.join("a.txt")), "A");
+
+    let second = plan_paste(&[file.clone()], Some(&dst), false, Some(Simple), ConflictChoice::Cancel, local_folder, local_exists).unwrap();
+    assert_eq!(second.targets, vec![dst.join("a copy.txt")]);
+    assert_eq!(second.label, "Paste a copy.txt");
+    second.apply().unwrap();
+    assert_eq!(read(&dst.join("a copy.txt")), "A");
+
+    let conflict = plan_paste(&[file.clone()], Some(&dst), true, Some(Simple), ConflictChoice::Cancel, local_folder, local_exists).err().unwrap();
+    assert_eq!(conflict.kind, ExplorerErrorKind::MoveConflict);
+    assert!(conflict.message.contains("already exists at destination"));
+
+    let cut_plan = plan_paste(&[file.clone()], Some(&moved), true, Some(Simple), ConflictChoice::Cancel, local_folder, local_exists).unwrap();
+    assert_eq!(cut_plan.mode, TransferMode::Move);
+    assert_eq!(cut_plan.label, "Move a.txt");
+    assert_eq!(cut_plan.targets, vec![moved.join("a.txt")]);
+    assert_eq!(cut_plan.open, vec![moved.join("a.txt")]);
+    match &cut_plan.edits[0] {
+        FileEdit::Rename { options, .. } => {
+            assert_eq!(options.overwrite, Some(false));
+            assert_eq!(options.copy, None);
+        }
+        _ => panic!("a rename edit"),
+    }
+    let mut cut = cut_plan.apply().unwrap();
+    assert!(!file.exists());
+    assert_eq!(read(&moved.join("a.txt")), "A");
+    cut.undo().unwrap();
+    assert!(file.exists());
+    assert!(!moved.join("a.txt").exists());
+    cleanup(&dir);
+}
+
+fn paste_naming_disabled_prompts_for_the_existing_target() {
+    let dir = temp_dir("paste-conflict");
+    let src = dir.join("src");
+    let dst = dir.join("dst");
+    std::fs::create_dir_all(&src).unwrap();
+    std::fs::create_dir_all(&dst).unwrap();
+    let file = src.join("a.txt");
+    write(&file, "new");
+    write(&dst.join("a.txt"), "old");
+
+    let skipped = plan_paste(&[file.clone()], Some(&dst), false, None, ConflictChoice::Cancel, local_folder, local_exists).unwrap();
+    assert!(skipped.is_empty());
+    assert_eq!(skipped.skipped, vec![dst.join("a.txt")]);
+    assert_eq!(skipped.conflicts, vec![dst.join("a.txt")]);
+    assert_eq!(skipped.label, "");
+    assert_eq!(skipped.apply().unwrap().outcome().kind, OutcomeKind::Ignored);
+    assert_eq!(read(&dst.join("a.txt")), "old");
+
+    let bad = plan_paste(&[file.clone()], Some(&dst), false, None, ConflictChoice::Merge, local_folder, local_exists).err().unwrap();
+    assert_eq!(bad.kind, ExplorerErrorKind::InvalidConflict);
+    let replaced = plan_paste(&[file.clone()], Some(&dst), false, None, ConflictChoice::Replace, local_folder, local_exists).unwrap();
+    assert_eq!(replaced.label, "Paste a.txt");
+    match &replaced.edits[0] {
+        FileEdit::Copy { options, .. } => {
+            assert_eq!(options.overwrite, Some(true));
+            assert_eq!(options.copy, Some(true));
+        }
+        _ => panic!("a replace copy"),
+    }
+    replaced.apply().unwrap();
+    assert_eq!(read(&dst.join("a.txt")), "new");
+    assert_eq!(read(&file), "new");
+    cleanup(&dir);
+}
+
+fn paste_self_ancestor_and_missing_destination_errors() {
+    let dir = temp_dir("paste-self");
+    let src = dir.join("src");
+    write(&src.join("a.txt"), "A");
+    write(&src.join("sub/child.txt"), "child");
+
+    let self_copy = plan_paste(&[src.join("a.txt")], Some(&src.join("a.txt")), false, Some(Simple), ConflictChoice::Cancel, local_folder, local_exists).unwrap();
+    assert_eq!(self_copy.targets, vec![src.join("a copy.txt")]);
+    assert_eq!(self_copy.label, "Paste a copy.txt");
+    let self_cut = plan_paste(&[src.join("a.txt")], Some(&src.join("a.txt")), true, Some(Simple), ConflictChoice::Cancel, local_folder, local_exists).unwrap();
+    assert!(self_cut.is_empty());
+    assert_eq!(self_cut.skipped, vec![src.join("a.txt")]);
+    assert_eq!(self_cut.apply().unwrap().outcome().kind, OutcomeKind::Ignored);
+
+    let ancestor = plan_paste(&[src.join("sub")], Some(&src.join("sub/child.txt")), false, Some(Simple), ConflictChoice::Cancel, local_folder, local_exists).err().unwrap();
+    assert_eq!(ancestor.kind, ExplorerErrorKind::SourceIsAncestor);
+    assert_eq!(ancestor.message, "File to paste is an ancestor of the destination folder");
+    let missing = plan_paste(&[src.join("a.txt")], None, false, Some(Simple), ConflictChoice::Cancel, local_folder, local_exists).err().unwrap();
+    assert_eq!(missing.kind, ExplorerErrorKind::InvalidDestination);
+    let root_path = PathBuf::from("/");
+    let no_parent = paste_destination(Some(&root_path), Path::new("/"), |path: &Path| local_folder_for(path)).err().unwrap();
+    assert_eq!(no_parent.kind, ExplorerErrorKind::InvalidDestination);
+
+    // Pasting into a focused file goes to that file's folder.
+    let into_file = plan_paste(&[dir.join("other.txt")], Some(&src.join("a.txt")), false, Some(Simple), ConflictChoice::Cancel, local_folder, local_exists).unwrap();
+    assert_eq!(into_file.targets, vec![src.join("other.txt")]);
+    // A duplicate child of a selected folder is dropped from the paste sources.
+    let first = src.join("sub");
+    let nested = src.join("sub/child.txt");
+    let distinct = plan_paste(&[first.clone(), nested], Some(&dir), false, Some(Simple), ConflictChoice::Cancel, local_folder, local_exists).unwrap();
+    assert_eq!(distinct.edits.len(), 1);
+    assert_eq!(distinct.targets, vec![dir.join("sub")]);
+    cleanup(&dir);
+}
+
+fn drop_moves_copies_and_replaces_files() {
+    let dir = temp_dir("drop");
+    write(&dir.join("a.txt"), "A");
+    std::fs::create_dir_all(dir.join("target")).unwrap();
+
+    let plan = plan_drop(&[dir.join("a.txt")], &dir.join("target"), false, Some(Simple), ConflictChoice::Cancel, local_exists).unwrap();
+    assert_eq!(plan.label, "Move a.txt");
+    assert_eq!(plan.targets, vec![dir.join("target/a.txt")]);
+    assert!(plan.open.is_empty());
+    assert_eq!(plan.edits.len(), 1);
+    match &plan.edits[0] {
+        FileEdit::Rename { options, .. } => {
+            assert_eq!(options.overwrite, Some(false));
+            assert_eq!(options.copy, None);
+        }
+        _ => panic!("a move edit"),
+    }
+    let mut applied = plan.apply().unwrap();
+    assert!(dir.join("target/a.txt").is_file());
+    assert!(!dir.join("a.txt").exists());
+    applied.undo().unwrap();
+    assert!(dir.join("a.txt").is_file());
+
+    let copied = plan_drop(&[dir.join("a.txt")], &dir.join("target"), true, Some(Simple), ConflictChoice::Cancel, local_exists).unwrap();
+    assert_eq!(copied.label, "Copy a.txt");
+    assert_eq!(copied.targets, vec![dir.join("target/a.txt")]);
+    assert_eq!(copied.open, vec![dir.join("target/a.txt")]);
+    match &copied.edits[0] {
+        FileEdit::Copy { options, .. } => {
+            assert_eq!(options.copy, Some(true));
+            assert_eq!(options.overwrite, Some(false));
+        }
+        _ => panic!("a copy edit"),
+    }
+    copied.apply().unwrap();
+    assert!(dir.join("a.txt").exists());
+    assert_eq!(read(&dir.join("target/a.txt")), "A");
+
+    write(&dir.join("b.txt"), "B");
+    plan_drop(&[dir.join("b.txt")], &dir.join("target"), true, Some(Simple), ConflictChoice::Cancel, local_exists).unwrap().apply().unwrap();
+    let third = plan_drop(&[dir.join("b.txt")], &dir.join("target"), true, Some(Simple), ConflictChoice::Cancel, local_exists).unwrap();
+    assert_eq!(third.targets, vec![dir.join("target/b copy.txt")]);
+    third.apply().unwrap();
+    assert_eq!(read(&dir.join("target/b copy.txt")), "B");
+
+    write(&dir.join("c.txt"), "C");
+    write(&dir.join("target/c.txt"), "OLD-C");
+    let cancel = plan_drop(&[dir.join("c.txt")], &dir.join("target"), false, Some(Simple), ConflictChoice::Cancel, local_exists).unwrap();
+    assert!(cancel.is_empty());
+    assert_eq!(cancel.skipped, vec![dir.join("target/c.txt")]);
+    let bad = plan_drop(&[dir.join("c.txt")], &dir.join("target"), false, Some(Simple), ConflictChoice::Merge, local_exists).err().unwrap();
+    assert_eq!(bad.kind, ExplorerErrorKind::InvalidConflict);
+    let replace = plan_drop(&[dir.join("c.txt")], &dir.join("target"), false, Some(Simple), ConflictChoice::Replace, local_exists).unwrap();
+    match &replace.edits[0] {
+        FileEdit::Rename { options, .. } => {
+            assert_eq!(options.overwrite, Some(true));
+            assert_eq!(options.copy, None);
+        }
+        _ => panic!("a replacing move edit"),
+    }
+    replace.apply().unwrap();
+    assert_eq!(read(&dir.join("target/c.txt")), "C");
+    assert!(!dir.join("c.txt").exists());
+    cleanup(&dir);
+}
+
+fn drop_folder_merge_undoes_and_replace_drops_the_old_contents() {
+    let dir = temp_dir("drop-merge");
+    write(&dir.join("src/f/x.txt"), "new");
+    write(&dir.join("src/f/deep/y.txt"), "y");
+    write(&dir.join("dst/f/x.txt"), "old");
+    write(&dir.join("dst/f/deep/z.txt"), "z");
+
+    let plan = plan_drop(&[dir.join("src/f")], &dir.join("dst"), false, Some(Simple), ConflictChoice::Merge, local_exists).unwrap();
+    assert_eq!(plan.label, "Move f");
+    assert!(plan.conflicts.contains(&dir.join("dst/f")));
+    let mut applied = plan.apply().unwrap();
+    assert!(!dir.join("src/f").exists());
+    assert_eq!(read(&dir.join("dst/f/x.txt")), "new");
+    assert_eq!(read(&dir.join("dst/f/deep/y.txt")), "y");
+    assert_eq!(read(&dir.join("dst/f/deep/z.txt")), "z");
+    applied.undo().unwrap();
+    assert_eq!(read(&dir.join("src/f/x.txt")), "new");
+    assert_eq!(read(&dir.join("src/f/deep/y.txt")), "y");
+    assert!(!dir.join("dst/f/x.txt").exists(), "the overwrite removed the old target and undo does not bring it back");
+    assert!(!dir.join("dst/f/deep/y.txt").exists());
+
+    let replaced = plan_drop(&[dir.join("src/f")], &dir.join("dst"), false, Some(Simple), ConflictChoice::Replace, local_exists).unwrap();
+    match &replaced.edits[0] {
+        FileEdit::Rename { options, .. } => assert_eq!(options.overwrite, Some(true)),
+        _ => panic!("a folder rename"),
+    }
+    replaced.apply().unwrap();
+    assert!(!dir.join("src/f").exists());
+    assert_eq!(listing(&dir.join("dst/f")), vec!["deep".to_string(), "x.txt".to_string()]);
+    assert_eq!(listing(&dir.join("dst/f/deep")), vec!["y.txt".to_string()]);
+    cleanup(&dir);
+}
+
+fn drop_rejects_destinations_inside_the_source() {
+    let dir = temp_dir("drop-inside");
+    std::fs::create_dir_all(dir.join("folder/inner")).unwrap();
+    std::fs::create_dir_all(dir.join("folder2")).unwrap();
+    write(&dir.join("folder2/child.txt"), "c");
+    let inside = plan_drop(&[dir.join("folder")], &dir.join("folder/inner"), false, Some(Simple), ConflictChoice::Cancel, local_exists).err().unwrap();
+    assert_eq!(inside.kind, ExplorerErrorKind::SourceIsAncestor);
+    assert!(inside.message.contains("is parent of target"));
+    let itself = plan_drop(&[dir.join("folder2")], &dir.join("folder2"), true, Some(Simple), ConflictChoice::Cancel, local_exists).err().unwrap();
+    assert_eq!(itself.kind, ExplorerErrorKind::SourceIsAncestor);
+    cleanup(&dir);
+}
+
+fn importing_counts_missing_and_applies_conflict_choices() {
+    let dir = temp_dir("import");
+    let target = dir.join("target");
+    let source = dir.join("source");
+    write(&target.join("keep.txt"), "old keep");
+    write(&target.join("folder/old.txt"), "old");
+    write(&source.join("new.txt"), "new");
+    write(&source.join("keep.txt"), "new keep");
+    write(&source.join("folder/new.txt"), "new folder file");
+    let resources = vec![source.join("new.txt"), source.join("keep.txt"), source.join("folder"), source.join("missing.txt")];
+
+    let cancelled = plan_import(&resources, &target, ConflictChoice::Cancel, true).unwrap();
+    assert_eq!(cancelled.label, "Import new.txt");
+    assert_eq!(cancelled.targets, vec![target.join("new.txt")]);
+    assert_eq!(cancelled.open, vec![target.join("new.txt")]);
+    assert_eq!(cancelled.skipped, vec![target.join("keep.txt"), target.join("folder")]);
+    assert_eq!(cancelled.inaccessible, vec![source.join("missing.txt")]);
+    assert_eq!(cancelled.inaccessible_message.as_deref(), Some("The dropped file could not be accessed for import."));
+    assert_eq!(cancelled.conflicts.len(), 2);
+    assert!(!cancelled.conflicts[0].can_merge);
+    assert!(cancelled.conflicts[1].can_merge);
+    assert_eq!(cancelled.edits.len(), 1);
+    assert!(!cancelled.is_empty());
+    cancelled.apply().unwrap();
+    assert_eq!(read(&target.join("new.txt")), "new");
+    assert_eq!(read(&target.join("keep.txt")), "old keep");
+
+    let replaced = plan_import(&resources, &target, ConflictChoice::Replace, false).unwrap();
+    assert_eq!(replaced.label, "Import 3 resources");
+    assert!(replaced.open.is_empty());
+    replaced.apply().unwrap();
+    assert_eq!(read(&target.join("keep.txt")), "new keep");
+    assert_eq!(listing(&target.join("folder")), vec!["new.txt".to_string()]);
+    assert!(source.join("keep.txt").exists(), "an import copies, never moves");
+
+    write(&target.join("keep.txt"), "old keep");
+    write(&target.join("folder/old.txt"), "old");
+    let merged = plan_import(&resources, &target, ConflictChoice::Merge, false).unwrap();
+    assert_eq!(merged.label, "Import 3 resources");
+    merged.apply().unwrap();
+    assert_eq!(read(&target.join("keep.txt")), "new keep");
+    assert_eq!(listing(&target.join("folder")), vec!["new.txt".to_string(), "old.txt".to_string()]);
+    assert_eq!(read(&target.join("folder/new.txt")), "new folder file");
+    assert_eq!(read(&target.join("folder/old.txt")), "old");
+    assert_eq!(read(&source.join("folder/new.txt")), "new folder file");
+    cleanup(&dir);
+}
+
+fn import_decisions_are_per_conflict_and_prompts_are_structured() {
+    let dir = temp_dir("import-decide");
+    let target = dir.join("target");
+    let source = dir.join("source");
+    write(&target.join("file.txt"), "old file");
+    write(&target.join("folder/old.txt"), "old");
+    write(&source.join("file.txt"), "new file");
+    write(&source.join("folder/new.txt"), "new");
+    let resources = vec![source.join("file.txt"), source.join("folder")];
+
+    let mut seen: Vec<String> = Vec::new();
+    let plan = plan_import_deciding(&resources, &target, false, |conflict: &ImportConflict| {
+        seen.push(file_name(&conflict.source));
+        if conflict.can_merge {
+            ConflictChoice::Merge
+        } else {
+            ConflictChoice::Cancel
+        }
+    })
+    .unwrap();
+    assert_eq!(seen, vec!["file.txt".to_string(), "folder".to_string()]);
+    assert_eq!(plan.skipped, vec![target.join("file.txt")]);
+    assert_eq!(plan.targets, vec![target.join("folder")]);
+    plan.apply().unwrap();
+    assert_eq!(read(&target.join("file.txt")), "old file");
+    assert_eq!(listing(&target.join("folder")), vec!["new.txt".to_string(), "old.txt".to_string()]);
+    assert!(source.join("folder/new.txt").exists());
+
+    let file_conflict = ImportConflict { source: source.join("file.txt"), target: target.join("file.txt"), can_merge: false, is_dir: false };
+    let file_prompt = file_conflict.prompt();
+    assert_eq!(file_prompt.kind, PromptKind::Overwrite);
+    assert_eq!(file_prompt.primary, "Replace");
+    assert_eq!(file_prompt.detail.as_deref(), Some("This action is irreversible!"));
+    assert_eq!(file_prompt.buttons(), vec!["Replace".to_string(), "Cancel".to_string()]);
+    let folder_conflict = ImportConflict { source: source.join("folder"), target: target.join("folder"), can_merge: true, is_dir: true };
+    let folder_prompt = folder_conflict.prompt();
+    assert_eq!(folder_prompt.kind, PromptKind::MergeOrReplace);
+    assert_eq!(folder_prompt.buttons(), vec!["Merge".to_string(), "Replace".to_string(), "Cancel".to_string()]);
+    assert!(folder_prompt.message.contains("A folder with the name 'folder' already exists"));
+    cleanup(&dir);
+}
+
+fn import_detects_conflicts_ignoring_case_and_wraps_a_single_import() {
+    let dir = temp_dir("import-case");
+    let target = dir.join("target");
+    let source = dir.join("source");
+    write(&target.join("Keep.TXT"), "old");
+    write(&source.join("keep.txt"), "new");
+    write(&source.join("fresh.txt"), "fresh");
+    let plan = plan_import(&[source.join("keep.txt"), source.join("gone.txt")], &target, ConflictChoice::Replace, false).unwrap();
+    assert_eq!(plan.conflicts.len(), 1);
+    assert_eq!(plan.conflicts[0].target, target.join("keep.txt"));
+    assert_eq!(plan.inaccessible.len(), 1);
+    assert_eq!(inaccessible_message(0), None);
+    assert_eq!(inaccessible_message(1).as_deref(), Some("The dropped file could not be accessed for import."));
+    assert_eq!(inaccessible_message(2).as_deref(), Some("Some or all of the dropped files could not be accessed for import."));
+    let missing_target = plan_import(&[source.join("fresh.txt")], &target.join("absent"), ConflictChoice::Cancel, false).err().unwrap();
+    assert_eq!(missing_target.kind, ExplorerErrorKind::NotFound);
+    assert!(missing_target.message.contains("Unable to read folder"));
+    plan.apply().unwrap();
+    assert_eq!(read(&target.join("keep.txt")), "new");
+    assert_eq!(read(&target.join("Keep.TXT")), "old", "a case-insensitive name match does not overwrite a differently cased file on Linux");
+
+    let applied = import_items(&[source.join("fresh.txt")], &target, ConflictChoice::Cancel, true).unwrap();
+    assert_eq!(applied.label, "Import fresh.txt");
+    assert_eq!(applied.open, vec![target.join("fresh.txt")]);
+    assert_eq!(read(&target.join("fresh.txt")), "fresh");
+    assert_eq!(read(&source.join("fresh.txt")), "fresh");
+    let outcome = applied.outcome();
+    assert_eq!(outcome.kind, OutcomeKind::Done);
+    assert_eq!(outcome.open, vec![target.join("fresh.txt")]);
+    cleanup(&dir);
+}
+
+fn delete_prompts_follow_the_upstream_texts() {
+    let dir = temp_dir("prompts");
+    write(&dir.join("a.txt"), "a");
+    write(&dir.join("b.txt"), "b");
+    std::fs::create_dir_all(dir.join("folder")).unwrap();
+
+    let prompt = delete_prompt(&[dir.join("a.txt"), dir.join("b.txt")], false).unwrap();
+    assert_eq!(prompt.kind, PromptKind::Delete);
+    assert_eq!(prompt.level, PromptLevel::Warning);
+    assert_eq!(prompt.message, "Are you sure you want to permanently delete the following 2 files?");
+    assert_eq!(prompt.primary, "Delete");
+    assert_eq!(prompt.buttons(), vec!["Delete".to_string(), "Cancel".to_string()]);
+    let detail = prompt.detail.as_ref().unwrap();
+    assert!(detail.contains("a.txt"));
+    assert!(detail.contains("b.txt"));
+    assert!(detail.contains("You can restore these files using the Undo command."));
+    assert_eq!(prompt.stop_asking, None);
+
+    let single = delete_prompt(&[dir.join("a.txt")], false).unwrap();
+    assert_eq!(single.message, "Are you sure you want to permanently delete 'a.txt'?");
+    assert_eq!(single.detail.as_deref(), Some("You can restore this file using the Undo command."));
+    let folder = delete_prompt(&[dir.join("folder")], false).unwrap();
+    assert_eq!(folder.message, "Are you sure you want to permanently delete 'folder' and its contents?");
+    assert_eq!(folder.detail.as_deref(), Some("This action is irreversible!"));
+    let mixed = delete_prompt(&[dir.join("folder"), dir.join("a.txt")], false).unwrap();
+    assert_eq!(mixed.message, "Are you sure you want to permanently delete the following 2 files/directories and their contents?");
+    assert!(mixed.detail.as_ref().unwrap().starts_with("folder\na.txt\n"));
+
+    let trashed = delete_prompt(&[dir.join("a.txt"), dir.join("b.txt")], true).unwrap();
+    assert_eq!(trashed.level, PromptLevel::Info);
+    assert_eq!(trashed.message, "Are you sure you want to delete the following 2 files?");
+    assert_eq!(trashed.primary, "Move to Trash");
+    assert!(trashed.detail.as_ref().unwrap().contains("You can restore these files from the Trash."));
+    assert_eq!(trashed.stop_asking.as_deref(), Some("explorer.confirmDelete"));
+    assert!(delete_prompt(&[], false).is_none());
+
+    let failed = trash_failed_prompt(&[dir.join("a.txt"), dir.join("b.txt")]);
+    assert_eq!(failed.message, "Failed to delete using the Trash. Do you want to permanently delete instead?");
+    assert_eq!(failed.primary, "Delete Permanently");
+    assert!(failed.detail.as_ref().unwrap().contains("You can restore these files using the Undo command."));
+    cleanup(&dir);
+}
+
+fn overwrite_merge_and_drop_prompts_are_renderable() {
+    let dir = temp_dir("prompts2");
+    write(&dir.join("a.txt"), "a");
+    write(&dir.join("b.txt"), "b");
+
+    let replace = overwrite_prompt("a.txt", false);
+    assert_eq!(replace.kind, PromptKind::Overwrite);
+    assert_eq!(replace.message, "A file or folder with the name 'a.txt' already exists in the destination folder. Do you want to replace it?");
+    assert_eq!(replace.detail, None);
+    assert_eq!(replace.buttons(), vec!["Replace".to_string(), "Cancel".to_string()]);
+    assert_eq!(overwrite_message("x"), "A file or folder with the name 'x' already exists in the destination folder. Do you want to replace it?");
+    let irreversible = overwrite_prompt("a.txt", true);
+    assert_eq!(irreversible.detail.as_deref(), Some("This action is irreversible!"));
+
+    let many = many_overwrites_prompt(&["a.txt".to_string(), "b.txt".to_string()]);
+    assert_eq!(many.message, "The following 2 files and/or folders already exist in the destination folder. Do you want to replace them?");
+    let many_detail = many.detail.as_ref().unwrap();
+    assert!(many_detail.contains("a.txt\nb.txt\n"));
+    assert!(many_detail.ends_with("This action is irreversible!"));
+
+    let merge = merge_or_replace_prompt(&["folder".to_string()]);
+    assert_eq!(merge.kind, PromptKind::MergeOrReplace);
+    assert_eq!(merge.message, "A folder with the name 'folder' already exists in the destination folder. Do you want to merge or replace it?");
+    assert_eq!(merge.buttons(), vec!["Merge".to_string(), "Replace".to_string(), "Cancel".to_string()]);
+    let merge_detail = merge.detail.as_ref().unwrap();
+    assert!(merge_detail.contains("Merging combines the contents of the folders and replaces files with the same name."));
+    assert!(merge_detail.ends_with("This action is irreversible!"));
+    let merges = merge_or_replace_prompt(&["a.txt".to_string(), "folder".to_string()]);
+    assert_eq!(merges.message, "The following 2 files and/or folders already exist in the destination folder. Do you want to merge or replace them?");
+    assert!(merges.detail.as_ref().unwrap().starts_with("a.txt\nfolder\n"));
+    assert_eq!(merge_or_replace_choice(Some(0)), ConflictChoice::Merge);
+    assert_eq!(merge_or_replace_choice(Some(1)), ConflictChoice::Replace);
+    assert_eq!(merge_or_replace_choice(Some(2)), ConflictChoice::Cancel);
+    assert_eq!(merge_or_replace_choice(Some(7)), ConflictChoice::Cancel);
+    assert_eq!(merge_or_replace_choice(None), ConflictChoice::Cancel);
+    let asking = merge.outcome();
+    assert_eq!(asking.kind, OutcomeKind::Prompt);
+    assert_eq!(asking.label, merge.message);
+    assert_eq!(asking.prompt, Some(merge.clone()));
+
+    let move_one = move_prompt(&dir.join("a.txt"), &dir.join("sub"));
+    assert_eq!(move_one.kind, PromptKind::MoveDrop);
+    assert_eq!(move_one.message, "Are you sure you want to move 'a.txt' into 'sub'?");
+    assert_eq!(move_one.primary, "Move");
+    assert_eq!(move_one.stop_asking.as_deref(), Some("explorer.confirmDragAndDrop"));
+    let move_two = move_many_prompt(&[dir.join("a.txt"), dir.join("b.txt")], &dir.join("sub"));
+    assert_eq!(move_two.message, "Are you sure you want to move the following 2 files into 'sub'?");
+    assert_eq!(move_two.detail.as_deref(), Some("a.txt\nb.txt\n"));
+
+    let root = dir.clone();
+    let other = dir.join("other");
+    let workspace_names = vec![(root.clone(), "Project".to_string())];
+    let root_prompt = drop_confirmation_prompt(&[root.clone()], &[root.clone(), other.clone()], None, &workspace_names).unwrap();
+    assert!(root_prompt.message.contains("'Project'"));
+    assert_eq!(root_prompt.kind, PromptKind::RootReorder);
+    let roots_prompt = drop_confirmation_prompt(&[root.clone(), other.clone()], &[root.clone(), other.clone()], None, &workspace_names).unwrap();
+    assert_eq!(roots_prompt.message, "Are you sure you want to change the order of multiple root folders in your workspace?");
+    let one_file = drop_confirmation_prompt(&[dir.join("a.txt")], &[root.clone(), other.clone()], Some(&dir.join("sub")), &workspace_names).unwrap();
+    assert_eq!(one_file.message, "Are you sure you want to move 'a.txt' into 'sub'?");
+    let two_files = drop_confirmation_prompt(&[dir.join("a.txt"), dir.join("b.txt")], &[root.clone(), other.clone()], Some(&dir.join("sub")), &workspace_names).unwrap();
+    assert_eq!(two_files.message, "Are you sure you want to move the following 2 files into 'sub'?");
+    assert!(two_files.detail.unwrap().contains("a.txt\nb.txt\n"));
+    assert!(drop_confirmation_prompt(&[], &[root.clone()], None, &workspace_names).is_none());
+    assert!(drop_confirmation_prompt(&[dir.join("a.txt")], &[root.clone()], None, &workspace_names).is_none());
+    assert_eq!(root_display_name(&root, &workspace_names), "Project");
+    assert_eq!(root_display_name(&other, &workspace_names), "other");
+    assert_eq!(roots_move_prompt().buttons(), vec!["Move".to_string(), "Cancel".to_string()]);
+    cleanup(&dir);
+}
+
+fn outcomes_clipboard_and_reveal_shapes() {
+    let dir = temp_dir("outcomes");
+    write(&dir.join("a.txt"), "a");
+    let done = ActionOutcome::done("Create a.txt").with_select(Path::new("/w/a.txt")).with_open(Path::new("/w/b.txt"));
+    assert_eq!(done.kind, OutcomeKind::Done);
+    assert_eq!(done.label, "Create a.txt");
+    assert_eq!(done.select, Some(PathBuf::from("/w/a.txt")));
+    assert_eq!(done.open, vec![PathBuf::from("/w/b.txt")]);
+    assert!(done.undoable);
+    assert!(done.is_done());
+    let ignored = ActionOutcome::ignored();
+    assert_eq!(ignored.kind, OutcomeKind::Ignored);
+    assert!(!ignored.undoable);
+    assert_eq!(ActionOutcome::cancelled().kind, OutcomeKind::Cancelled);
+    let error = ExplorerError::new(ExplorerErrorKind::InvalidName, "bad name", Some(PathBuf::from("/w/x")));
+    let failed = ActionOutcome::failed(error.clone());
+    assert_eq!(failed.kind, OutcomeKind::Failed);
+    assert_eq!(failed.message.as_deref(), Some("bad name"));
+    assert_eq!(failed.errors, vec![error]);
+    assert!(!failed.is_done());
+
+    let mut clip = ClipboardState::set_copy(&[dir.join("a.txt")], false);
+    assert_eq!(clip.paths.len(), 1);
+    assert!(!clip.cut);
+    assert!(clip.file_copied);
+    assert_eq!(ClipboardState::set_copy(&[], true), ClipboardState::default());
+    clip.cut = true;
+    clear_after_cut(&mut clip);
+    assert!(clip.paths.is_empty());
+    assert!(!clip.cut);
+    assert!(!clip.file_copied);
+    let mut cancelled = ClipboardState { paths: vec![dir.join("a.txt")], cut: true, file_copied: true };
+    cancelled.cancel_cut();
+    assert!(cancelled.paths.is_empty());
+    assert!(cancelled.cut);
+    assert!(cancelled.file_copied);
+
+    let selected = vec![dir.join("a.txt")];
+    assert_eq!(paths_to_reveal(Some(&selected), Some(&dir)), selected);
+    assert_eq!(paths_to_reveal(None, Some(&dir)), vec![dir.clone()]);
+    assert!(paths_to_reveal(None, None).is_empty());
+    cleanup(&dir);
+}
+
+fn empty_plans_and_label_suffixes() {
+    let applied = apply_edits(Vec::new(), "Nothing").unwrap();
+    assert!(applied.is_empty());
+    assert_eq!(applied.outcome().kind, OutcomeKind::Ignored);
+    assert_eq!(applied.label, "Nothing");
+    assert_eq!(applied.targets.len(), 0);
+    assert_eq!(edit_targets(&[]), Vec::<PathBuf>::new());
+    assert!(incremental_naming(Some("disabled")).is_none());
+
+    let dir = temp_dir("labels");
+    write(&dir.join("a.txt"), "a");
+    write(&dir.join("b.txt"), "b");
+    std::fs::create_dir_all(dir.join("one")).unwrap();
+    std::fs::create_dir_all(dir.join("two")).unwrap();
+    let a = dir.join("a.txt");
+    let b = dir.join("b.txt");
+    let one = dir.join("one");
+    let two = dir.join("two");
+    assert_eq!(label_suffix(&[a.clone()]), "a.txt");
+    assert_eq!(label_suffix(&[one.clone()]), "one");
+    assert_eq!(label_suffix(&[one.clone(), two.clone()]), "2 folders");
+    assert_eq!(label_suffix(&[a.clone(), b.clone()]), "2 files");
+    assert_eq!(label_suffix(&[a.clone(), one.clone()]), "2 files and folders");
+    assert_eq!(label_suffix(&[]), "0 folders");
+    cleanup(&dir);
+}
+
+fn a_folder_dropped_on_a_root_offers_add_or_copy() {
+    let one = vec![PathBuf::from("/w/one")];
+    let prompt = import_drop_prompt(&one).unwrap();
+    assert_eq!(prompt.kind, PromptKind::ImportFolder);
+    assert_eq!(prompt.level, PromptLevel::Info);
+    assert_eq!(prompt.message, "Do you want to copy 'one' or add 'one' as a folder to the workspace?");
+    assert_eq!(prompt.buttons(), vec!["Add Folder to Workspace".to_string(), "Copy Folder".to_string(), "Cancel".to_string()]);
+    assert_eq!(prompt.detail, None);
+    let many = import_drop_prompt(&[PathBuf::from("/w/one"), PathBuf::from("/w/two")]).unwrap();
+    assert_eq!(many.message, "Do you want to copy the folders or add the folders to the workspace?");
+    assert_eq!(many.buttons(), vec!["Add Folders to Workspace".to_string(), "Copy Folders".to_string(), "Cancel".to_string()]);
+    assert!(import_drop_prompt(&[]).is_none());
+    assert_eq!(import_drop_choice(Some(0)), ImportDropChoice::AddToWorkspace);
+    assert_eq!(import_drop_choice(Some(1)), ImportDropChoice::Copy);
+    assert_eq!(import_drop_choice(Some(2)), ImportDropChoice::Cancel);
+    assert_eq!(import_drop_choice(None), ImportDropChoice::Cancel);
+    assert_eq!(UNDO_SOURCE, 1);
+}
+
+fn paste_and_drop_wrappers_set_the_ui_hints() {
+    let dir = temp_dir("wrappers");
+    write(&dir.join("a.txt"), "A");
+    let dst = dir.join("dst");
+    std::fs::create_dir_all(&dst).unwrap();
+
+    let applied = paste_items(&[dir.join("a.txt")], Some(&dst), false, Some(Simple), ConflictChoice::Cancel).unwrap();
+    assert_eq!(applied.select, Some(dst.join("a.txt")));
+    assert_eq!(applied.open, vec![dst.join("a.txt")]);
+    assert_eq!(read(&dst.join("a.txt")), "A");
+    let outcome = applied.outcome();
+    assert_eq!(outcome.select, Some(dst.join("a.txt")));
+    assert_eq!(outcome.open, vec![dst.join("a.txt")]);
+
+    let dropped = drop_items(&[dir.join("a.txt")], &dst, true, Some(Simple), ConflictChoice::Cancel).unwrap();
+    assert_eq!(dropped.open, vec![dst.join("a copy.txt")]);
+    assert_eq!(dropped.select, None);
+    assert_eq!(read(&dst.join("a copy.txt")), "A");
+    assert_eq!(read(&dir.join("a.txt")), "A");
+
+    let empty = paste_items(&[], Some(&dst), false, Some(Simple), ConflictChoice::Cancel).unwrap();
+    assert!(empty.is_empty());
+    assert_eq!(empty.outcome().kind, OutcomeKind::Ignored);
+    cleanup(&dir);
+}
+
+pub fn run() {
+    errors_keep_their_kind_message_and_retry_hint();
+    paths_distinct_parents_and_name_validation();
+    settings_paste_targets_and_tree_indent();
+    click_modifiers_follow_the_platform_and_the_settings();
+    drag_selection_and_destination_validation();
+    roots_reorder_before_after_and_to_the_end();
+    merge_folders_moves_into_the_existing_folder_and_undoes();
+    merge_folders_copies_and_replaces_files_without_moving_sources();
+    creating_files_and_folders();
+    renaming_validates_and_applies();
+    undo_and_redo_a_rename_and_a_delete();
+    delete_plans_use_distinct_items_and_refuse_trash();
+    paste_copies_increments_and_moves_with_undo();
+    paste_naming_disabled_prompts_for_the_existing_target();
+    paste_self_ancestor_and_missing_destination_errors();
+    drop_moves_copies_and_replaces_files();
+    drop_folder_merge_undoes_and_replace_drops_the_old_contents();
+    drop_rejects_destinations_inside_the_source();
+    importing_counts_missing_and_applies_conflict_choices();
+    import_decisions_are_per_conflict_and_prompts_are_structured();
+    import_detects_conflicts_ignoring_case_and_wraps_a_single_import();
+    delete_prompts_follow_the_upstream_texts();
+    overwrite_merge_and_drop_prompts_are_renderable();
+    outcomes_clipboard_and_reveal_shapes();
+    empty_plans_and_label_suffixes();
+    a_folder_dropped_on_a_root_offers_add_or_copy();
+    paste_and_drop_wrappers_set_the_ui_hints();
+}

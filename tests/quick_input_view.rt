@@ -1,0 +1,1428 @@
+use super::*;
+use crate::quick_input::{Entry, Focus, Header, IconPath, Item};
+
+fn close(actual: f32, expected: f32) {
+    assert!((actual - expected).abs() < 1e-4, "{actual} != {expected}");
+}
+
+fn base(label: &str) -> Item {
+    Item { label: label.to_owned(), ..Item::default() }
+}
+
+fn item(label: &str, description: Option<&str>, detail: Option<&str>) -> Item {
+    Item {
+        label: label.to_owned(),
+        description: description.map(|text| text.to_owned()),
+        detail: detail.map(|text| text.to_owned()),
+        ..Item::default()
+    }
+}
+
+fn show_pick(items: Vec<Entry>) -> QuickInput {
+    let mut input = QuickInput::new(1, Kind::QuickPick);
+    input.show();
+    input.set_items(items);
+    input.events.clear();
+    input
+}
+
+fn multi_pick(labels: &[&str]) -> QuickInput {
+    let mut input = QuickInput::new(1, Kind::QuickPick);
+    input.can_select_many = true;
+    input.show();
+    input.set_items(labels.iter().map(|label| Entry::Item(base(label))).collect());
+    input.events.clear();
+    input
+}
+
+fn button(handle: i64, codicon: Option<&str>, location: Option<u64>) -> Button {
+    Button { handle, codicon: codicon.map(|name| name.to_owned()), location, ..Button::default() }
+}
+
+fn row_params() -> RowParams {
+    RowParams::new(true, None, None, false, ThemeKind::Dark)
+}
+
+fn texts(text: &str, highlighted: bool) -> InlineSegment {
+    InlineSegment::Text { text: text.to_owned(), highlighted }
+}
+
+fn icon(name: &str) -> InlineSegment {
+    InlineSegment::Icon { name: name.to_owned(), spin: false }
+}
+
+fn geometry_and_heights() {
+    assert_eq!(MAX_WIDTH, 600.);
+    assert_eq!(widget_width(1000.), 600.);
+    assert_eq!(widget_width(500.), 310.);
+    assert_eq!(widget_outer_width(1000., true), 602.);
+    assert_eq!(widget_outer_width(1000., false), 600.);
+    assert_eq!(widget_outer_width(500., true), 312.);
+    assert_eq!(list_max_height(1000.), 402.);
+    assert_eq!(list_max_height(100.), 6.);
+    assert_eq!(page_size(1000.), 18);
+    assert_eq!(page_size(10.), 1);
+
+    let input = show_pick(vec![
+        Entry::Item(base("short")),
+        Entry::Item(item("long", None, Some("detail"))),
+        Entry::Item(Item { label: "empty detail".into(), detail: Some(String::new()), ..Item::default() }),
+    ]);
+    assert_eq!(input.order, vec![0, 1, 2]);
+    assert_eq!(item_height(&input.rows[0]), 22.);
+    assert_eq!(item_height(&input.rows[1]), 44.);
+    assert_eq!(item_height(&input.rows[2]), 22.);
+    assert_eq!(row_heights(&input), vec![22., 44., 22.]);
+    assert_eq!(list_height(&input, 1000.), 88.);
+    assert_eq!(list_height(&input, 50.), 6.);
+
+    let mut filtered = show_pick(vec![
+        Entry::Item(base("short")),
+        Entry::Item(item("long", None, Some("detail"))),
+        Entry::Item(base("unrelated")),
+    ]);
+    filtered.set_value("long".into());
+    assert_eq!(filtered.order.len(), 1);
+    assert_eq!(list_height(&filtered, 1000.), 44.);
+
+    let with_header = show_pick(vec![
+        Entry::Item(base("Root")),
+        Entry::Header(Header { handle: 7, label: "More".into(), description: None, buttons: vec![] }),
+        Entry::Item(base("Child")),
+    ]);
+    assert_eq!(with_header.order, vec![0, 1]);
+    assert_eq!(with_header.rows[0].header, None);
+    assert!(with_header.rows[1].header.is_some());
+    assert_eq!(row_height(&with_header.rows[0]), 22.);
+    assert_eq!(row_height(&with_header.rows[1]), 52.);
+    assert_eq!(row_heights(&with_header), vec![22., 52.]);
+    assert_eq!(list_height(&with_header, 1000.), 74.);
+
+    let with_separator = show_pick(vec![
+        Entry::Separator(Some("Section".into())),
+        Entry::Item(base("Only")),
+    ]);
+    assert_eq!(row_height(&with_separator.rows[0]), 22.);
+    assert_eq!(with_separator.rows[0].separator.as_deref(), Some("Section"));
+}
+
+fn placement_alignment_and_drag() {
+    let window = (1000., 800.);
+    assert_eq!(widget_placement(window, None), WidgetPlacement { width: 600., top: 6., left: 200. });
+    assert_eq!(
+        widget_placement(window, Some(ViewState { top: Some(0.25), left: Some(0.5) })),
+        WidgetPlacement { width: 600., top: 200., left: 200. }
+    );
+    assert_eq!(widget_placement((500., 600.), None), WidgetPlacement { width: 310., top: 6., left: 95. });
+    let only_left = Some(ViewState { top: None, left: Some(0.25) });
+    assert_eq!(widget_placement(window, only_left).top, 6.);
+    assert_eq!(widget_placement(window, only_left).left, -50.);
+
+    let top = alignment_view_state(false, window);
+    assert_eq!(top, ViewState { top: Some(6. / 800.), left: Some(0.5) });
+    assert_eq!(alignment_name(Some(top), window), Some("top"));
+    let center = alignment_view_state(true, window);
+    assert_eq!(center, ViewState { top: Some(0.25), left: Some(0.5) });
+    assert_eq!(alignment_name(Some(center), window), Some("center"));
+    assert_eq!(alignment_name(None, window), Some("top"));
+    assert_eq!(alignment_name(Some(ViewState { top: Some(0.25), left: Some(0.6) }), window), None);
+    assert_eq!(alignment_name(Some(ViewState { top: Some(0.5), left: Some(0.5) }), window), None);
+
+    assert_eq!(drag_start_offset((120., 70.), (50., 20.), 1.), (71., 51.));
+    let dragged = dragged_view_state((400., 300.), (50., 30.), window, (600., 200.));
+    close(dragged.top.unwrap(), 270. / 800.);
+    close(dragged.left.unwrap(), 650. / 1000.);
+    let snapped = dragged_view_state((250., 220.), (50., 30.), window, (600., 200.));
+    assert_eq!(snapped, ViewState { top: Some(0.25), left: Some(0.5) });
+    let clamped = dragged_view_state((5000., 3000.), (0., 0.), window, (600., 200.));
+    close(clamped.top.unwrap(), 600. / 800.);
+    close(clamped.left.unwrap(), 700. / 1000.);
+}
+
+fn view_state_json_round_trip() {
+    assert_eq!(view_state_to_json(None), None);
+    assert_eq!(view_state_to_json(Some(ViewState::default())), Some("{}".to_owned()));
+    let state = Some(ViewState { top: Some(0.25), left: Some(0.5) });
+    let json = view_state_to_json(state).unwrap();
+    assert!(json.contains("\"top\":0.25"));
+    assert!(json.contains("\"left\":0.5"));
+    assert_eq!(view_state_from_json(Some(&json)), state);
+    assert_eq!(view_state_from_json(None), None);
+    assert_eq!(view_state_from_json(Some("nonsense")), None);
+    assert_eq!(view_state_from_json(Some("{}")), None);
+    assert_eq!(view_state_from_json(Some("{\"top\":0.25}")), Some(ViewState { top: Some(0.25), left: None }));
+    assert_eq!(view_state_from_json(Some("{\"left\":\"half\"}")), None);
+    assert_eq!(view_state_from_json(Some("{\"left\":0.5}")), Some(ViewState { top: None, left: Some(0.5) }));
+    assert_eq!(view_state_from_json(Some("{\"top\":1,\"left\":0}")), Some(ViewState { top: Some(1.), left: Some(0.) }));
+    assert_eq!(view_state_from_json(Some("[1,2]")), None);
+    assert!(is_quick_input_view_state_key(VIEWSTATE_STORAGE_KEY));
+    assert!(!is_quick_input_view_state_key("workbench.other"));
+}
+
+fn frosted_animation_and_progress() {
+    assert!(frosted_glass_enabled(None, None, false, false));
+    assert!(!frosted_glass_enabled(Some(false), None, false, false));
+    assert!(!frosted_glass_enabled(None, Some("on"), false, false));
+    assert!(!frosted_glass_enabled(None, None, true, false));
+    assert!(!frosted_glass_enabled(None, None, false, true));
+    assert!(frosted_glass_enabled(Some(true), Some("off"), false, false));
+    close(frosted_glass_opacity(None), 0.8);
+    close(frosted_glass_opacity(Some(20.)), 0.5);
+    close(frosted_glass_opacity(Some(120.)), 1.);
+    close(frosted_glass_opacity(Some(75.)), 0.75);
+    assert!(backdrop_blur_supported("macos"));
+    assert!(!backdrop_blur_supported("linux"));
+    assert!(!backdrop_blur_supported("windows"));
+    close(glass_surface_alpha(0.5, true, true, 0.8), 0.4);
+    close(glass_surface_alpha(0.5, false, true, 0.8), 0.5);
+    close(glass_surface_alpha(0.5, true, false, 0.8), 0.5);
+
+    assert!(animations_enabled(false, false));
+    assert!(!animations_enabled(true, false));
+    assert!(!animations_enabled(false, true));
+    close(ease_out_quart(0.), 0.);
+    close(ease_out_quart(1.), 1.);
+    close(ease_out_quart(0.5), 0.9375);
+    close(open_opacity(0.), 0.);
+    close(open_opacity(250.), 1.);
+    close(open_opacity(125.), 0.9375);
+    close(close_opacity(0.), 1.);
+    close(close_opacity(150.), 0.);
+    close(close_opacity(75.), 0.0625);
+
+    let start = infinite_progress_bit(0.);
+    close(start.offset, 0.);
+    close(start.scale, 1.);
+    close(start.left, 0.);
+    close(start.width, 0.02);
+    let quarter = infinite_progress_bit(0.25);
+    close(quarter.offset, 12.5);
+    close(quarter.scale, 2.);
+    close(quarter.left, 0.25);
+    close(quarter.width, 0.04);
+    let midpoint = infinite_progress_bit(0.5);
+    close(midpoint.offset, 25.);
+    close(midpoint.scale, 3.);
+    close(midpoint.left, 0.5);
+    close(midpoint.width, 0.06);
+    let end = infinite_progress_bit(1.);
+    close(end.offset, 49.);
+    close(end.scale, 1.);
+    close(end.left, 0.98);
+    close(end.width, 0.02);
+}
+
+fn icon_parsing() {
+    let search: Vec<char> = "$(search)".chars().collect();
+    assert_eq!(icon_spec_at(&search), Some(("search".into(), false, 9)));
+    assert_eq!(icon_at(&search), Some(("search".into(), 9)));
+    let spin: Vec<char> = "$(sync~spin)".chars().collect();
+    assert_eq!(icon_spec_at(&spin), Some(("sync".into(), true, 12)));
+    let pulse: Vec<char> = "$(sync~pulse)".chars().collect();
+    assert_eq!(icon_spec_at(&pulse), Some(("sync".into(), false, 13)));
+    let dashed: Vec<char> = "$(a1-b)".chars().collect();
+    assert_eq!(icon_spec_at(&dashed), Some(("a1-b".into(), false, 7)));
+    assert_eq!(icon_at(&dashed), Some(("a1-b".into(), 7)));
+    for bad in ["", "x", "$(x", "$()", "$(Upper)", "$(a~)", "$(a~spin2)", "$(a b)", "$(a~spin~x)"] {
+        let chars: Vec<char> = bad.chars().collect();
+        assert_eq!(icon_spec_at(&chars), None);
+    }
+    let upper: Vec<char> = "$(a~SPIN)".chars().collect();
+    assert_eq!(icon_spec_at(&upper), Some(("a".into(), false, 9)));
+    let prefix: Vec<char> = "a$(x)".chars().collect();
+    assert_eq!(icon_at(&prefix), None);
+}
+
+fn highlighted_label_segments() {
+    assert_eq!(highlighted_segments("abc", &[]), vec![texts("abc", false)]);
+    assert_eq!(highlighted_segments("abc", &[1..2]), vec![texts("a", false), texts("b", true), texts("c", false)]);
+    assert_eq!(highlighted_segments("abc", &[0..3]), vec![texts("abc", true)]);
+    assert_eq!(highlighted_segments("$(file) name", &[]), vec![icon("file"), texts(" name", false)]);
+    assert_eq!(highlighted_segments("$(sync~spin) x", &[]), vec![icon("sync"), texts(" x", false)]);
+    assert_eq!(highlighted_segments("\\$(file) x", &[]), vec![texts("$(file) x", false)]);
+    assert_eq!(
+        highlighted_segments("é$(file)x", &[0..1]),
+        vec![texts("é", true), icon("file"), texts("x", false)]
+    );
+    assert_eq!(
+        highlighted_segments("ab$(x)cd", &[0..2]),
+        vec![texts("ab", true), icon("x"), texts("cd", false)]
+    );
+    assert_eq!(
+        highlighted_segments("$(x) ab", &[5..7]),
+        vec![icon("x"), texts(" ", false), texts("ab", true)]
+    );
+    assert_eq!(
+        highlighted_segments("a$(x)b", &[5..6]),
+        vec![texts("a", false), icon("x"), texts("b", true)]
+    );
+}
+
+fn button_labels() {
+    assert_eq!(
+        button_label_segments("  $(account)  Sign in  "),
+        vec![icon("account"), texts("Sign in", false)]
+    );
+    assert_eq!(
+        button_label_segments("a $(icon) b $(icon2) c"),
+        vec![texts("a", false), icon("icon"), texts("b", false), icon("icon2"), texts("c", false)]
+    );
+    assert_eq!(
+        button_label_segments("\\$(file)"),
+        vec![texts("\\", false), icon("file")]
+    );
+    assert_eq!(button_label_segments("   "), Vec::<InlineSegment>::new());
+    assert_eq!(button_label_segments("$(a)   "), vec![icon("a")]);
+    assert_eq!(button_label_segments("plain text"), vec![texts("plain text", false)]);
+}
+
+fn aria_labels() {
+    assert_eq!(icon_markup_to_aria("$(file) Open"), " file  Open");
+    assert_eq!(icon_markup_to_aria("$(a)$(b)"), " a  b ");
+    assert_eq!(icon_markup_to_aria("plain"), "plain");
+    assert_eq!(icon_markup_to_aria("$(a\nb)"), "$(a\nb)");
+    assert_eq!(icon_markup_to_aria("$("), "$(");
+
+    let input = show_pick(vec![Entry::Item(Item {
+        label: "$(file) Open".into(),
+        description: Some("desc".into()),
+        detail: Some("de".into()),
+        ..Item::default()
+    })]);
+    assert_eq!(quick_pick_aria_label(&input.rows[0]), "file  Open, desc, de");
+
+    let padded = show_pick(vec![Entry::Item(item("Plain", Some("   "), None))]);
+    assert_eq!(quick_pick_aria_label(&padded.rows[0]), "Plain");
+
+    let marked = show_pick(vec![Entry::Item(item("Label", Some("$(x) Desc"), None))]);
+    assert_eq!(quick_pick_aria_label(&marked.rows[0]), "Label, x  Desc");
+}
+
+fn titles_and_buttons() {
+    let mut input = QuickInput::new(1, Kind::QuickPick);
+    input.title = Some("Command".into());
+    input.step = Some(2);
+    input.total_steps = Some(3);
+    input.buttons = vec![
+        button(-1, None, None),
+        button(7, Some("gear"), None),
+        button(8, Some("add"), Some(2)),
+        button(9, Some("search"), Some(3)),
+    ];
+    let title = title_view(&input).unwrap();
+    assert_eq!(title.text, "Command (2/3)");
+    assert_eq!(title.background.primary(), Some("quickInputTitle.background"));
+    assert_eq!(title.padding_top, 2.);
+    assert_eq!(title.left_padding, 4.);
+    assert_eq!(title.right_padding, 4.);
+    assert_eq!(title.right_button_gap, 4.);
+    assert_eq!(title.title_padding_y, 3.);
+    close(title.title_line_height, 18.2);
+    assert!(title.drag_enabled);
+    assert_eq!(title.back_buttons.len(), 1);
+    let back = &title.back_buttons[0];
+    assert_eq!(back.handle, -1);
+    assert_eq!(back.index, 0);
+    assert_eq!(back.codicon.as_deref(), Some("arrow-left"));
+    assert_eq!(back.tooltip.as_deref(), Some("Back"));
+    assert_eq!(back.size, 20.);
+    assert!(back.is_back());
+    assert_eq!(back.foreground().primary(), Some("icon.foreground"));
+    assert_eq!(back.background(), ColorKeys::NONE);
+    assert_eq!(back.hover_background(), "toolbar.hoverBackground");
+    let right = &title.right_buttons[0];
+    assert_eq!(right.handle, 7);
+    assert_eq!(right.index, 1);
+    assert_eq!(right.codicon.as_deref(), Some("gear"));
+    assert_eq!(right.tooltip, None);
+    let inline = inline_buttons(&input);
+    assert_eq!(inline.len(), 1);
+    assert_eq!(inline[0].handle, 8);
+    assert_eq!(inline[0].index, 2);
+    assert_eq!(inline[0].size, 22.);
+    let inside = input_buttons(&input);
+    assert_eq!(inside.len(), 1);
+    assert_eq!(inside[0].handle, 9);
+    assert_eq!(inside[0].size, 20.);
+    assert_eq!(inside[0].codicon.as_deref(), Some("search"));
+
+    let mut fallback = QuickInput::new(1, Kind::QuickPick);
+    let mut blank = Button::default();
+    blank.handle = 5;
+    blank.tooltip = Some("Tool".into());
+    let mut image = Button::default();
+    image.handle = 6;
+    image.icon_path = Some(IconPath { light: PathBuf::from("light.svg"), dark: PathBuf::from("dark.svg") });
+    image.tooltip = Some("Image".into());
+    let mut toggled = Button::default();
+    toggled.handle = 7;
+    toggled.codicon = Some("eye".into());
+    toggled.toggle = Some(true);
+    fallback.buttons = vec![blank, image, toggled];
+    let title = title_view(&fallback).unwrap();
+    assert_eq!(title.text, "\u{a0}");
+    assert_eq!(title.right_buttons.len(), 3);
+    assert_eq!(title.right_buttons[0].codicon.as_deref(), Some("blank"));
+    assert_eq!(title.right_buttons[0].tooltip.as_deref(), Some("Tool"));
+    assert_eq!(title.right_buttons[1].codicon, None);
+    let icon_path = title.right_buttons[1].image.as_ref().unwrap();
+    assert_eq!(icon_path.light, PathBuf::from("light.svg"));
+    assert_eq!(icon_path.dark, PathBuf::from("dark.svg"));
+    let toggle = &title.right_buttons[2];
+    assert_eq!(toggle.foreground().primary(), Some("inputOption.activeForeground"));
+    assert_eq!(toggle.background().primary(), Some("inputOption.activeBackground"));
+    assert_eq!(toggle.border().primary(), Some("inputOption.activeBorder"));
+    assert_eq!(toggle.next_toggle(), Some(false));
+    assert_eq!(toggle.foreground().0.len(), 1);
+
+    let mut toggle_off = Button::default();
+    toggle_off.handle = 10;
+    toggle_off.toggle = Some(false);
+    let mut toggle_input = QuickInput::new(1, Kind::QuickPick);
+    toggle_input.buttons = vec![toggle_off];
+    let view = title_buttons(&toggle_input).1;
+    assert_eq!(view[0].foreground().primary(), Some("icon.foreground"));
+    assert_eq!(view[0].background(), ColorKeys::NONE);
+    assert_eq!(view[0].border(), ColorKeys::NONE);
+    assert_eq!(view[0].next_toggle(), Some(true));
+
+    assert_eq!(title_view(&QuickInput::new(1, Kind::QuickPick)), None);
+    let mut only_inline = QuickInput::new(1, Kind::QuickPick);
+    only_inline.buttons = vec![button(8, Some("add"), Some(2))];
+    assert_eq!(title_view(&only_inline), None);
+}
+
+fn headers_and_input_box() {
+    let mut input = multi_pick(&["one", "two", "three"]);
+    let header = header_view(&input, true, true);
+    let ok = header.ok.as_ref().unwrap();
+    assert_eq!(ok.id, "quick-input-ok");
+    assert_eq!(ok.label, "OK");
+    assert!(!ok.secondary);
+    assert_eq!(ok.margin_left, 6.);
+    assert_eq!(ok.height, 26.);
+    assert_eq!(ok.padding_x, 10.);
+    assert_eq!(ok.radius, 4.);
+    assert_eq!(ok.background().primary(), Some("button.background"));
+    assert_eq!(ok.foreground().primary(), Some("button.foreground"));
+    assert_eq!(ok.hover_background().primary(), Some("button.hoverBackground"));
+    assert_eq!(ok.border().primary(), Some("button.border"));
+    let check = header.check_all.as_ref().unwrap();
+    assert!(!check.checked);
+    assert!(!check.mixed);
+    assert_eq!(check.checked_count, 0);
+    assert_eq!(check.pickable_count, 3);
+    assert_eq!(check.size, 18.);
+    assert_eq!(check.margin_top, 4.);
+    assert_eq!(check.checkbox().icon, None);
+    assert!(header.custom.is_none());
+    let input_box = header.input_box.as_ref().unwrap();
+    assert!(input_box.focused);
+    assert_eq!(input_box.count_label.as_deref(), Some("0 Selected"));
+    assert_eq!(input_box.margin_left, 5.);
+    assert_eq!(input_box.height, 25.);
+    assert_eq!(input_box.radius, 4.);
+    assert_eq!(input_box.border.primary(), Some("focusBorder"));
+    assert!(input_box.caret_at_end);
+
+    input.toggle_all();
+    let header = header_view(&input, true, true);
+    let check = header.check_all.as_ref().unwrap();
+    assert!(check.checked);
+    assert!(check.all_checked);
+    assert!(!check.mixed);
+    assert_eq!(check.checked_count, 3);
+    assert_eq!(header.checked_count, 3);
+    assert_eq!(header.input_box.as_ref().unwrap().count_label.as_deref(), Some("3 Selected"));
+    assert_eq!(check.checkbox().icon, Some("check"));
+    assert_eq!(check.checkbox().border().primary(), Some("checkbox.border"));
+    assert_eq!(check.checkbox().background().primary(), Some("checkbox.background"));
+    assert_eq!(check.checkbox().foreground().primary(), Some("checkbox.foreground"));
+
+    input.click_row(input.order[0]);
+    let header = header_view(&input, true, true);
+    let check = header.check_all.as_ref().unwrap();
+    assert!(!check.checked);
+    assert!(check.mixed);
+    assert_eq!(check.checked_count, 2);
+    assert_eq!(check.checkbox().icon, Some("dash"));
+
+    input.hide_check_all = true;
+    assert!(header_view(&input, true, true).check_all.is_none());
+
+    let mut unpickable = QuickInput::new(1, Kind::QuickPick);
+    unpickable.can_select_many = true;
+    unpickable.show();
+    unpickable.set_items(vec![Entry::Item(Item { label: "locked".into(), pickable: false, ..Item::default() })]);
+    let header = header_view(&unpickable, true, true);
+    assert_eq!(header.pickable_count, 0);
+    assert!(!header.all_checked);
+    let check = header.check_all.as_ref().unwrap();
+    assert!(!check.checked);
+    unpickable.toggle_all();
+    let header = header_view(&unpickable, true, true);
+    assert_eq!(header.checked_count, 0);
+    assert!(!header.all_checked);
+
+    let mut single = show_pick(vec![Entry::Item(base("x"))]);
+    assert!(header_view(&single, true, true).ok.is_none());
+    single.ok = Some(true);
+    single.ok_label = Some("Go".into());
+    let header = header_view(&single, true, true);
+    assert_eq!(header.ok.as_ref().unwrap().label, "Go");
+    single.can_select_many = true;
+    single.ok = Some(false);
+    assert!(header_view(&single, true, true).ok.is_none());
+    single.custom_label = Some("Secondary".into());
+    single.custom_secondary = true;
+    let header = header_view(&single, true, true);
+    let custom = header.custom.as_ref().unwrap();
+    assert_eq!(custom.id, "quick-input-custom");
+    assert_eq!(custom.label, "Secondary");
+    assert!(custom.secondary);
+    assert_eq!(custom.background().primary(), Some("button.secondaryBackground"));
+    assert_eq!(custom.foreground().primary(), Some("button.secondaryForeground"));
+    assert_eq!(custom.hover_background().primary(), Some("button.secondaryHoverBackground"));
+
+    let mut with_inline = show_pick(vec![Entry::Item(base("x"))]);
+    with_inline.buttons = vec![button(5, Some("add"), Some(2))];
+    let header = header_view(&with_inline, true, true);
+    assert_eq!(header.inline_buttons.len(), 1);
+    assert_eq!(header.inline_buttons[0].size, 22.);
+    assert_eq!(header.inline_buttons[0].handle, 5);
+
+    let mut hidden = show_pick(vec![Entry::Item(base("x"))]);
+    hidden.hide_input = true;
+    let header = header_view(&hidden, true, true);
+    assert!(header.hide_input);
+    assert!(header.input_box.is_none());
+    assert_eq!(header.padding_x, 0.);
+    assert_eq!(header.padding_top, 0.);
+    assert_eq!(header.padding_bottom, 0.);
+
+    let mut severity = QuickInput::new(1, Kind::InputBox);
+    severity.severity = Severity::Info;
+    let view = input_box_view(&severity, true, true);
+    assert!(view.focused);
+    assert_eq!(view.border.0, &["inputValidation.infoBorder", "focusBorder", "input.border"]);
+    assert_eq!(input_box_view(&severity, false, true).border.0, &["inputValidation.infoBorder", "input.border"]);
+    severity.severity = Severity::Warning;
+    assert_eq!(input_box_view(&severity, true, true).border.primary(), Some("inputValidation.warningBorder"));
+    assert_eq!(input_box_view(&severity, true, false).border.primary(), Some("inputValidation.warningBorder"));
+    severity.severity = Severity::Error;
+    assert_eq!(input_box_view(&severity, true, true).border.primary(), Some("inputValidation.errorBorder"));
+    severity.severity = Severity::Ignore;
+    assert_eq!(input_box_view(&severity, true, true).border.0, &["focusBorder", "input.border"]);
+    assert_eq!(input_box_view(&severity, true, false).border.0, &["input.border"]);
+    severity.list_focused = true;
+    assert!(!input_box_view(&severity, true, true).focused);
+    assert_eq!(input_box_view(&severity, true, true).border.primary(), Some("input.border"));
+
+    let mut typed = QuickInput::new(1, Kind::InputBox);
+    typed.set_value("abc".into());
+    typed.placeholder = Some("Type".into());
+    typed.password = true;
+    typed.input_box.select(1, 2);
+    let view = input_box_view(&typed, true, true);
+    assert_eq!(view.value, "abc");
+    assert_eq!(view.placeholder.as_deref(), Some("Type"));
+    assert!(view.password);
+    assert_eq!(view.selection, (1, 2));
+    assert!(!view.caret_at_end);
+    assert!(view.count_label.is_none());
+    assert_eq!(view.margin_left, 0.);
+}
+
+fn messages_and_progress() {
+    let mut input = show_pick(vec![Entry::Item(base("x"))]);
+    assert!(message_view(&input).is_none());
+    input.prompt = Some("Pick one".into());
+    let message = message_view(&input).unwrap();
+    assert_eq!(message.text, "Pick one");
+    assert_eq!(message.severity, Severity::Ignore);
+    assert_eq!(message.background, None);
+    assert_eq!(message.foreground, None);
+    assert_eq!(message.border, None);
+    assert_eq!(message.margin_x, 6.);
+    assert_eq!(message.margin_top, -1.);
+    assert_eq!(message.padding, 5.);
+    assert_eq!(message.margin_bottom, 0.);
+
+    input.validation_message = Some("Careful".into());
+    input.severity = Severity::Warning;
+    let message = message_view(&input).unwrap();
+    assert_eq!(message.text, "Careful");
+    assert_eq!(message.background, Some("inputValidation.warningBackground"));
+    assert_eq!(message.foreground, Some("inputValidation.warningForeground"));
+    assert_eq!(message.border, Some("inputValidation.warningBorder"));
+    assert_eq!(message.margin_bottom, -2.);
+    input.severity = Severity::Info;
+    assert_eq!(message_view(&input).unwrap().background, Some("inputValidation.infoBackground"));
+    input.severity = Severity::Error;
+    assert_eq!(message_view(&input).unwrap().background, Some("inputValidation.errorBackground"));
+    input.severity = Severity::Ignore;
+    assert_eq!(message_view(&input).unwrap().background, None);
+    assert_eq!(message_view(&input).unwrap().margin_bottom, 0.);
+
+    let mut box_input = QuickInput::new(1, Kind::InputBox);
+    assert_eq!(
+        message_view(&box_input).unwrap().text,
+        "Press 'Enter' to confirm your input or 'Escape' to cancel"
+    );
+    box_input.prompt = Some("Name".into());
+    assert_eq!(
+        message_view(&box_input).unwrap().text,
+        "Name (Press 'Enter' to confirm or 'Escape' to cancel)"
+    );
+    let mut widget = QuickInput::new(1, Kind::Widget);
+    widget.prompt = Some("Widget prompt".into());
+    assert_eq!(message_view(&widget).unwrap().text, "Widget prompt");
+
+    let pick = show_pick(vec![Entry::Item(base("x"))]);
+    assert!(shows_progress(&pick));
+    let mut hidden = show_pick(vec![Entry::Item(base("x"))]);
+    hidden.hide_input = true;
+    assert!(!shows_progress(&hidden));
+    hidden.description = Some("shown".into());
+    assert!(shows_progress(&hidden));
+    let mut input_box = QuickInput::new(1, Kind::InputBox);
+    assert!(shows_progress(&input_box));
+    input_box.hide_input = true;
+    assert!(shows_progress(&input_box));
+    assert!(!shows_progress(&QuickInput::new(1, Kind::Widget)));
+
+    assert!(progress_view(5, true, Some(5)).shown);
+    assert_eq!(progress_view(5, true, Some(5)).height, 2.);
+    assert!(!progress_view(5, true, Some(6)).shown);
+    assert!(!progress_view(5, false, Some(5)).shown);
+    assert!(!progress_view(5, true, None).shown);
+}
+
+fn row_views_and_highlighting() {
+    let rich = Item { label: "$(file) Alpha".into(), description: Some("first".into()), ..Item::default() };
+    let mut other = Item {
+        label: "Beta".into(),
+        detail: Some("line".into()),
+        tooltip: Some("tip".into()),
+        ..Item::default()
+    };
+    other.keybinding = vec![vec!["Ctrl".into(), "P".into()]];
+    other.buttons = vec![
+        Button { handle: 41, codicon: Some("gear".into()), always_visible: false, ..Button::default() },
+        Button { handle: 42, codicon: Some("pin".into()), always_visible: true, ..Button::default() },
+    ];
+    let mut input = show_pick(vec![Entry::Item(rich), Entry::Item(other)]);
+    input.rows[1].label_highlights = vec![1..4];
+    let params = row_params();
+
+    let first = row_view(&input, 0, &params).unwrap();
+    assert_eq!(first.row_index, 0);
+    assert_eq!(first.position, 0);
+    assert!(first.focused);
+    assert!(!first.hovered);
+    assert_eq!(first.height, 22.);
+    assert_eq!(first.total_height, 22.);
+    assert_eq!(first.background.primary(), Some("quickInputList.focusBackground"));
+    assert_eq!(first.foreground.primary(), Some("quickInputList.focusForeground"));
+    assert_eq!(first.outline, RowOutline::Dashed);
+    assert_eq!(first.label.item_icon, None);
+    assert_eq!(first.label.label, vec![icon("file"), texts(" Alpha", false)]);
+    let desc = first.label.description.as_ref().unwrap();
+    assert_eq!(desc.text, "first");
+    assert_eq!(desc.opacity, 1.);
+    assert_eq!(desc.segments, vec![texts("first", false)]);
+    assert_eq!(desc.font_size, Some(DESCRIPTION_FONT_SIZE));
+    assert_eq!(desc.margin_left, DESCRIPTION_MARGIN_LEFT);
+    assert_eq!(desc.icon_size, DESCRIPTION_ICON_SIZE);
+    assert_eq!(first.label.icon_color.primary(), Some("quickInputList.focusIconForeground"));
+    assert_eq!(first.label.highlight_color.primary(), Some("quickInputList.focusHighlightForeground"));
+    assert_eq!(first.label.margin_left, 5.);
+    assert_eq!(first.label.line_height, ROW_HEIGHT);
+    assert_eq!(first.label.icon_size, LABEL_ICON_SIZE);
+    assert_eq!(first.label.icon_margin_right, 6.);
+    assert_eq!(first.label.description_margin_left, DESCRIPTION_MARGIN_LEFT);
+    assert_eq!(first.label.description_font_size, DESCRIPTION_FONT_SIZE);
+    assert!(first.label.text_hovers);
+    assert_eq!(first.aria_label, "file  Alpha, first");
+    assert_eq!(first.tooltip, None);
+    assert!(first.checkbox.is_none());
+    assert!(first.keybinding.is_none());
+    assert_eq!(first.row_buttons.len(), 0);
+    assert!(!first.row_buttons_shown);
+    assert_eq!(first.entry_padding_left, 4.);
+    assert_eq!(first.entry_padding_right, 2.);
+    assert_eq!(first.checkbox_margin_top, 2.);
+    assert_eq!(first.radius, 4.);
+    assert!(first.cursor_pointer);
+
+    let second = row_view(&input, 1, &params).unwrap();
+    assert!(!second.focused);
+    assert!(!second.hovered);
+    assert_eq!(second.height, 44.);
+    assert_eq!(second.background, ColorKeys::NONE);
+    assert_eq!(second.foreground, ColorKeys::NONE);
+    assert_eq!(second.outline, RowOutline::None);
+    assert_eq!(second.label.label, vec![texts("B", false), texts("eta", true)]);
+    assert_eq!(second.label.icon_color.primary(), Some("icon.foreground"));
+    assert_eq!(second.label.highlight_color.primary(), Some("list.highlightForeground"));
+    assert!(!second.label.text_hovers);
+    assert_eq!(second.tooltip.as_deref(), Some("tip"));
+    let detail = second.label.detail.as_ref().unwrap();
+    assert_eq!(detail.text, "line");
+    assert_eq!(detail.opacity, 0.7);
+    assert_eq!(detail.segments, vec![texts("line", false)]);
+    assert_eq!(detail.font_size, None);
+    assert_eq!(second.aria_label, "Beta, line");
+    let kb = second.keybinding.as_ref().unwrap();
+    assert_eq!(kb.chords.len(), 1);
+    assert_eq!(kb.chords[0].len(), 2);
+    assert_eq!(kb.chords[0][0].label, "Ctrl");
+    assert_eq!(kb.chord_gap, CHORD_GAP);
+    assert!(!kb.mixed_border);
+    assert!(!kb.chords[0][0].row_active);
+    assert!(!kb.chords[0][0].focused);
+    assert_eq!(kb.chords[0][0].text_color().primary(), Some("keybindingLabel.foreground"));
+    assert_eq!(kb.chords[0][0].border_color().primary(), Some("keybindingLabel.border"));
+    close(kb.chords[0][0].border_alpha(), 1.);
+    assert_eq!(kb.chords[0][0].background().primary(), Some("keybindingLabel.background"));
+    assert_eq!(kb.chords[0][0].shadow_color().primary(), Some("widget.shadow"));
+    assert_eq!(kb.chords[0][0].bottom_border_color().primary(), Some("keybindingLabel.bottomBorder"));
+    assert_eq!(second.row_buttons.len(), 1);
+    assert_eq!(second.row_buttons[0].handle, 42);
+    assert_eq!(second.row_buttons[0].codicon.as_deref(), Some("pin"));
+    assert_eq!(second.row_buttons[0].size, 20.);
+    assert_eq!(second.row_buttons[0].icon_size, 16.);
+    assert!(second.row_buttons_shown);
+
+    let hovered = RowParams::new(true, Some(1), None, false, ThemeKind::Dark);
+    let second = row_view(&input, 1, &hovered).unwrap();
+    assert!(second.hovered);
+    assert_eq!(second.background.primary(), Some("list.hoverBackground"));
+    assert_eq!(second.row_buttons.len(), 2);
+    assert_eq!(second.row_buttons[0].handle, 41);
+    let kb = second.keybinding.as_ref().unwrap();
+    assert!(kb.mixed_border);
+    assert!(kb.chords[0][0].row_active);
+    assert_eq!(kb.chords[0][0].background(), ColorKeys::NONE);
+    assert_eq!(kb.chords[0][0].border_color().primary(), Some("keybindingLabel.foreground"));
+    close(kb.chords[0][0].border_alpha(), 0.3);
+
+    let high = RowParams::new(true, Some(1), None, false, ThemeKind::HighContrastDark);
+    let second = row_view(&input, 1, &high).unwrap();
+    assert!(!second.keybinding.as_ref().unwrap().mixed_border);
+    assert_eq!(second.keybinding.as_ref().unwrap().chords[0][0].border_color().primary(), Some("keybindingLabel.border"));
+    close(second.keybinding.as_ref().unwrap().chords[0][0].border_alpha(), 1.);
+
+    let focused_list = RowParams::new(true, None, None, true, ThemeKind::Dark);
+    let first = row_view(&input, 0, &focused_list).unwrap();
+    assert_eq!(first.outline, RowOutline::Solid);
+    assert_eq!(first.outline.color().primary(), Some("list.focusOutline"));
+    assert_eq!(RowOutline::Dashed.color().primary(), Some("contrastActiveBorder"));
+    assert_eq!(RowOutline::None.color(), ColorKeys::NONE);
+
+    let not_interactive = RowParams::new(false, None, None, false, ThemeKind::Dark);
+    let second = row_view(&input, 1, &not_interactive).unwrap();
+    assert_eq!(second.tooltip, None);
+    assert!(!second.label.text_hovers);
+
+    let empty = show_pick(vec![]);
+    assert_eq!(row_view(&empty, 0, &params), None);
+    assert_eq!(row_view(&input, 5, &params), None);
+}
+
+fn row_checkbox_header_and_separator() {
+    let mut editable = base("Editable");
+    editable.label_highlights.clear();
+    let mut locked = base("Locked");
+    locked.pickable = false;
+    let mut input = QuickInput::new(1, Kind::QuickPick);
+    input.can_select_many = true;
+    input.show();
+    input.set_items(vec![Entry::Item(editable), Entry::Item(locked)]);
+    input.events.clear();
+    let params = row_params();
+    let first = row_view(&input, 0, &params).unwrap();
+    assert_eq!(first.checkbox.as_ref().unwrap().checked, false);
+    assert_eq!(first.checkbox.as_ref().unwrap().icon, None);
+    assert!(first.checkbox_pickable);
+    assert_eq!(first.checkbox_margin_top, 2.);
+    let second = row_view(&input, 1, &params).unwrap();
+    assert!(!second.checkbox_pickable);
+    input.click_row(0);
+    let first = row_view(&input, 0, &params).unwrap();
+    assert!(first.checkbox.as_ref().unwrap().checked);
+    assert_eq!(first.checkbox.as_ref().unwrap().icon, Some("check"));
+
+    let sections = show_pick(vec![
+        Entry::Separator(Some("One".into())),
+        Entry::Item(base("Alpha")),
+        Entry::Separator(Some("Two".into())),
+        Entry::Item(base("Beta")),
+    ]);
+    let first = row_view(&sections, 0, &params).unwrap();
+    assert_eq!(first.separator.as_ref().unwrap().text, "One");
+    assert!(!first.entry_top_border);
+    assert_eq!(first.separator.as_ref().unwrap().color.primary(), Some("quickInputList.focusForeground"));
+    assert_eq!(first.separator.as_ref().unwrap().margin_right, 2.);
+    let second = row_view(&sections, 1, &params).unwrap();
+    let separator = second.separator.as_ref().unwrap();
+    assert_eq!(separator.text, "Two");
+    assert_eq!(separator.text_size, 11.);
+    assert_eq!(separator.margin_left, 4.);
+    assert_eq!(separator.margin_right, 2.);
+    assert_eq!(separator.color.primary(), Some("descriptionForeground"));
+    assert!(second.entry_top_border);
+    assert_eq!(second.entry_top_border_color.primary(), Some("pickerGroup.border"));
+
+    let with_header = show_pick(vec![
+        Entry::Item(base("Root")),
+        Entry::Header(Header {
+            handle: 77,
+            label: "Group".into(),
+            description: Some("more".into()),
+            buttons: vec![Button { handle: 5, codicon: Some("gear".into()), ..Button::default() }],
+        }),
+        Entry::Item(base("Child")),
+    ]);
+    let child = row_view(&with_header, 1, &params).unwrap();
+    assert_eq!(child.height, 22.);
+    assert_eq!(child.total_height, 52.);
+    let header = child.header.as_ref().unwrap();
+    assert_eq!(header.handle, 77);
+    assert_eq!(header.label, "Group");
+    assert_eq!(header.description.as_deref(), Some("more"));
+    assert_eq!(header.height, 30.);
+    assert_eq!(header.padding_left, 9.);
+    assert_eq!(header.padding_right, 2.);
+    assert_eq!(header.text_size, 12.);
+    assert!(header.label_semibold);
+    assert_eq!(header.description_margin_left, 5.4);
+    assert_eq!(header.description_text_size, 10.8);
+    assert_eq!(header.color.primary(), Some("descriptionForeground"));
+    assert_eq!(header.border_color.primary(), Some("pickerGroup.border"));
+    assert!(header.border_top);
+    assert!(!header.buttons_shown);
+    assert!(header.buttons.is_empty());
+
+    let hovered_row = RowParams::new(true, Some(1), None, false, ThemeKind::Dark);
+    let child = row_view(&with_header, 1, &hovered_row).unwrap();
+    let header = child.header.as_ref().unwrap();
+    assert!(header.buttons_shown);
+    assert_eq!(header.buttons.len(), 1);
+    assert_eq!(header.buttons[0].handle, 5);
+    assert_eq!(header.buttons[0].codicon.as_deref(), Some("gear"));
+    assert_eq!(header.buttons[0].size, 20.);
+
+    let hovered_header = RowParams::new(true, None, Some(1), false, ThemeKind::Dark);
+    let child = row_view(&with_header, 1, &hovered_header).unwrap();
+    assert!(child.header.as_ref().unwrap().buttons_shown);
+    assert!(!child.hovered);
+
+    let mut focused_child = with_header.clone();
+    focused_child.focus(Focus::Last, 0);
+    let child = row_view(&focused_child, 1, &params).unwrap();
+    assert!(child.focused);
+    assert!(child.header.as_ref().unwrap().buttons_shown);
+
+    let root = row_view(&with_header, 0, &params).unwrap();
+    assert!(root.header.is_none());
+}
+
+fn row_icon_and_passthrough_fields() {
+    let passthrough = show_pick(vec![Entry::Item(Item {
+        label: "x".into(),
+        icon: Some("file".into()),
+        icon_path: Some(IconPath { light: PathBuf::from("light.svg"), dark: PathBuf::from("dark.svg") }),
+        file_icon: Some(PathBuf::from("/a.ts")),
+        folder_icon: true,
+        root_folder_icon: false,
+        language_icon: Some("typescript".into()),
+        icon_color: Some("terminal.ansiRed".into()),
+        ..Item::default()
+    })]);
+    let row = row_view(&passthrough, 0, &row_params()).unwrap();
+    assert_eq!(row.label.item_icon, Some(RowIcon::Codicon { name: "file".into(), spin: false }));
+    assert_eq!(row.label.file_icon, Some(PathBuf::from("/a.ts")));
+    assert!(row.label.file_icon_folder);
+    assert!(!row.label.file_icon_root);
+    assert_eq!(row.label.language_icon.as_deref(), Some("typescript"));
+    assert_eq!(row.label.icon_color_override.as_deref(), Some("terminal.ansiRed"));
+
+    let image = show_pick(vec![Entry::Item(Item {
+        label: "x".into(),
+        icon_path: Some(IconPath { light: PathBuf::from("light.svg"), dark: PathBuf::from("dark.svg") }),
+        ..Item::default()
+    })]);
+    let row = row_view(&image, 0, &row_params()).unwrap();
+    let icon = row.label.item_icon.as_ref().unwrap();
+    assert_eq!(icon.image_path(ThemeKind::Dark), Some(&PathBuf::from("dark.svg")));
+    assert_eq!(icon.image_path(ThemeKind::Light), Some(&PathBuf::from("light.svg")));
+    assert_eq!(icon.image_path(ThemeKind::HighContrastLight), Some(&PathBuf::from("light.svg")));
+    assert_eq!(icon.image_path(ThemeKind::HighContrastDark), Some(&PathBuf::from("dark.svg")));
+    assert_eq!(RowIcon::Codicon { name: "x".into(), spin: false }.image_path(ThemeKind::Dark), None);
+
+    let aria = show_pick(vec![Entry::Item(Item {
+        label: "Visible".into(),
+        aria_label: Some("Spoken".into()),
+        ..Item::default()
+    })]);
+    let row = row_view(&aria, 0, &row_params()).unwrap();
+    assert_eq!(row.aria_label, "Spoken");
+
+    let selected = show_pick(vec![Entry::Item(Item {
+        label: "struck".into(),
+        description: Some("description".into()),
+        strikethrough: true,
+        italic: true,
+        ..Item::default()
+    })]);
+    let row = row_view(&selected, 0, &row_params()).unwrap();
+    assert!(row.label.label_strikethrough);
+    assert!(row.label.label_italic);
+    let description = row.label.description.as_ref().unwrap();
+    assert!(description.strikethrough);
+    assert!(description.italic);
+}
+
+fn list_geometry_and_scroll() {
+    close(scroll_top_px(&[22., 44., 22.], ScrollOffset { item_ix: 1, offset_in_item: 5. }), 27.);
+    close(scroll_top_px(&[22., 44., 22.], ScrollOffset { item_ix: 99, offset_in_item: 1. }), 89.);
+    close(scroll_top_px(&[], ScrollOffset::default()), 0.);
+
+    assert_eq!(reveal_row(&[22., 44., 22.], 2, 30., 0.), Some(ScrollOffset { item_ix: 1, offset_in_item: 36. }));
+    assert_eq!(reveal_row(&[22., 44., 22.], 0, 30., 50.), Some(ScrollOffset { item_ix: 0, offset_in_item: 0. }));
+    assert_eq!(reveal_row(&[22., 44., 22.], 1, 100., 10.), None);
+    assert_eq!(reveal_row(&[22., 44., 22.], 3, 30., 0.), None);
+    assert_eq!(reveal_row(&[0., 22.], 1, 10., 0.), Some(ScrollOffset { item_ix: 1, offset_in_item: 12. }));
+    assert_eq!(reveal_row(&[22.], 0, 100., 0.), None);
+    assert_eq!(
+        reveal_row_from(&[22., 44., 22.], 2, 30., ScrollOffset::default()),
+        Some(ScrollOffset { item_ix: 1, offset_in_item: 36. })
+    );
+
+    assert!(list_padding_cover(&[22., 22.], 44.));
+    assert!(!list_padding_cover(&[22., 22.], 30.));
+    assert!(list_padding_cover(&[], 10.));
+    assert!(!list_padding_cover(&[22., 44., 22.], 50.));
+
+    let input = show_pick((0..10).map(|index| Entry::Item(base(&format!("row {index}")))).collect());
+    let geometry = list_geometry(&input, 400., 0.);
+    assert_eq!(geometry.max_height, 138.);
+    assert_eq!(geometry.height, 138.);
+    assert_eq!(geometry.content_height, 145.);
+    assert_eq!(geometry.scroll_top, 0.);
+    assert_eq!(geometry.render_bottom, 138.);
+    assert_eq!(geometry.side_padding, 6.);
+    assert_eq!(geometry.bottom_padding, 7.);
+    assert!(!geometry.hidden_input);
+    assert_eq!(geometry.top_margin, 0.);
+    assert_eq!(geometry.bottom_margin, 0.);
+    assert_eq!(geometry.line_height, 22.);
+    assert!(!geometry.padding_cover);
+
+    let tall = list_geometry(&input, 4000., 0.);
+    assert_eq!(tall.height, 220.);
+    assert_eq!(tall.content_height, 227.);
+    assert!(tall.padding_cover);
+    assert_eq!(tall.heights, vec![22.; 10]);
+
+    let short = list_geometry(&input, 50., 0.);
+    assert_eq!(short.max_height, 6.);
+    assert_eq!(short.height, 6.);
+    assert_eq!(short.render_bottom, 6.);
+    assert!(!short.padding_cover);
+
+    let mut hidden = show_pick(vec![Entry::Item(base("x"))]);
+    hidden.hide_input = true;
+    let geometry = list_geometry(&hidden, 1000., 0.);
+    assert!(geometry.hidden_input);
+    assert_eq!(geometry.top_margin, 4.);
+    assert_eq!(geometry.bottom_margin, 4.);
+    assert_eq!(geometry.height, 22.);
+
+    let empty = show_pick(vec![]);
+    let geometry = list_geometry(&empty, 1000., 0.);
+    assert_eq!(geometry.heights, Vec::<f32>::new());
+    assert_eq!(geometry.height, 0.);
+    assert_eq!(geometry.content_height, 7.);
+    assert!(geometry.padding_cover);
+    assert_eq!(geometry.render_bottom, 0.);
+
+    let scrolled = list_geometry(&input, 400., 25.);
+    assert_eq!(scrolled.scroll_top, 25.);
+    assert_eq!(scrolled.render_bottom, 163.);
+}
+
+fn list_state_sync_and_reveal() {
+    let mut input = show_pick(vec![Entry::Item(base("a")), Entry::Item(base("b")), Entry::Item(base("c"))]);
+    let mut list = QuickListState::new();
+    assert_eq!(list.row_count(), 0);
+    assert!(list.sync(&input));
+    assert_eq!(list.listed_input(), Some(input.id));
+    assert_eq!(list.listed_order(), &[0, 1, 2]);
+    assert_eq!(list.listed_updates(), input.list_updates);
+    assert_eq!(list.row_count(), 3);
+    assert_eq!(list.scroll(), ScrollOffset::default());
+    assert!(!list.sync(&input));
+
+    list.set_scroll(ScrollOffset { item_ix: 1, offset_in_item: 5. });
+    close(list.scroll_top_px(&row_heights(&input)), 27.);
+    input.keep_scroll_position = true;
+    input.set_items(vec![Entry::Item(base("a")), Entry::Item(base("b")), Entry::Item(base("c"))]);
+    input.events.clear();
+    assert!(list.sync(&input));
+    assert_eq!(list.scroll(), ScrollOffset { item_ix: 1, offset_in_item: 5. });
+    assert_eq!(list.revealed(), Some(0));
+    assert!(!list.sync(&input));
+    input.keep_scroll_position = false;
+    input.set_items(vec![Entry::Item(base("a")), Entry::Item(base("b")), Entry::Item(base("c"))]);
+    input.events.clear();
+    assert!(list.sync(&input));
+    assert_eq!(list.scroll(), ScrollOffset::default());
+    assert_eq!(list.revealed(), None);
+
+    let mut paged = show_pick((0..10).map(|index| Entry::Item(base(&format!("row {index}")))).collect());
+    let mut state = QuickListState::new();
+    assert!(state.sync(&paged));
+    assert!(state.reveal_focused(&paged, 60.));
+    assert_eq!(state.revealed(), Some(0));
+    assert_eq!(state.scroll(), ScrollOffset::default());
+    assert!(!state.reveal_focused(&paged, 60.));
+
+    paged.focus(Focus::Last, 0);
+    assert!(state.reveal_focused(&paged, 60.));
+    assert_eq!(state.revealed(), Some(9));
+    assert_eq!(state.scroll(), ScrollOffset { item_ix: 7, offset_in_item: 6. });
+    close(state.scroll_top_px(&row_heights(&paged)), 160.);
+    assert!(!state.sync(&paged));
+
+    state.clear_revealed();
+    assert_eq!(state.revealed(), None);
+    assert!(state.reveal_focused(&paged, 60.));
+    assert_eq!(state.revealed(), Some(9));
+    assert_eq!(state.scroll(), ScrollOffset { item_ix: 7, offset_in_item: 6. });
+
+    paged.focus(Focus::First, 0);
+    assert!(state.reveal_focused(&paged, 60.));
+    assert_eq!(state.revealed(), Some(0));
+    assert_eq!(state.scroll(), ScrollOffset { item_ix: 0, offset_in_item: 0. });
+
+    let unfocused = multi_pick(&["a", "b", "c", "d", "e", "f", "g"]);
+    let mut none_state = QuickListState::new();
+    none_state.sync(&unfocused);
+    assert_eq!(unfocused.focused, None);
+    assert!(!none_state.reveal_focused(&unfocused, 60.));
+
+    state.reset();
+    assert_eq!(state.listed_input(), None);
+    assert_eq!(state.row_count(), 0);
+    assert_eq!(state.scroll(), ScrollOffset::default());
+    assert_eq!(state.revealed(), None);
+
+    let mut changing = show_pick(vec![Entry::Item(base("one"))]);
+    let mut change_state = QuickListState::new();
+    change_state.sync(&changing);
+    change_state.set_scroll(ScrollOffset { item_ix: 0, offset_in_item: 5. });
+    changing.keep_scroll_position = true;
+    changing.set_items(vec![Entry::Item(base("one")), Entry::Item(base("two"))]);
+    changing.events.clear();
+    assert!(change_state.sync(&changing));
+    assert_eq!(change_state.row_count(), 2);
+    assert_eq!(change_state.scroll(), ScrollOffset { item_ix: 0, offset_in_item: 5. });
+    assert_eq!(change_state.listed_order(), &[0, 1]);
+}
+
+fn controller_lifecycle_and_events() {
+    let mut controller = QuickInputs::new();
+    assert!(controller.current().is_none());
+    let first = controller.add(QuickInput::new(0, Kind::QuickPick));
+    let second = controller.add(QuickInput::new(0, Kind::InputBox));
+    assert_eq!(first, 1);
+    assert_eq!(second, 2);
+    assert_eq!(controller.get(first).unwrap().id, first);
+    assert_eq!(controller.get(99).map(|input| input.id), None);
+    assert_eq!(controller.inputs().len(), 2);
+
+    let outcome = controller.show(first, Some(77));
+    assert_eq!(outcome, ShowOutcome { shown: true, hid_previous: false, opened: true });
+    assert_eq!(controller.opened(), 1);
+    assert_eq!(controller.visible_id(), Some(first));
+    assert!(controller.is_focused());
+    assert!(controller.current().unwrap().visible);
+    assert_eq!(controller.show(first, Some(88)), ShowOutcome::default());
+    assert_eq!(controller.opened(), 1);
+
+    let outcome = controller.show(second, None);
+    assert_eq!(outcome, ShowOutcome { shown: true, hid_previous: true, opened: false });
+    assert_eq!(controller.opened(), 1);
+    assert!(!controller.get(first).unwrap().visible);
+    assert!(controller.get(second).unwrap().visible);
+    assert!(controller.get(first).unwrap().events.iter().any(|event| matches!(event, Event::Hide)));
+
+    let missing = controller.show(999, None);
+    assert!(!missing.shown);
+    assert!(missing.hid_previous);
+    assert_eq!(controller.visible_id(), None);
+
+    let mut controller = QuickInputs::new();
+    let id = controller.add(QuickInput::new(0, Kind::QuickPick));
+    assert!(controller.show(id, Some(77)).opened);
+    let hide = controller.hide(true);
+    assert_eq!(hide, HideOutcome { hidden: true, restore_focus: true, previous_focus: Some(77) });
+    assert!(!controller.is_focused());
+    assert_eq!(controller.visible_id(), None);
+    assert!(controller.closing().is_some());
+    assert!(controller.closing().unwrap().visible);
+    assert!(!controller.get(id).unwrap().visible);
+    assert_eq!(controller.hide(true), HideOutcome::default());
+    assert!(controller.clear_closing());
+    assert!(controller.closing().is_none());
+    assert!(!controller.clear_closing());
+
+    assert!(controller.show(id, Some(88)).shown);
+    let hide = controller.hide(false);
+    assert!(hide.hidden);
+    assert!(!hide.restore_focus);
+    assert_eq!(hide.previous_focus, None);
+
+    assert!(controller.show(id, Some(99)).shown);
+    assert!(controller.hide_by_id(id, true).restore_focus);
+    assert_eq!(controller.hide_by_id(id, true), HideOutcome::default());
+    assert!(controller.show(id, None).shown);
+    assert_eq!(controller.hide_by_id(999, true), HideOutcome::default());
+    assert_eq!(controller.visible_id(), Some(id));
+
+    controller.set_focused(false);
+    assert!(controller.focus_lost());
+    assert_eq!(controller.visible_id(), None);
+    controller.set_focused(true);
+    assert!(controller.show(id, None).shown);
+    controller.get_mut(id).unwrap().ignore_focus_out = true;
+    controller.set_focused(false);
+    assert!(!controller.focus_lost());
+    assert_eq!(controller.visible_id(), Some(id));
+    controller.set_focused(true);
+    assert!(!controller.focus_lost());
+    assert_eq!(controller.visible_id(), Some(id));
+
+    controller.remove(id);
+    assert!(controller.get(id).is_none());
+}
+
+fn controller_events_busy_hover_and_drag() {
+    let mut controller = QuickInputs::new();
+    let first = controller.add(QuickInput::new(0, Kind::QuickPick));
+    let second = controller.add(QuickInput::new(0, Kind::InputBox));
+    controller.get_mut(first).unwrap().set_value("a".into());
+    controller.get_mut(second).unwrap().set_value("b".into());
+    let events = controller.take_events();
+    assert_eq!(events.len(), 2);
+    assert!(matches!(&events[0], (id, Event::ChangeValue(value)) if *id == first && value == "a"));
+    assert!(matches!(&events[1], (id, Event::ChangeValue(value)) if *id == second && value == "b"));
+    assert!(controller.take_events().is_empty());
+
+    let mut controller = QuickInputs::new();
+    let id = controller.add(QuickInput::new(0, Kind::QuickPick));
+    assert!(controller.show(id, Some(11)).shown);
+    let disposed = controller.dispose(id);
+    assert!(disposed.hide.hidden);
+    assert_eq!(disposed.hide.previous_focus, Some(11));
+    assert!(disposed.events.iter().any(|(event_id, event)| *event_id == id && matches!(event, Event::Hide)));
+    assert!(controller.get(id).is_none());
+    assert_eq!(controller.visible_id(), None);
+
+    let mut controller = QuickInputs::new();
+    let id = controller.add(QuickInput::new(0, Kind::QuickPick));
+    assert!(controller.show(id, None).shown);
+    assert!(!controller.sync_busy());
+    controller.get_mut(id).unwrap().busy = true;
+    assert!(controller.sync_busy());
+    assert_eq!(controller.busy_id(), Some(id));
+    assert!(!controller.busy_shown());
+    assert!(!controller.advance_busy(799));
+    assert_eq!(controller.busy_elapsed_ms(), 799);
+    assert!(controller.advance_busy(1));
+    assert!(controller.busy_shown());
+    assert_eq!(controller.busy_elapsed_ms(), 800);
+    assert!(!controller.advance_busy(5));
+    assert_eq!(controller.busy_elapsed_ms(), 805);
+    controller.get_mut(id).unwrap().busy = false;
+    assert!(controller.sync_busy());
+    assert_eq!(controller.busy_id(), None);
+    assert!(!controller.busy_shown());
+    assert_eq!(controller.busy_elapsed_ms(), 0);
+    assert!(!controller.advance_busy(5));
+    assert!(!controller.sync_busy());
+
+    let mut controller = QuickInputs::new();
+    assert!(!controller.hover_row(1, false));
+    assert!(controller.hover_row(1, true));
+    assert_eq!(controller.hovered(), Some(1));
+    assert!(!controller.hover_row(1, true));
+    assert!(controller.hover_row(2, true));
+    assert_eq!(controller.hovered(), Some(2));
+    assert!(!controller.hover_row(1, false));
+    assert_eq!(controller.hovered(), Some(2));
+    assert!(controller.hover_row(2, false));
+    assert_eq!(controller.hovered(), None);
+    assert!(controller.hover_header(5, true));
+    assert_eq!(controller.hovered_header(), Some(5));
+    assert!(controller.hover_header(5, false));
+    assert_eq!(controller.hovered_header(), None);
+    controller.set_hovered(Some(3));
+    controller.set_hovered_header(Some(4));
+    assert_eq!(controller.hovered(), Some(3));
+    assert_eq!(controller.hovered_header(), Some(4));
+
+    let mut controller = QuickInputs::new();
+    controller.add(QuickInput::new(0, Kind::QuickPick));
+    controller.set_bounds(WidgetBounds { x: 100., y: 50., width: 600., height: 200. });
+    assert_eq!(controller.bounds(), WidgetBounds { x: 100., y: 50., width: 600., height: 200. });
+    assert!(!controller.drag_start((150., 70.), 1, 1.));
+    assert_eq!(controller.drag_offset(), Some((51., 21.)));
+    assert!(controller.is_dragging());
+    let state = controller.drag_to((400., 300.), (1000., 800.)).unwrap();
+    assert_eq!(state, dragged_view_state((400., 300.), (51., 21.), (1000., 800.), (600., 200.)));
+    assert_eq!(controller.view_state(), Some(state));
+    assert!(controller.drag_end());
+    assert!(!controller.is_dragging());
+    assert!(controller.drag_to((100., 100.), (1000., 800.)).is_none());
+    assert!(controller.drag_start((300., 300.), 2, 0.));
+    assert_eq!(controller.view_state(), None);
+    assert!(!controller.is_dragging());
+
+    let state = controller.set_alignment(true, (1000., 800.));
+    assert_eq!(controller.view_state(), Some(state));
+    assert_eq!(controller.alignment((1000., 800.)), Some("center"));
+    controller.set_alignment(false, (1000., 800.));
+    assert_eq!(controller.alignment((1000., 800.)), Some("top"));
+    controller.set_view_state(Some(ViewState { top: Some(0.5), left: Some(0.5) }));
+    assert_eq!(controller.alignment((1000., 800.)), None);
+
+    controller.load_view_state(Some("{\"top\":0.25,\"left\":0.5}"));
+    assert_eq!(controller.view_state(), Some(ViewState { top: Some(0.25), left: Some(0.5) }));
+    let json = controller.view_state_json().unwrap();
+    assert_eq!(view_state_from_json(Some(&json)), controller.view_state());
+    controller.load_view_state(None);
+    assert_eq!(controller.view_state(), None);
+    assert_eq!(controller.view_state_json(), None);
+    controller.set_view_state(Some(ViewState::default()));
+    assert_eq!(controller.view_state_json(), Some("{}".to_owned()));
+}
+
+fn controller_list_helpers() {
+    let mut controller = QuickInputs::new();
+    let id = controller.add(QuickInput::new(0, Kind::QuickPick));
+    assert!(controller.show(id, None).shown);
+    controller
+        .get_mut(id)
+        .unwrap()
+        .set_items(vec![Entry::Item(base("a")), Entry::Item(base("b")), Entry::Item(base("c"))]);
+    controller.take_events();
+    let input = controller.current().unwrap().clone();
+    assert_eq!(input.order, vec![0, 1, 2]);
+    assert_eq!(input.focused, Some(0));
+    assert!(controller.list_state_mut().sync(&input));
+    assert_eq!(controller.scroll_top(), 0.);
+    controller.list_state_mut().set_scroll(ScrollOffset { item_ix: 1, offset_in_item: 5. });
+    close(controller.scroll_top(), 27.);
+
+    let params = RowParams::new(true, None, None, true, ThemeKind::Dark);
+    let views = controller.list_row_views(controller.current().unwrap(), &params);
+    assert_eq!(views.len(), 3);
+    assert!(views[0].focused);
+    assert_eq!(views[0].outline, RowOutline::Solid);
+    assert_eq!(views[1].row_index, 1);
+
+    let input = controller.current().unwrap().clone();
+    assert!(controller.list_state_mut().reveal_focused(&input, 30.));
+    assert_eq!(controller.list_state().revealed(), Some(0));
+}
+
+fn context_keys_and_quick_widget_input() {
+    assert_eq!(quick_input_type(Kind::QuickPick), "quickPick");
+    assert_eq!(quick_input_type(Kind::InputBox), "inputBox");
+    assert_eq!(quick_input_type(Kind::Widget), "quickWidget");
+
+    let mut input = QuickInput::new(1, Kind::QuickPick);
+    input.set_value("abc".into());
+    let context = quick_input_context(&input, true);
+    assert!(context.in_quick_open);
+    assert!(context.in_quick_input);
+    assert!(context.input_focus);
+    assert_eq!(context.quick_input_type, "quickPick");
+    assert!(context.cursor_at_end_of_quick_input_box);
+    let unfocused = quick_input_context(&input, false);
+    assert!(unfocused.in_quick_open);
+    assert!(!unfocused.in_quick_input);
+    assert!(!unfocused.input_focus);
+    assert!(!unfocused.cursor_at_end_of_quick_input_box);
+    input.input_box.select(0, 1);
+    assert!(!quick_input_context(&input, true).cursor_at_end_of_quick_input_box);
+    input.input_box.select(3, 3);
+    assert!(quick_input_context(&input, true).cursor_at_end_of_quick_input_box);
+    input.list_focused = true;
+    assert!(!quick_input_context(&input, true).input_focus);
+    input.list_focused = false;
+    input.hide_input = true;
+    assert!(!quick_input_context(&input, true).input_focus);
+    let box_context = quick_input_context(&QuickInput::new(1, Kind::InputBox), true);
+    assert_eq!(box_context.quick_input_type, "inputBox");
+    let widget_context = quick_input_context(&QuickInput::new(1, Kind::Widget), true);
+    assert_eq!(widget_context.quick_input_type, "quickWidget");
+}
+
+fn widget_views() {
+    assert_eq!(widget_mode(false, false, false), None);
+    assert_eq!(widget_mode(false, false, true), None);
+    assert_eq!(widget_mode(true, false, true), Some(WidgetMode::Interactive));
+    assert_eq!(widget_mode(false, true, false), Some(WidgetMode::Closing));
+    assert_eq!(widget_mode(false, true, true), None);
+    assert_eq!(widget_mode(true, true, true), Some(WidgetMode::Interactive));
+    assert_eq!(widget_mode(true, true, false), Some(WidgetMode::Interactive));
+
+    let mut input = show_pick(vec![Entry::Item(base("Alpha")), Entry::Item(item("Beta", Some("d"), Some("long")))]);
+    input.title = Some("Palette".into());
+    input.description = Some("description".into());
+    input.prompt = Some("Choose".into());
+    input.busy = true;
+    let params = WidgetParams {
+        window: (1000., 800.),
+        view_state: None,
+        has_widget_border: true,
+        frosted: false,
+        reduced_motion: false,
+        root_focused: true,
+        busy_shown: true,
+        busy_id: Some(input.id),
+        scroll_top: 0.,
+        elapsed_ms: 0.,
+    };
+    let view = widget_view(&input, WidgetMode::Interactive, &params);
+    assert_eq!(view.mode, WidgetMode::Interactive);
+    assert_eq!(view.width, 600.);
+    assert_eq!(view.outer_width, 602.);
+    assert_eq!(view.top, 6.);
+    assert_eq!(view.left, 200.);
+    assert_eq!(view.radius, 8.);
+    assert_eq!(view.border_width, 1.);
+    assert_eq!(view.background.primary(), Some("quickInput.background"));
+    assert_eq!(view.foreground.primary(), Some("quickInput.foreground"));
+    assert_eq!(view.border.primary(), Some("widget.border"));
+    assert!(view.animations);
+    close(view.opacity, 0.);
+    assert_eq!(view.title.as_ref().unwrap().text, "Palette");
+    assert_eq!(view.description.as_deref(), Some("description"));
+    assert!(view.header.is_some());
+    assert!(view.message.is_some());
+    assert_eq!(view.message.as_ref().unwrap().text, "Choose");
+    let progress = view.progress.unwrap();
+    assert!(progress.shown);
+    assert_eq!(progress.height, 2.);
+    let list = view.list.as_ref().unwrap();
+    assert_eq!(list.heights, vec![22., 44.]);
+    assert_eq!(list.height, 66.);
+    assert_eq!(list.content_height, 73.);
+    assert!(view.drag_tracking);
+    assert!(!view.tracks_list_focus);
+    assert!(!view.tracks_widget_focus);
+    assert_eq!(view.shadow_blur_radius, WIDGET_SHADOW_BLUR);
+    assert_eq!(view.shadow_color, WIDGET_SHADOW_COLOR);
+
+    let mut done = params;
+    done.elapsed_ms = 250.;
+    assert_eq!(widget_view(&input, WidgetMode::Interactive, &done).opacity, 1.);
+    let closing = widget_view(&input, WidgetMode::Closing, &done);
+    assert_eq!(closing.opacity, 0.);
+    assert!(!closing.drag_tracking);
+    let mut close_start = params;
+    close_start.elapsed_ms = 0.;
+    assert_eq!(widget_view(&input, WidgetMode::Closing, &close_start).opacity, 1.);
+    close(widget_view(&input, WidgetMode::Closing, &close_start).opacity, close_opacity(0.));
+
+    let mut frosted = params;
+    frosted.frosted = true;
+    let view = widget_view(&input, WidgetMode::Interactive, &frosted);
+    assert!(!view.animations);
+    assert_eq!(view.opacity, 1.);
+    assert!(view.frosted);
+    let mut reduced = params;
+    reduced.reduced_motion = true;
+    assert_eq!(widget_view(&input, WidgetMode::Interactive, &reduced).opacity, 1.);
+    assert!(!widget_view(&input, WidgetMode::Interactive, &reduced).animations);
+
+    let mut borderless = params;
+    borderless.has_widget_border = false;
+    let view = widget_view(&input, WidgetMode::Interactive, &borderless);
+    assert_eq!(view.outer_width, 600.);
+    assert_eq!(view.border_width, 0.);
+    let mut custom = params;
+    custom.window = (500., 600.);
+    custom.view_state = Some(ViewState { top: Some(0.25), left: Some(0.5) });
+    let view = widget_view(&input, WidgetMode::Interactive, &custom);
+    assert_eq!(view.width, 310.);
+    assert_eq!(view.top, 150.);
+    close(view.left, 95.);
+    let mut scrolled = params;
+    scrolled.scroll_top = 10.;
+    assert_eq!(widget_view(&input, WidgetMode::Interactive, &scrolled).list.unwrap().render_bottom, 76.);
+
+    let mut hidden = input;
+    hidden.hide_input = true;
+    let view = widget_view(&hidden, WidgetMode::Interactive, &params);
+    assert!(view.tracks_list_focus);
+    assert!(view.header.as_ref().unwrap().input_box.is_none());
+    assert!(view.message.is_some());
+
+    let mut widget = QuickInput::new(1, Kind::Widget);
+    widget.title = Some("Widget".into());
+    widget.description = Some("d".into());
+    widget.prompt = Some("p".into());
+    let view = widget_view(&widget, WidgetMode::Interactive, &params);
+    assert!(view.title.is_some());
+    assert!(view.header.is_none());
+    assert!(view.message.is_none());
+    assert!(view.list.is_none());
+    assert!(view.progress.is_none());
+    assert!(view.tracks_widget_focus);
+    assert!(!view.tracks_list_focus);
+    assert_eq!(view.description.as_deref(), Some("d"));
+
+    let mut input_box = QuickInput::new(1, Kind::InputBox);
+    input_box.show();
+    let view = widget_view(&input_box, WidgetMode::Interactive, &params);
+    assert!(view.header.is_some());
+    assert!(view.list.is_none());
+    assert!(view.progress.is_some());
+    assert!(!view.tracks_widget_focus);
+    assert!(view.header.as_ref().unwrap().input_box.is_some());
+
+    let empty_pick = show_pick(vec![]);
+    let view = widget_view(&empty_pick, WidgetMode::Interactive, &params);
+    assert_eq!(view.list.as_ref().unwrap().height, 0.);
+    assert!(view.list.as_ref().unwrap().padding_cover);
+}
+
+pub fn run() {
+    geometry_and_heights();
+    placement_alignment_and_drag();
+    view_state_json_round_trip();
+    frosted_animation_and_progress();
+    icon_parsing();
+    highlighted_label_segments();
+    button_labels();
+    aria_labels();
+    titles_and_buttons();
+    headers_and_input_box();
+    messages_and_progress();
+    row_views_and_highlighting();
+    row_checkbox_header_and_separator();
+    row_icon_and_passthrough_fields();
+    list_geometry_and_scroll();
+    list_state_sync_and_reveal();
+    controller_lifecycle_and_events();
+    controller_events_busy_hover_and_drag();
+    controller_list_helpers();
+    context_keys_and_quick_widget_input();
+    widget_views();
+}
