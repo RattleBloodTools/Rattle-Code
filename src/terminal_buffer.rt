@@ -76,4 +76,103 @@ impl TerminalBuffer {
         let text = String::from_utf8_lossy(bytes);
         self.write_str(&text);
     }
+
+    pub fn write_str(&mut self, text: &str) {
+        let mut chars = text.chars().peekable();
+        while let Some(ch) = chars.next() {
+            match ch {
+                '\n' => self.line_feed(),
+                '\r' => self.cursor_col = 0,
+                '\t' => {
+                    let next = ((self.cursor_col / TAB_STOP) + 1) * TAB_STOP;
+                    while self.cursor_col < next.min(self.cols) {
+                        self.put(' ');
+                    }
+                }
+                '\u{0008}' => {
+                    if self.cursor_col > 0 {
+                        self.cursor_col -= 1;
+                    }
+                }
+                '\u{001b}' => self.consume_escape(&mut chars),
+                c if c.is_control() => {}
+                c => self.put(c),
+            }
+        }
+    }
+
+    fn put(&mut self, ch: char) {
+        if self.cursor_col >= self.cols {
+            self.line_feed();
+            self.cursor_col = 0;
+        }
+        self.lines[self.cursor_row][self.cursor_col] = Cell { ch, style: self.style };
+        self.cursor_col += 1;
+    }
+
+    fn line_feed(&mut self) {
+        if self.cursor_row + 1 < self.rows {
+            self.cursor_row += 1;
+            self.cursor_col = 0;
+            return;
+        }
+        let dropped = self.lines.remove(0);
+        if self.scrollback.len() < MAX_SCROLLBACK {
+            self.scrollback.push(dropped);
+        }
+        self.lines.push(vec![Cell::default(); self.cols]);
+        self.cursor_col = 0;
+    }
+
+    fn consume_escape(&mut self, chars: &mut std::iter::Peekable<std::str::Chars<'_>>) {
+        match chars.next() {
+            Some('[') => self.consume_csi(chars),
+            Some(']') => self.consume_osc(chars),
+            Some('c') => self.reset(),
+            _ => {}
+        }
+    }
+
+    fn consume_csi(&mut self, chars: &mut std::iter::Peekable<std::str::Chars<'_>>) {
+        let mut params = String::new();
+        while let Some(&ch) = chars.peek() {
+            if ch.is_ascii_digit() || ch == ';' {
+                params.push(ch);
+                chars.next();
+            } else {
+                break;
+            }
+        }
+        let cmd = chars.next().unwrap_or(' ');
+        match cmd {
+            'm' => self.apply_sgr(&params),
+            'H' | 'f' => self.cursor_position(&params),
+            'J' => self.erase_display(&params),
+            'K' => self.erase_line(&params),
+            'A' => self.move_cursor(0, -(parse_first(&params) as isize)),
+            'B' => self.move_cursor(0, parse_first(&params) as isize),
+            'C' => self.move_cursor(parse_first(&params) as isize, 0),
+            'D' => self.move_cursor(-(parse_first(&params) as isize), 0),
+            _ => {}
+        }
+    }
+
+    fn consume_osc(&mut self, chars: &mut std::iter::Peekable<std::str::Chars<'_>>) {
+        while let Some(ch) = chars.next() {
+            if ch == '\u{0007}' || ch == '\\' {
+                break;
+            }
+        }
+    }
+
+    fn reset(&mut self) {
+        self.style = CellStyle::default();
+        self.cursor_col = 0;
+        self.cursor_row = 0;
+        for line in &mut self.lines {
+            for cell in line {
+                *cell = Cell::default();
+            }
+        }
+    }
 }
