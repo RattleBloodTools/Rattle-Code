@@ -1,0 +1,101 @@
+//! multiEditorTabsControl.ts / editorGroupView.ts tab strip, without GPUI.
+//!
+//! Tab order, pin/preview, close, and pixel widths the native window uses to hit-test and draw.
+
+use std::path::Path;
+
+pub const TAB_HEIGHT: f32 = 35.0;
+pub const TAB_MIN_WIDTH: f32 = 50.0;
+pub const TAB_MAX_WIDTH: f32 = 160.0;
+pub const TAB_FIT_WIDTH: f32 = 120.0;
+pub const PINNED_MIN_WIDTH: f32 = 30.0;
+pub const CLOSE_BUTTON: f32 = 16.0;
+pub const ICON_SIZE: f32 = 16.0;
+pub const PADDING_X: f32 = 8.0;
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct EditorTab {
+    pub uri: String,
+    pub title: String,
+    pub dirty: bool,
+    pub pinned: bool,
+    pub preview: bool,
+    pub active: bool,
+}
+
+impl EditorTab {
+    pub fn from_path(path: &Path, dirty: bool) -> Self {
+        let title = path
+            .file_name()
+            .map(|name| name.to_string_lossy().into_owned())
+            .unwrap_or_else(|| path.to_string_lossy().into_owned());
+        EditorTab {
+            uri: path.to_string_lossy().into_owned(),
+            title,
+            dirty,
+            pinned: false,
+            preview: true,
+            active: true,
+        }
+    }
+
+    pub fn untitled(dirty: bool) -> Self {
+        EditorTab {
+            uri: "untitled:1".into(),
+            title: "Untitled".into(),
+            dirty,
+            pinned: false,
+            preview: false,
+            active: true,
+        }
+    }
+
+    pub fn label(&self) -> String {
+        let mut label = self.title.clone();
+        if self.dirty {
+            label.push('*');
+        }
+        label
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TabSizing {
+    Fit,
+    Shrink,
+    Fixed,
+}
+
+impl TabSizing {
+    pub fn from_setting(value: Option<&str>) -> Self {
+        match value {
+            Some("shrink") => Self::Shrink,
+            Some("fixed") => Self::Fixed,
+            _ => Self::Fit,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct TabLayout {
+    pub x: f32,
+    pub width: f32,
+    pub close_x: f32,
+}
+
+pub fn tab_widths(tabs: &[EditorTab], bar_width: f32, sizing: TabSizing) -> Vec<f32> {
+    if tabs.is_empty() || bar_width <= 0.0 {
+        return Vec::new();
+    }
+    match sizing {
+        TabSizing::Fit => tabs.iter().map(|tab| fit_width(tab)).collect(),
+        TabSizing::Fixed => tabs.iter().map(|_| TAB_FIT_WIDTH.min(bar_width)).collect(),
+        TabSizing::Shrink => shrink_widths(tabs, bar_width),
+    }
+}
+
+fn fit_width(tab: &EditorTab) -> f32 {
+    let chars = tab.label().chars().count() as f32;
+    let width = PADDING_X * 2.0 + ICON_SIZE + 4.0 + chars * 6.0 + CLOSE_BUTTON;
+    width.clamp(if tab.pinned { PINNED_MIN_WIDTH } else { TAB_MIN_WIDTH }, TAB_MAX_WIDTH)
+}

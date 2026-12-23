@@ -315,3 +315,4 @@ pub mod hover_widget;
 pub mod goto_navigation;
 pub mod editor_hover;
 pub mod outline_breadcrumbs;
+pub mod editor_tabs;
