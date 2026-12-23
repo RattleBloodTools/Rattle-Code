@@ -1,0 +1,53 @@
+//! Outline symbols on the breadcrumbs bar (breadcrumbsModel.ts `FileElement` + `OutlineElement`).
+//!
+//! Walks `outline_model::DocumentSymbol` children until the caret, then appends `Breadcrumb::Symbol`.
+
+use crate::breadcrumbs_bar::{Breadcrumb, BreadcrumbsBar};
+use crate::editor_coords::Position;
+use crate::outline_model::DocumentSymbol;
+use crate::symbol_kinds;
+
+pub fn symbols_at(symbols: &[DocumentSymbol], caret: Position) -> Vec<&DocumentSymbol> {
+    let pos = (caret.line + 1, caret.column + 1);
+    let mut trail = Vec::new();
+    walk(symbols, pos, &mut trail);
+    trail
+}
+
+fn walk<'a>(symbols: &'a [DocumentSymbol], pos: (usize, usize), trail: &mut Vec<&'a DocumentSymbol>) -> bool {
+    for symbol in symbols {
+        if !symbol.range.contains(pos) {
+            continue;
+        }
+        trail.push(symbol);
+        if !walk(&symbol.children, pos, trail) {
+            return true;
+        }
+        return true;
+    }
+    false
+}
+
+pub fn apply_symbols(bar: &mut BreadcrumbsBar, symbols: &[DocumentSymbol], caret: Position) {
+    bar.items.retain(|item| !matches!(item, Breadcrumb::Symbol { .. }));
+    for symbol in symbols_at(symbols, caret) {
+        bar.push_symbol(symbol.name.clone(), Some(format!("{}:{}", symbol.kind, symbol.name)));
+    }
+}
+
+pub fn kind_label(kind: u64) -> &'static str {
+    symbol_kinds::icon_file(kind)
+}
+
+pub fn flatten(symbols: &[DocumentSymbol]) -> Vec<(usize, String, u64)> {
+    let mut out = Vec::new();
+    flatten_into(symbols, 0, &mut out);
+    out
+}
+
+fn flatten_into(symbols: &[DocumentSymbol], depth: usize, out: &mut Vec<(usize, String, u64)>) {
+    for symbol in symbols {
+        out.push((depth, symbol.name.clone(), symbol.kind));
+        flatten_into(&symbol.children, depth + 1, out);
+    }
+}

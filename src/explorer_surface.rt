@@ -1,0 +1,184 @@
+//! Explorer surface the native window drives: tree, find, keyboard effects and CRUD plans.
+//!
+//! File I/O for create/rename/delete goes through `explorer_actions`. The window never walks
+//! directories itself once a folder is open.
+
+use std::path::{Path, PathBuf};
+
+use crate::explorer_actions::{self, Applied};
+use crate::explorer_find::ExplorerFind;
+use crate::explorer_keyboard::{ExplorerEffect, ExplorerRow};
+use crate::explorer_tree::{self, ExplorerTree, SortOrder};
+
+pub struct ExplorerSurface {
+    pub tree: Option<ExplorerTree>,
+    pub find: ExplorerFind,
+    prompt: Option<CreatePrompt>,
+    rename: Option<RenamePrompt>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct CreatePrompt {
+    pub parent: PathBuf,
+    pub is_dir: bool,
+    pub value: String,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct RenamePrompt {
+    pub path: PathBuf,
+    pub value: String,
+}
+
+impl Default for ExplorerSurface {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl ExplorerSurface {
+    pub fn new() -> Self {
+        ExplorerSurface {
+            tree: None,
+            find: ExplorerFind::new(),
+            prompt: None,
+            rename: None,
+        }
+    }
+
+    pub fn open_root(&mut self, root: PathBuf) {
+        self.tree = Some(ExplorerTree::open(root));
+        self.prompt = None;
+        self.rename = None;
+        self.find.close();
+    }
+
+    pub fn close(&mut self) {
+        self.tree = None;
+        self.prompt = None;
+        self.rename = None;
+    }
+
+    pub fn rows(&self) -> Vec<ExplorerRow> {
+        self.tree.as_ref().map(ExplorerTree::visible_rows).unwrap_or_default()
+    }
+
+    pub fn set_sort(&mut self, sort: SortOrder) {
+        if let Some(tree) = &mut self.tree {
+            tree.sort = sort;
+            tree.refresh();
+        }
+    }
+
+    pub fn click_row(&mut self, index: usize) -> Option<PathBuf> {
+        self.tree.as_mut()?.select_index(index)
+    }
+
+    pub fn run_list_command(&mut self, id: &str) -> Option<PathBuf> {
+        self.tree.as_mut()?.run_command(id)
+    }
+
+    pub fn apply_effects(&mut self, effects: &[ExplorerEffect]) -> Option<PathBuf> {
+        let tree = self.tree.as_mut()?;
+        let mut open = None;
+        for effect in effects {
+            if let Some(path) = tree.apply_effect(effect) {
+                open = Some(path);
+            }
+        }
+        open
+    }
+
+    pub fn focused_path(&self) -> Option<PathBuf> {
+        self.tree.as_ref().and_then(|tree| tree.nav.focused.clone())
+    }
+
+    pub fn parent_of_focus(&self) -> Option<PathBuf> {
+        let tree = self.tree.as_ref()?;
+        match &tree.nav.focused {
+            Some(path) if path != &tree.root => path.parent().map(Path::to_path_buf),
+            _ => Some(tree.root.clone()),
+        }
+    }
+
+    pub fn begin_create(&mut self, is_dir: bool) {
+        let Some(parent) = self.parent_of_focus() else { return };
+        self.prompt = Some(CreatePrompt { parent, is_dir, value: String::new() });
+        self.rename = None;
+    }
+
+    pub fn begin_rename(&mut self) {
+        let Some(path) = self.focused_path() else { return };
+        let value = path.file_name().map(|name| name.to_string_lossy().into_owned()).unwrap_or_default();
+        self.rename = Some(RenamePrompt { path, value });
+        self.prompt = None;
+    }
+
+    pub fn type_prompt(&mut self, ch: char) {
+        if let Some(prompt) = &mut self.prompt {
+            prompt.value.push(ch);
+        } else if let Some(rename) = &mut self.rename {
+            rename.value.push(ch);
+        }
+    }
+
+    pub fn backspace_prompt(&mut self) {
+        if let Some(prompt) = &mut self.prompt {
+            prompt.value.pop();
+        } else if let Some(rename) = &mut self.rename {
+            rename.value.pop();
+        }
+    }
+
+    pub fn cancel_prompt(&mut self) {
+        self.prompt = None;
+        self.rename = None;
+    }
+
+    pub fn confirm_prompt(&mut self) -> Result<Applied, String> {
+        if let Some(prompt) = self.prompt.take() {
+            let applied = explorer_actions::create_item(&prompt.parent, &prompt.value, prompt.is_dir).map_err(|error| error.message)?;
+            if let Some(tree) = &mut self.tree {
+                tree.refresh();
+            }
+            return Ok(applied);
+        }
+        if let Some(rename) = self.rename.take() {
+            let applied = explorer_actions::rename_item(&rename.path, &rename.value).map_err(|error| error.message)?;
+            if let Some(tree) = &mut self.tree {
+                tree.refresh();
+            }
+            return Ok(applied);
+        }
+        Err("No explorer prompt".into())
+    }
+
+    pub fn delete_focused(&mut self) -> Result<Applied, String> {
+        let path = self.focused_path().ok_or_else(|| "Nothing selected".to_string())?;
+        let applied = explorer_actions::plan_delete(&[path], false)
+            .and_then(|plan| plan.apply())
+            .map_err(|error| error.message)?;
+        if let Some(tree) = &mut self.tree {
+            tree.refresh();
+        }
+        Ok(applied)
+    }
+
+    pub fn create_prompt(&self) -> Option<&CreatePrompt> {
+        self.prompt.as_ref()
+    }
+
+    pub fn rename_prompt(&self) -> Option<&RenamePrompt> {
+        self.rename.as_ref()
+    }
+
+    pub fn refresh(&mut self) {
+        if let Some(tree) = &mut self.tree {
+            tree.refresh();
+        }
+    }
+
+    pub fn relative(root: &Path, path: &Path) -> String {
+        explorer_tree::relative_label(root, path)
+    }
+}

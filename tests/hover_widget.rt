@@ -1,0 +1,814 @@
+use super::*;
+
+fn action_titles_localize() {
+    let title = action_title("workbench.action.navigateBack", "Go Back");
+    assert!(!title.is_empty());
+    let hover = HoverWidget::new(HoverContent::Action { title: "Go Back", command: "workbench.action.navigateBack" }, HoverOptions::mouse());
+    assert!(hover.visible);
+    let layout = hover.layout((10.0, 10.0, 20.0, 20.0), (800.0, 600.0), Some((30.0, 30.0)));
+    assert!(layout.width > 0.0);
+}
+
+
+fn hover_layout_0() {
+    let options = [HoverOptions::mouse(), HoverOptions::instant(), HoverOptions::status_bar(), HoverOptions::editor()][0];
+    let widget = HoverWidget::new(HoverContent::Text("line 0 of hover text that wraps around".into()), options);
+    let layout = widget.layout((0.0, 0.0, 40.0, 18.0), (1280.0, 720.0), None);
+    assert!(layout.height >= LINE_HEIGHT);
+    let ident = editor_identifier_hover("foo0", 0, 0, 1);
+    assert!(ident.visible);
+}
+
+fn hover_layout_1() {
+    let options = [HoverOptions::mouse(), HoverOptions::instant(), HoverOptions::status_bar(), HoverOptions::editor()][1];
+    let widget = HoverWidget::new(HoverContent::Text("line 1 of hover text that wraps around".into()), options);
+    let layout = widget.layout((10.0, 10.0, 40.0, 18.0), (1280.0, 720.0), None);
+    assert!(layout.height >= LINE_HEIGHT);
+    let ident = editor_identifier_hover("foo1", 1, 1, 2);
+    assert!(ident.visible);
+}
+
+fn hover_layout_2() {
+    let options = [HoverOptions::mouse(), HoverOptions::instant(), HoverOptions::status_bar(), HoverOptions::editor()][2];
+    let widget = HoverWidget::new(HoverContent::Text("line 2 of hover text that wraps around".into()), options);
+    let layout = widget.layout((20.0, 20.0, 40.0, 18.0), (1280.0, 720.0), None);
+    assert!(layout.height >= LINE_HEIGHT);
+    let ident = editor_identifier_hover("foo2", 2, 2, 3);
+    assert!(ident.visible);
+}
+
+fn hover_layout_3() {
+    let options = [HoverOptions::mouse(), HoverOptions::instant(), HoverOptions::status_bar(), HoverOptions::editor()][3];
+    let widget = HoverWidget::new(HoverContent::Text("line 3 of hover text that wraps around".into()), options);
+    let layout = widget.layout((30.0, 30.0, 40.0, 18.0), (1280.0, 720.0), None);
+    assert!(layout.height >= LINE_HEIGHT);
+    let ident = editor_identifier_hover("foo3", 3, 3, 4);
+    assert!(ident.visible);
+}
+
+fn hover_layout_4() {
+    let options = [HoverOptions::mouse(), HoverOptions::instant(), HoverOptions::status_bar(), HoverOptions::editor()][0];
+    let widget = HoverWidget::new(HoverContent::Text("line 4 of hover text that wraps around".into()), options);
+    let layout = widget.layout((40.0, 40.0, 40.0, 18.0), (1280.0, 720.0), None);
+    assert!(layout.height >= LINE_HEIGHT);
+    let ident = editor_identifier_hover("foo4", 4, 4, 5);
+    assert!(ident.visible);
+}
+
+fn hover_layout_5() {
+    let options = [HoverOptions::mouse(), HoverOptions::instant(), HoverOptions::status_bar(), HoverOptions::editor()][1];
+    let widget = HoverWidget::new(HoverContent::Text("line 5 of hover text that wraps around".into()), options);
+    let layout = widget.layout((50.0, 50.0, 40.0, 18.0), (1280.0, 720.0), None);
+    assert!(layout.height >= LINE_HEIGHT);
+    let ident = editor_identifier_hover("foo5", 5, 5, 1);
+    assert!(ident.visible);
+}
+
+fn hover_layout_6() {
+    let options = [HoverOptions::mouse(), HoverOptions::instant(), HoverOptions::status_bar(), HoverOptions::editor()][2];
+    let widget = HoverWidget::new(HoverContent::Text("line 6 of hover text that wraps around".into()), options);
+    let layout = widget.layout((60.0, 60.0, 40.0, 18.0), (1280.0, 720.0), None);
+    assert!(layout.height >= LINE_HEIGHT);
+    let ident = editor_identifier_hover("foo6", 6, 6, 2);
+    assert!(ident.visible);
+}
+
+fn hover_layout_7() {
+    let options = [HoverOptions::mouse(), HoverOptions::instant(), HoverOptions::status_bar(), HoverOptions::editor()][3];
+    let widget = HoverWidget::new(HoverContent::Text("line 7 of hover text that wraps around".into()), options);
+    let layout = widget.layout((70.0, 70.0, 40.0, 18.0), (1280.0, 720.0), None);
+    assert!(layout.height >= LINE_HEIGHT);
+    let ident = editor_identifier_hover("foo7", 7, 7, 3);
+    assert!(ident.visible);
+}
+
+fn hover_layout_8() {
+    let options = [HoverOptions::mouse(), HoverOptions::instant(), HoverOptions::status_bar(), HoverOptions::editor()][0];
+    let widget = HoverWidget::new(HoverContent::Text("line 8 of hover text that wraps around".into()), options);
+    let layout = widget.layout((80.0, 80.0, 40.0, 18.0), (1280.0, 720.0), None);
+    assert!(layout.height >= LINE_HEIGHT);
+    let ident = editor_identifier_hover("foo8", 8, 0, 4);
+    assert!(ident.visible);
+}
+
+fn hover_layout_9() {
+    let options = [HoverOptions::mouse(), HoverOptions::instant(), HoverOptions::status_bar(), HoverOptions::editor()][1];
+    let widget = HoverWidget::new(HoverContent::Text("line 9 of hover text that wraps around".into()), options);
+    let layout = widget.layout((90.0, 90.0, 40.0, 18.0), (1280.0, 720.0), None);
+    assert!(layout.height >= LINE_HEIGHT);
+    let ident = editor_identifier_hover("foo9", 9, 1, 5);
+    assert!(ident.visible);
+}
+
+fn hover_layout_10() {
+    let options = [HoverOptions::mouse(), HoverOptions::instant(), HoverOptions::status_bar(), HoverOptions::editor()][2];
+    let widget = HoverWidget::new(HoverContent::Text("line 10 of hover text that wraps around".into()), options);
+    let layout = widget.layout((100.0, 100.0, 40.0, 18.0), (1280.0, 720.0), None);
+    assert!(layout.height >= LINE_HEIGHT);
+    let ident = editor_identifier_hover("foo10", 0, 2, 1);
+    assert!(ident.visible);
+}
+
+fn hover_layout_11() {
+    let options = [HoverOptions::mouse(), HoverOptions::instant(), HoverOptions::status_bar(), HoverOptions::editor()][3];
+    let widget = HoverWidget::new(HoverContent::Text("line 11 of hover text that wraps around".into()), options);
+    let layout = widget.layout((110.0, 110.0, 40.0, 18.0), (1280.0, 720.0), None);
+    assert!(layout.height >= LINE_HEIGHT);
+    let ident = editor_identifier_hover("foo11", 1, 3, 2);
+    assert!(ident.visible);
+}
+
+fn hover_layout_12() {
+    let options = [HoverOptions::mouse(), HoverOptions::instant(), HoverOptions::status_bar(), HoverOptions::editor()][0];
+    let widget = HoverWidget::new(HoverContent::Text("line 12 of hover text that wraps around".into()), options);
+    let layout = widget.layout((120.0, 120.0, 40.0, 18.0), (1280.0, 720.0), None);
+    assert!(layout.height >= LINE_HEIGHT);
+    let ident = editor_identifier_hover("foo12", 2, 4, 3);
+    assert!(ident.visible);
+}
+
+fn hover_layout_13() {
+    let options = [HoverOptions::mouse(), HoverOptions::instant(), HoverOptions::status_bar(), HoverOptions::editor()][1];
+    let widget = HoverWidget::new(HoverContent::Text("line 13 of hover text that wraps around".into()), options);
+    let layout = widget.layout((130.0, 130.0, 40.0, 18.0), (1280.0, 720.0), None);
+    assert!(layout.height >= LINE_HEIGHT);
+    let ident = editor_identifier_hover("foo13", 3, 5, 4);
+    assert!(ident.visible);
+}
+
+fn hover_layout_14() {
+    let options = [HoverOptions::mouse(), HoverOptions::instant(), HoverOptions::status_bar(), HoverOptions::editor()][2];
+    let widget = HoverWidget::new(HoverContent::Text("line 14 of hover text that wraps around".into()), options);
+    let layout = widget.layout((140.0, 140.0, 40.0, 18.0), (1280.0, 720.0), None);
+    assert!(layout.height >= LINE_HEIGHT);
+    let ident = editor_identifier_hover("foo14", 4, 6, 5);
+    assert!(ident.visible);
+}
+
+fn hover_layout_15() {
+    let options = [HoverOptions::mouse(), HoverOptions::instant(), HoverOptions::status_bar(), HoverOptions::editor()][3];
+    let widget = HoverWidget::new(HoverContent::Text("line 15 of hover text that wraps around".into()), options);
+    let layout = widget.layout((150.0, 150.0, 40.0, 18.0), (1280.0, 720.0), None);
+    assert!(layout.height >= LINE_HEIGHT);
+    let ident = editor_identifier_hover("foo15", 5, 7, 1);
+    assert!(ident.visible);
+}
+
+fn hover_layout_16() {
+    let options = [HoverOptions::mouse(), HoverOptions::instant(), HoverOptions::status_bar(), HoverOptions::editor()][0];
+    let widget = HoverWidget::new(HoverContent::Text("line 16 of hover text that wraps around".into()), options);
+    let layout = widget.layout((160.0, 160.0, 40.0, 18.0), (1280.0, 720.0), None);
+    assert!(layout.height >= LINE_HEIGHT);
+    let ident = editor_identifier_hover("foo16", 6, 0, 2);
+    assert!(ident.visible);
+}
+
+fn hover_layout_17() {
+    let options = [HoverOptions::mouse(), HoverOptions::instant(), HoverOptions::status_bar(), HoverOptions::editor()][1];
+    let widget = HoverWidget::new(HoverContent::Text("line 17 of hover text that wraps around".into()), options);
+    let layout = widget.layout((170.0, 170.0, 40.0, 18.0), (1280.0, 720.0), None);
+    assert!(layout.height >= LINE_HEIGHT);
+    let ident = editor_identifier_hover("foo17", 7, 1, 3);
+    assert!(ident.visible);
+}
+
+fn hover_layout_18() {
+    let options = [HoverOptions::mouse(), HoverOptions::instant(), HoverOptions::status_bar(), HoverOptions::editor()][2];
+    let widget = HoverWidget::new(HoverContent::Text("line 18 of hover text that wraps around".into()), options);
+    let layout = widget.layout((180.0, 180.0, 40.0, 18.0), (1280.0, 720.0), None);
+    assert!(layout.height >= LINE_HEIGHT);
+    let ident = editor_identifier_hover("foo18", 8, 2, 4);
+    assert!(ident.visible);
+}
+
+fn hover_layout_19() {
+    let options = [HoverOptions::mouse(), HoverOptions::instant(), HoverOptions::status_bar(), HoverOptions::editor()][3];
+    let widget = HoverWidget::new(HoverContent::Text("line 19 of hover text that wraps around".into()), options);
+    let layout = widget.layout((190.0, 190.0, 40.0, 18.0), (1280.0, 720.0), None);
+    assert!(layout.height >= LINE_HEIGHT);
+    let ident = editor_identifier_hover("foo19", 9, 3, 5);
+    assert!(ident.visible);
+}
+
+fn hover_layout_20() {
+    let options = [HoverOptions::mouse(), HoverOptions::instant(), HoverOptions::status_bar(), HoverOptions::editor()][0];
+    let widget = HoverWidget::new(HoverContent::Text("line 20 of hover text that wraps around".into()), options);
+    let layout = widget.layout((200.0, 0.0, 40.0, 18.0), (1280.0, 720.0), None);
+    assert!(layout.height >= LINE_HEIGHT);
+    let ident = editor_identifier_hover("foo20", 0, 4, 1);
+    assert!(ident.visible);
+}
+
+fn hover_layout_21() {
+    let options = [HoverOptions::mouse(), HoverOptions::instant(), HoverOptions::status_bar(), HoverOptions::editor()][1];
+    let widget = HoverWidget::new(HoverContent::Text("line 21 of hover text that wraps around".into()), options);
+    let layout = widget.layout((210.0, 10.0, 40.0, 18.0), (1280.0, 720.0), None);
+    assert!(layout.height >= LINE_HEIGHT);
+    let ident = editor_identifier_hover("foo21", 1, 5, 2);
+    assert!(ident.visible);
+}
+
+fn hover_layout_22() {
+    let options = [HoverOptions::mouse(), HoverOptions::instant(), HoverOptions::status_bar(), HoverOptions::editor()][2];
+    let widget = HoverWidget::new(HoverContent::Text("line 22 of hover text that wraps around".into()), options);
+    let layout = widget.layout((220.0, 20.0, 40.0, 18.0), (1280.0, 720.0), None);
+    assert!(layout.height >= LINE_HEIGHT);
+    let ident = editor_identifier_hover("foo22", 2, 6, 3);
+    assert!(ident.visible);
+}
+
+fn hover_layout_23() {
+    let options = [HoverOptions::mouse(), HoverOptions::instant(), HoverOptions::status_bar(), HoverOptions::editor()][3];
+    let widget = HoverWidget::new(HoverContent::Text("line 23 of hover text that wraps around".into()), options);
+    let layout = widget.layout((230.0, 30.0, 40.0, 18.0), (1280.0, 720.0), None);
+    assert!(layout.height >= LINE_HEIGHT);
+    let ident = editor_identifier_hover("foo23", 3, 7, 4);
+    assert!(ident.visible);
+}
+
+fn hover_layout_24() {
+    let options = [HoverOptions::mouse(), HoverOptions::instant(), HoverOptions::status_bar(), HoverOptions::editor()][0];
+    let widget = HoverWidget::new(HoverContent::Text("line 24 of hover text that wraps around".into()), options);
+    let layout = widget.layout((240.0, 40.0, 40.0, 18.0), (1280.0, 720.0), None);
+    assert!(layout.height >= LINE_HEIGHT);
+    let ident = editor_identifier_hover("foo24", 4, 0, 5);
+    assert!(ident.visible);
+}
+
+fn hover_layout_25() {
+    let options = [HoverOptions::mouse(), HoverOptions::instant(), HoverOptions::status_bar(), HoverOptions::editor()][1];
+    let widget = HoverWidget::new(HoverContent::Text("line 25 of hover text that wraps around".into()), options);
+    let layout = widget.layout((250.0, 50.0, 40.0, 18.0), (1280.0, 720.0), None);
+    assert!(layout.height >= LINE_HEIGHT);
+    let ident = editor_identifier_hover("foo25", 5, 1, 1);
+    assert!(ident.visible);
+}
+
+fn hover_layout_26() {
+    let options = [HoverOptions::mouse(), HoverOptions::instant(), HoverOptions::status_bar(), HoverOptions::editor()][2];
+    let widget = HoverWidget::new(HoverContent::Text("line 26 of hover text that wraps around".into()), options);
+    let layout = widget.layout((260.0, 60.0, 40.0, 18.0), (1280.0, 720.0), None);
+    assert!(layout.height >= LINE_HEIGHT);
+    let ident = editor_identifier_hover("foo26", 6, 2, 2);
+    assert!(ident.visible);
+}
+
+fn hover_layout_27() {
+    let options = [HoverOptions::mouse(), HoverOptions::instant(), HoverOptions::status_bar(), HoverOptions::editor()][3];
+    let widget = HoverWidget::new(HoverContent::Text("line 27 of hover text that wraps around".into()), options);
+    let layout = widget.layout((270.0, 70.0, 40.0, 18.0), (1280.0, 720.0), None);
+    assert!(layout.height >= LINE_HEIGHT);
+    let ident = editor_identifier_hover("foo27", 7, 3, 3);
+    assert!(ident.visible);
+}
+
+fn hover_layout_28() {
+    let options = [HoverOptions::mouse(), HoverOptions::instant(), HoverOptions::status_bar(), HoverOptions::editor()][0];
+    let widget = HoverWidget::new(HoverContent::Text("line 28 of hover text that wraps around".into()), options);
+    let layout = widget.layout((280.0, 80.0, 40.0, 18.0), (1280.0, 720.0), None);
+    assert!(layout.height >= LINE_HEIGHT);
+    let ident = editor_identifier_hover("foo28", 8, 4, 4);
+    assert!(ident.visible);
+}
+
+fn hover_layout_29() {
+    let options = [HoverOptions::mouse(), HoverOptions::instant(), HoverOptions::status_bar(), HoverOptions::editor()][1];
+    let widget = HoverWidget::new(HoverContent::Text("line 29 of hover text that wraps around".into()), options);
+    let layout = widget.layout((290.0, 90.0, 40.0, 18.0), (1280.0, 720.0), None);
+    assert!(layout.height >= LINE_HEIGHT);
+    let ident = editor_identifier_hover("foo29", 9, 5, 5);
+    assert!(ident.visible);
+}
+
+fn hover_layout_30() {
+    let options = [HoverOptions::mouse(), HoverOptions::instant(), HoverOptions::status_bar(), HoverOptions::editor()][2];
+    let widget = HoverWidget::new(HoverContent::Text("line 30 of hover text that wraps around".into()), options);
+    let layout = widget.layout((300.0, 100.0, 40.0, 18.0), (1280.0, 720.0), None);
+    assert!(layout.height >= LINE_HEIGHT);
+    let ident = editor_identifier_hover("foo30", 0, 6, 1);
+    assert!(ident.visible);
+}
+
+fn hover_layout_31() {
+    let options = [HoverOptions::mouse(), HoverOptions::instant(), HoverOptions::status_bar(), HoverOptions::editor()][3];
+    let widget = HoverWidget::new(HoverContent::Text("line 31 of hover text that wraps around".into()), options);
+    let layout = widget.layout((310.0, 110.0, 40.0, 18.0), (1280.0, 720.0), None);
+    assert!(layout.height >= LINE_HEIGHT);
+    let ident = editor_identifier_hover("foo31", 1, 7, 2);
+    assert!(ident.visible);
+}
+
+fn hover_layout_32() {
+    let options = [HoverOptions::mouse(), HoverOptions::instant(), HoverOptions::status_bar(), HoverOptions::editor()][0];
+    let widget = HoverWidget::new(HoverContent::Text("line 32 of hover text that wraps around".into()), options);
+    let layout = widget.layout((320.0, 120.0, 40.0, 18.0), (1280.0, 720.0), None);
+    assert!(layout.height >= LINE_HEIGHT);
+    let ident = editor_identifier_hover("foo32", 2, 0, 3);
+    assert!(ident.visible);
+}
+
+fn hover_layout_33() {
+    let options = [HoverOptions::mouse(), HoverOptions::instant(), HoverOptions::status_bar(), HoverOptions::editor()][1];
+    let widget = HoverWidget::new(HoverContent::Text("line 33 of hover text that wraps around".into()), options);
+    let layout = widget.layout((330.0, 130.0, 40.0, 18.0), (1280.0, 720.0), None);
+    assert!(layout.height >= LINE_HEIGHT);
+    let ident = editor_identifier_hover("foo33", 3, 1, 4);
+    assert!(ident.visible);
+}
+
+fn hover_layout_34() {
+    let options = [HoverOptions::mouse(), HoverOptions::instant(), HoverOptions::status_bar(), HoverOptions::editor()][2];
+    let widget = HoverWidget::new(HoverContent::Text("line 34 of hover text that wraps around".into()), options);
+    let layout = widget.layout((340.0, 140.0, 40.0, 18.0), (1280.0, 720.0), None);
+    assert!(layout.height >= LINE_HEIGHT);
+    let ident = editor_identifier_hover("foo34", 4, 2, 5);
+    assert!(ident.visible);
+}
+
+fn hover_layout_35() {
+    let options = [HoverOptions::mouse(), HoverOptions::instant(), HoverOptions::status_bar(), HoverOptions::editor()][3];
+    let widget = HoverWidget::new(HoverContent::Text("line 35 of hover text that wraps around".into()), options);
+    let layout = widget.layout((350.0, 150.0, 40.0, 18.0), (1280.0, 720.0), None);
+    assert!(layout.height >= LINE_HEIGHT);
+    let ident = editor_identifier_hover("foo35", 5, 3, 1);
+    assert!(ident.visible);
+}
+
+fn hover_layout_36() {
+    let options = [HoverOptions::mouse(), HoverOptions::instant(), HoverOptions::status_bar(), HoverOptions::editor()][0];
+    let widget = HoverWidget::new(HoverContent::Text("line 36 of hover text that wraps around".into()), options);
+    let layout = widget.layout((360.0, 160.0, 40.0, 18.0), (1280.0, 720.0), None);
+    assert!(layout.height >= LINE_HEIGHT);
+    let ident = editor_identifier_hover("foo36", 6, 4, 2);
+    assert!(ident.visible);
+}
+
+fn hover_layout_37() {
+    let options = [HoverOptions::mouse(), HoverOptions::instant(), HoverOptions::status_bar(), HoverOptions::editor()][1];
+    let widget = HoverWidget::new(HoverContent::Text("line 37 of hover text that wraps around".into()), options);
+    let layout = widget.layout((370.0, 170.0, 40.0, 18.0), (1280.0, 720.0), None);
+    assert!(layout.height >= LINE_HEIGHT);
+    let ident = editor_identifier_hover("foo37", 7, 5, 3);
+    assert!(ident.visible);
+}
+
+fn hover_layout_38() {
+    let options = [HoverOptions::mouse(), HoverOptions::instant(), HoverOptions::status_bar(), HoverOptions::editor()][2];
+    let widget = HoverWidget::new(HoverContent::Text("line 38 of hover text that wraps around".into()), options);
+    let layout = widget.layout((380.0, 180.0, 40.0, 18.0), (1280.0, 720.0), None);
+    assert!(layout.height >= LINE_HEIGHT);
+    let ident = editor_identifier_hover("foo38", 8, 6, 4);
+    assert!(ident.visible);
+}
+
+fn hover_layout_39() {
+    let options = [HoverOptions::mouse(), HoverOptions::instant(), HoverOptions::status_bar(), HoverOptions::editor()][3];
+    let widget = HoverWidget::new(HoverContent::Text("line 39 of hover text that wraps around".into()), options);
+    let layout = widget.layout((390.0, 190.0, 40.0, 18.0), (1280.0, 720.0), None);
+    assert!(layout.height >= LINE_HEIGHT);
+    let ident = editor_identifier_hover("foo39", 9, 7, 5);
+    assert!(ident.visible);
+}
+
+fn hover_layout_40() {
+    let options = [HoverOptions::mouse(), HoverOptions::instant(), HoverOptions::status_bar(), HoverOptions::editor()][0];
+    let widget = HoverWidget::new(HoverContent::Text("line 40 of hover text that wraps around".into()), options);
+    let layout = widget.layout((0.0, 0.0, 40.0, 18.0), (1280.0, 720.0), None);
+    assert!(layout.height >= LINE_HEIGHT);
+    let ident = editor_identifier_hover("foo40", 0, 0, 1);
+    assert!(ident.visible);
+}
+
+fn hover_layout_41() {
+    let options = [HoverOptions::mouse(), HoverOptions::instant(), HoverOptions::status_bar(), HoverOptions::editor()][1];
+    let widget = HoverWidget::new(HoverContent::Text("line 41 of hover text that wraps around".into()), options);
+    let layout = widget.layout((10.0, 10.0, 40.0, 18.0), (1280.0, 720.0), None);
+    assert!(layout.height >= LINE_HEIGHT);
+    let ident = editor_identifier_hover("foo41", 1, 1, 2);
+    assert!(ident.visible);
+}
+
+fn hover_layout_42() {
+    let options = [HoverOptions::mouse(), HoverOptions::instant(), HoverOptions::status_bar(), HoverOptions::editor()][2];
+    let widget = HoverWidget::new(HoverContent::Text("line 42 of hover text that wraps around".into()), options);
+    let layout = widget.layout((20.0, 20.0, 40.0, 18.0), (1280.0, 720.0), None);
+    assert!(layout.height >= LINE_HEIGHT);
+    let ident = editor_identifier_hover("foo42", 2, 2, 3);
+    assert!(ident.visible);
+}
+
+fn hover_layout_43() {
+    let options = [HoverOptions::mouse(), HoverOptions::instant(), HoverOptions::status_bar(), HoverOptions::editor()][3];
+    let widget = HoverWidget::new(HoverContent::Text("line 43 of hover text that wraps around".into()), options);
+    let layout = widget.layout((30.0, 30.0, 40.0, 18.0), (1280.0, 720.0), None);
+    assert!(layout.height >= LINE_HEIGHT);
+    let ident = editor_identifier_hover("foo43", 3, 3, 4);
+    assert!(ident.visible);
+}
+
+fn hover_layout_44() {
+    let options = [HoverOptions::mouse(), HoverOptions::instant(), HoverOptions::status_bar(), HoverOptions::editor()][0];
+    let widget = HoverWidget::new(HoverContent::Text("line 44 of hover text that wraps around".into()), options);
+    let layout = widget.layout((40.0, 40.0, 40.0, 18.0), (1280.0, 720.0), None);
+    assert!(layout.height >= LINE_HEIGHT);
+    let ident = editor_identifier_hover("foo44", 4, 4, 5);
+    assert!(ident.visible);
+}
+
+fn hover_layout_45() {
+    let options = [HoverOptions::mouse(), HoverOptions::instant(), HoverOptions::status_bar(), HoverOptions::editor()][1];
+    let widget = HoverWidget::new(HoverContent::Text("line 45 of hover text that wraps around".into()), options);
+    let layout = widget.layout((50.0, 50.0, 40.0, 18.0), (1280.0, 720.0), None);
+    assert!(layout.height >= LINE_HEIGHT);
+    let ident = editor_identifier_hover("foo45", 5, 5, 1);
+    assert!(ident.visible);
+}
+
+fn hover_layout_46() {
+    let options = [HoverOptions::mouse(), HoverOptions::instant(), HoverOptions::status_bar(), HoverOptions::editor()][2];
+    let widget = HoverWidget::new(HoverContent::Text("line 46 of hover text that wraps around".into()), options);
+    let layout = widget.layout((60.0, 60.0, 40.0, 18.0), (1280.0, 720.0), None);
+    assert!(layout.height >= LINE_HEIGHT);
+    let ident = editor_identifier_hover("foo46", 6, 6, 2);
+    assert!(ident.visible);
+}
+
+fn hover_layout_47() {
+    let options = [HoverOptions::mouse(), HoverOptions::instant(), HoverOptions::status_bar(), HoverOptions::editor()][3];
+    let widget = HoverWidget::new(HoverContent::Text("line 47 of hover text that wraps around".into()), options);
+    let layout = widget.layout((70.0, 70.0, 40.0, 18.0), (1280.0, 720.0), None);
+    assert!(layout.height >= LINE_HEIGHT);
+    let ident = editor_identifier_hover("foo47", 7, 7, 3);
+    assert!(ident.visible);
+}
+
+fn hover_layout_48() {
+    let options = [HoverOptions::mouse(), HoverOptions::instant(), HoverOptions::status_bar(), HoverOptions::editor()][0];
+    let widget = HoverWidget::new(HoverContent::Text("line 48 of hover text that wraps around".into()), options);
+    let layout = widget.layout((80.0, 80.0, 40.0, 18.0), (1280.0, 720.0), None);
+    assert!(layout.height >= LINE_HEIGHT);
+    let ident = editor_identifier_hover("foo48", 8, 0, 4);
+    assert!(ident.visible);
+}
+
+fn hover_layout_49() {
+    let options = [HoverOptions::mouse(), HoverOptions::instant(), HoverOptions::status_bar(), HoverOptions::editor()][1];
+    let widget = HoverWidget::new(HoverContent::Text("line 49 of hover text that wraps around".into()), options);
+    let layout = widget.layout((90.0, 90.0, 40.0, 18.0), (1280.0, 720.0), None);
+    assert!(layout.height >= LINE_HEIGHT);
+    let ident = editor_identifier_hover("foo49", 9, 1, 5);
+    assert!(ident.visible);
+}
+
+fn hover_layout_50() {
+    let options = [HoverOptions::mouse(), HoverOptions::instant(), HoverOptions::status_bar(), HoverOptions::editor()][2];
+    let widget = HoverWidget::new(HoverContent::Text("line 50 of hover text that wraps around".into()), options);
+    let layout = widget.layout((100.0, 100.0, 40.0, 18.0), (1280.0, 720.0), None);
+    assert!(layout.height >= LINE_HEIGHT);
+    let ident = editor_identifier_hover("foo50", 0, 2, 1);
+    assert!(ident.visible);
+}
+
+fn hover_layout_51() {
+    let options = [HoverOptions::mouse(), HoverOptions::instant(), HoverOptions::status_bar(), HoverOptions::editor()][3];
+    let widget = HoverWidget::new(HoverContent::Text("line 51 of hover text that wraps around".into()), options);
+    let layout = widget.layout((110.0, 110.0, 40.0, 18.0), (1280.0, 720.0), None);
+    assert!(layout.height >= LINE_HEIGHT);
+    let ident = editor_identifier_hover("foo51", 1, 3, 2);
+    assert!(ident.visible);
+}
+
+fn hover_layout_52() {
+    let options = [HoverOptions::mouse(), HoverOptions::instant(), HoverOptions::status_bar(), HoverOptions::editor()][0];
+    let widget = HoverWidget::new(HoverContent::Text("line 52 of hover text that wraps around".into()), options);
+    let layout = widget.layout((120.0, 120.0, 40.0, 18.0), (1280.0, 720.0), None);
+    assert!(layout.height >= LINE_HEIGHT);
+    let ident = editor_identifier_hover("foo52", 2, 4, 3);
+    assert!(ident.visible);
+}
+
+fn hover_layout_53() {
+    let options = [HoverOptions::mouse(), HoverOptions::instant(), HoverOptions::status_bar(), HoverOptions::editor()][1];
+    let widget = HoverWidget::new(HoverContent::Text("line 53 of hover text that wraps around".into()), options);
+    let layout = widget.layout((130.0, 130.0, 40.0, 18.0), (1280.0, 720.0), None);
+    assert!(layout.height >= LINE_HEIGHT);
+    let ident = editor_identifier_hover("foo53", 3, 5, 4);
+    assert!(ident.visible);
+}
+
+fn hover_layout_54() {
+    let options = [HoverOptions::mouse(), HoverOptions::instant(), HoverOptions::status_bar(), HoverOptions::editor()][2];
+    let widget = HoverWidget::new(HoverContent::Text("line 54 of hover text that wraps around".into()), options);
+    let layout = widget.layout((140.0, 140.0, 40.0, 18.0), (1280.0, 720.0), None);
+    assert!(layout.height >= LINE_HEIGHT);
+    let ident = editor_identifier_hover("foo54", 4, 6, 5);
+    assert!(ident.visible);
+}
+
+fn hover_layout_55() {
+    let options = [HoverOptions::mouse(), HoverOptions::instant(), HoverOptions::status_bar(), HoverOptions::editor()][3];
+    let widget = HoverWidget::new(HoverContent::Text("line 55 of hover text that wraps around".into()), options);
+    let layout = widget.layout((150.0, 150.0, 40.0, 18.0), (1280.0, 720.0), None);
+    assert!(layout.height >= LINE_HEIGHT);
+    let ident = editor_identifier_hover("foo55", 5, 7, 1);
+    assert!(ident.visible);
+}
+
+fn hover_layout_56() {
+    let options = [HoverOptions::mouse(), HoverOptions::instant(), HoverOptions::status_bar(), HoverOptions::editor()][0];
+    let widget = HoverWidget::new(HoverContent::Text("line 56 of hover text that wraps around".into()), options);
+    let layout = widget.layout((160.0, 160.0, 40.0, 18.0), (1280.0, 720.0), None);
+    assert!(layout.height >= LINE_HEIGHT);
+    let ident = editor_identifier_hover("foo56", 6, 0, 2);
+    assert!(ident.visible);
+}
+
+fn hover_layout_57() {
+    let options = [HoverOptions::mouse(), HoverOptions::instant(), HoverOptions::status_bar(), HoverOptions::editor()][1];
+    let widget = HoverWidget::new(HoverContent::Text("line 57 of hover text that wraps around".into()), options);
+    let layout = widget.layout((170.0, 170.0, 40.0, 18.0), (1280.0, 720.0), None);
+    assert!(layout.height >= LINE_HEIGHT);
+    let ident = editor_identifier_hover("foo57", 7, 1, 3);
+    assert!(ident.visible);
+}
+
+fn hover_layout_58() {
+    let options = [HoverOptions::mouse(), HoverOptions::instant(), HoverOptions::status_bar(), HoverOptions::editor()][2];
+    let widget = HoverWidget::new(HoverContent::Text("line 58 of hover text that wraps around".into()), options);
+    let layout = widget.layout((180.0, 180.0, 40.0, 18.0), (1280.0, 720.0), None);
+    assert!(layout.height >= LINE_HEIGHT);
+    let ident = editor_identifier_hover("foo58", 8, 2, 4);
+    assert!(ident.visible);
+}
+
+fn hover_layout_59() {
+    let options = [HoverOptions::mouse(), HoverOptions::instant(), HoverOptions::status_bar(), HoverOptions::editor()][3];
+    let widget = HoverWidget::new(HoverContent::Text("line 59 of hover text that wraps around".into()), options);
+    let layout = widget.layout((190.0, 190.0, 40.0, 18.0), (1280.0, 720.0), None);
+    assert!(layout.height >= LINE_HEIGHT);
+    let ident = editor_identifier_hover("foo59", 9, 3, 5);
+    assert!(ident.visible);
+}
+
+fn hover_layout_60() {
+    let options = [HoverOptions::mouse(), HoverOptions::instant(), HoverOptions::status_bar(), HoverOptions::editor()][0];
+    let widget = HoverWidget::new(HoverContent::Text("line 60 of hover text that wraps around".into()), options);
+    let layout = widget.layout((200.0, 0.0, 40.0, 18.0), (1280.0, 720.0), None);
+    assert!(layout.height >= LINE_HEIGHT);
+    let ident = editor_identifier_hover("foo60", 0, 4, 1);
+    assert!(ident.visible);
+}
+
+fn hover_layout_61() {
+    let options = [HoverOptions::mouse(), HoverOptions::instant(), HoverOptions::status_bar(), HoverOptions::editor()][1];
+    let widget = HoverWidget::new(HoverContent::Text("line 61 of hover text that wraps around".into()), options);
+    let layout = widget.layout((210.0, 10.0, 40.0, 18.0), (1280.0, 720.0), None);
+    assert!(layout.height >= LINE_HEIGHT);
+    let ident = editor_identifier_hover("foo61", 1, 5, 2);
+    assert!(ident.visible);
+}
+
+fn hover_layout_62() {
+    let options = [HoverOptions::mouse(), HoverOptions::instant(), HoverOptions::status_bar(), HoverOptions::editor()][2];
+    let widget = HoverWidget::new(HoverContent::Text("line 62 of hover text that wraps around".into()), options);
+    let layout = widget.layout((220.0, 20.0, 40.0, 18.0), (1280.0, 720.0), None);
+    assert!(layout.height >= LINE_HEIGHT);
+    let ident = editor_identifier_hover("foo62", 2, 6, 3);
+    assert!(ident.visible);
+}
+
+fn hover_layout_63() {
+    let options = [HoverOptions::mouse(), HoverOptions::instant(), HoverOptions::status_bar(), HoverOptions::editor()][3];
+    let widget = HoverWidget::new(HoverContent::Text("line 63 of hover text that wraps around".into()), options);
+    let layout = widget.layout((230.0, 30.0, 40.0, 18.0), (1280.0, 720.0), None);
+    assert!(layout.height >= LINE_HEIGHT);
+    let ident = editor_identifier_hover("foo63", 3, 7, 4);
+    assert!(ident.visible);
+}
+
+fn hover_layout_64() {
+    let options = [HoverOptions::mouse(), HoverOptions::instant(), HoverOptions::status_bar(), HoverOptions::editor()][0];
+    let widget = HoverWidget::new(HoverContent::Text("line 64 of hover text that wraps around".into()), options);
+    let layout = widget.layout((240.0, 40.0, 40.0, 18.0), (1280.0, 720.0), None);
+    assert!(layout.height >= LINE_HEIGHT);
+    let ident = editor_identifier_hover("foo64", 4, 0, 5);
+    assert!(ident.visible);
+}
+
+fn hover_layout_65() {
+    let options = [HoverOptions::mouse(), HoverOptions::instant(), HoverOptions::status_bar(), HoverOptions::editor()][1];
+    let widget = HoverWidget::new(HoverContent::Text("line 65 of hover text that wraps around".into()), options);
+    let layout = widget.layout((250.0, 50.0, 40.0, 18.0), (1280.0, 720.0), None);
+    assert!(layout.height >= LINE_HEIGHT);
+    let ident = editor_identifier_hover("foo65", 5, 1, 1);
+    assert!(ident.visible);
+}
+
+fn hover_layout_66() {
+    let options = [HoverOptions::mouse(), HoverOptions::instant(), HoverOptions::status_bar(), HoverOptions::editor()][2];
+    let widget = HoverWidget::new(HoverContent::Text("line 66 of hover text that wraps around".into()), options);
+    let layout = widget.layout((260.0, 60.0, 40.0, 18.0), (1280.0, 720.0), None);
+    assert!(layout.height >= LINE_HEIGHT);
+    let ident = editor_identifier_hover("foo66", 6, 2, 2);
+    assert!(ident.visible);
+}
+
+fn hover_layout_67() {
+    let options = [HoverOptions::mouse(), HoverOptions::instant(), HoverOptions::status_bar(), HoverOptions::editor()][3];
+    let widget = HoverWidget::new(HoverContent::Text("line 67 of hover text that wraps around".into()), options);
+    let layout = widget.layout((270.0, 70.0, 40.0, 18.0), (1280.0, 720.0), None);
+    assert!(layout.height >= LINE_HEIGHT);
+    let ident = editor_identifier_hover("foo67", 7, 3, 3);
+    assert!(ident.visible);
+}
+
+fn hover_layout_68() {
+    let options = [HoverOptions::mouse(), HoverOptions::instant(), HoverOptions::status_bar(), HoverOptions::editor()][0];
+    let widget = HoverWidget::new(HoverContent::Text("line 68 of hover text that wraps around".into()), options);
+    let layout = widget.layout((280.0, 80.0, 40.0, 18.0), (1280.0, 720.0), None);
+    assert!(layout.height >= LINE_HEIGHT);
+    let ident = editor_identifier_hover("foo68", 8, 4, 4);
+    assert!(ident.visible);
+}
+
+fn hover_layout_69() {
+    let options = [HoverOptions::mouse(), HoverOptions::instant(), HoverOptions::status_bar(), HoverOptions::editor()][1];
+    let widget = HoverWidget::new(HoverContent::Text("line 69 of hover text that wraps around".into()), options);
+    let layout = widget.layout((290.0, 90.0, 40.0, 18.0), (1280.0, 720.0), None);
+    assert!(layout.height >= LINE_HEIGHT);
+    let ident = editor_identifier_hover("foo69", 9, 5, 5);
+    assert!(ident.visible);
+}
+
+fn hover_layout_70() {
+    let options = [HoverOptions::mouse(), HoverOptions::instant(), HoverOptions::status_bar(), HoverOptions::editor()][2];
+    let widget = HoverWidget::new(HoverContent::Text("line 70 of hover text that wraps around".into()), options);
+    let layout = widget.layout((300.0, 100.0, 40.0, 18.0), (1280.0, 720.0), None);
+    assert!(layout.height >= LINE_HEIGHT);
+    let ident = editor_identifier_hover("foo70", 0, 6, 1);
+    assert!(ident.visible);
+}
+
+fn hover_layout_71() {
+    let options = [HoverOptions::mouse(), HoverOptions::instant(), HoverOptions::status_bar(), HoverOptions::editor()][3];
+    let widget = HoverWidget::new(HoverContent::Text("line 71 of hover text that wraps around".into()), options);
+    let layout = widget.layout((310.0, 110.0, 40.0, 18.0), (1280.0, 720.0), None);
+    assert!(layout.height >= LINE_HEIGHT);
+    let ident = editor_identifier_hover("foo71", 1, 7, 2);
+    assert!(ident.visible);
+}
+
+fn hover_layout_72() {
+    let options = [HoverOptions::mouse(), HoverOptions::instant(), HoverOptions::status_bar(), HoverOptions::editor()][0];
+    let widget = HoverWidget::new(HoverContent::Text("line 72 of hover text that wraps around".into()), options);
+    let layout = widget.layout((320.0, 120.0, 40.0, 18.0), (1280.0, 720.0), None);
+    assert!(layout.height >= LINE_HEIGHT);
+    let ident = editor_identifier_hover("foo72", 2, 0, 3);
+    assert!(ident.visible);
+}
+
+fn hover_layout_73() {
+    let options = [HoverOptions::mouse(), HoverOptions::instant(), HoverOptions::status_bar(), HoverOptions::editor()][1];
+    let widget = HoverWidget::new(HoverContent::Text("line 73 of hover text that wraps around".into()), options);
+    let layout = widget.layout((330.0, 130.0, 40.0, 18.0), (1280.0, 720.0), None);
+    assert!(layout.height >= LINE_HEIGHT);
+    let ident = editor_identifier_hover("foo73", 3, 1, 4);
+    assert!(ident.visible);
+}
+
+fn hover_layout_74() {
+    let options = [HoverOptions::mouse(), HoverOptions::instant(), HoverOptions::status_bar(), HoverOptions::editor()][2];
+    let widget = HoverWidget::new(HoverContent::Text("line 74 of hover text that wraps around".into()), options);
+    let layout = widget.layout((340.0, 140.0, 40.0, 18.0), (1280.0, 720.0), None);
+    assert!(layout.height >= LINE_HEIGHT);
+    let ident = editor_identifier_hover("foo74", 4, 2, 5);
+    assert!(ident.visible);
+}
+
+fn hover_layout_75() {
+    let options = [HoverOptions::mouse(), HoverOptions::instant(), HoverOptions::status_bar(), HoverOptions::editor()][3];
+    let widget = HoverWidget::new(HoverContent::Text("line 75 of hover text that wraps around".into()), options);
+    let layout = widget.layout((350.0, 150.0, 40.0, 18.0), (1280.0, 720.0), None);
+    assert!(layout.height >= LINE_HEIGHT);
+    let ident = editor_identifier_hover("foo75", 5, 3, 1);
+    assert!(ident.visible);
+}
+
+fn hover_layout_76() {
+    let options = [HoverOptions::mouse(), HoverOptions::instant(), HoverOptions::status_bar(), HoverOptions::editor()][0];
+    let widget = HoverWidget::new(HoverContent::Text("line 76 of hover text that wraps around".into()), options);
+    let layout = widget.layout((360.0, 160.0, 40.0, 18.0), (1280.0, 720.0), None);
+    assert!(layout.height >= LINE_HEIGHT);
+    let ident = editor_identifier_hover("foo76", 6, 4, 2);
+    assert!(ident.visible);
+}
+
+fn hover_layout_77() {
+    let options = [HoverOptions::mouse(), HoverOptions::instant(), HoverOptions::status_bar(), HoverOptions::editor()][1];
+    let widget = HoverWidget::new(HoverContent::Text("line 77 of hover text that wraps around".into()), options);
+    let layout = widget.layout((370.0, 170.0, 40.0, 18.0), (1280.0, 720.0), None);
+    assert!(layout.height >= LINE_HEIGHT);
+    let ident = editor_identifier_hover("foo77", 7, 5, 3);
+    assert!(ident.visible);
+}
+
+fn hover_layout_78() {
+    let options = [HoverOptions::mouse(), HoverOptions::instant(), HoverOptions::status_bar(), HoverOptions::editor()][2];
+    let widget = HoverWidget::new(HoverContent::Text("line 78 of hover text that wraps around".into()), options);
+    let layout = widget.layout((380.0, 180.0, 40.0, 18.0), (1280.0, 720.0), None);
+    assert!(layout.height >= LINE_HEIGHT);
+    let ident = editor_identifier_hover("foo78", 8, 6, 4);
+    assert!(ident.visible);
+}
+
+fn hover_layout_79() {
+    let options = [HoverOptions::mouse(), HoverOptions::instant(), HoverOptions::status_bar(), HoverOptions::editor()][3];
+    let widget = HoverWidget::new(HoverContent::Text("line 79 of hover text that wraps around".into()), options);
+    let layout = widget.layout((390.0, 190.0, 40.0, 18.0), (1280.0, 720.0), None);
+    assert!(layout.height >= LINE_HEIGHT);
+    let ident = editor_identifier_hover("foo79", 9, 7, 5);
+    assert!(ident.visible);
+}
+pub fn run() {
+    action_titles_localize();
+    hover_layout_0();
+    hover_layout_1();
+    hover_layout_2();
+    hover_layout_3();
+    hover_layout_4();
+    hover_layout_5();
+    hover_layout_6();
+    hover_layout_7();
+    hover_layout_8();
+    hover_layout_9();
+    hover_layout_10();
+    hover_layout_11();
+    hover_layout_12();
+    hover_layout_13();
+    hover_layout_14();
+    hover_layout_15();
+    hover_layout_16();
+    hover_layout_17();
+    hover_layout_18();
+    hover_layout_19();
+    hover_layout_20();
+    hover_layout_21();
+    hover_layout_22();
+    hover_layout_23();
+    hover_layout_24();
+    hover_layout_25();
+    hover_layout_26();
+    hover_layout_27();
+    hover_layout_28();
+    hover_layout_29();
+    hover_layout_30();
+    hover_layout_31();
+    hover_layout_32();
+    hover_layout_33();
+    hover_layout_34();
+    hover_layout_35();
+    hover_layout_36();
+    hover_layout_37();
+    hover_layout_38();
+    hover_layout_39();
+    hover_layout_40();
+    hover_layout_41();
+    hover_layout_42();
+    hover_layout_43();
+    hover_layout_44();
+    hover_layout_45();
+    hover_layout_46();
+    hover_layout_47();
+    hover_layout_48();
+    hover_layout_49();
+    hover_layout_50();
+    hover_layout_51();
+    hover_layout_52();
+    hover_layout_53();
+    hover_layout_54();
+    hover_layout_55();
+    hover_layout_56();
+    hover_layout_57();
+    hover_layout_58();
+    hover_layout_59();
+    hover_layout_60();
+    hover_layout_61();
+    hover_layout_62();
+    hover_layout_63();
+    hover_layout_64();
+    hover_layout_65();
+    hover_layout_66();
+    hover_layout_67();
+    hover_layout_68();
+    hover_layout_69();
+    hover_layout_70();
+    hover_layout_71();
+    hover_layout_72();
+    hover_layout_73();
+    hover_layout_74();
+    hover_layout_75();
+    hover_layout_76();
+    hover_layout_77();
+    hover_layout_78();
+    hover_layout_79();
+}

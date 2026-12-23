@@ -1,0 +1,71 @@
+//! Editor hover: identifier under the caret plus matching problem markers.
+//!
+//! Combines `hover_widget` layout with `goto_navigation::word_at` and `MarkerService` so the
+//! window can show a tooltip without a language server.
+
+use crate::editor_coords::Position;
+use crate::goto_navigation::{self, find_word, word_at};
+use crate::hover_widget::{HoverContent, HoverOptions, HoverWidget};
+use crate::markers::{ERROR, INFO, Marker, MarkerService, ReadOptions, WARNING};
+use crate::problems_view::severity_label;
+
+pub fn hover_for_editor(lines: &[String], caret: Position, resource: Option<&str>, markers: &MarkerService) -> Option<HoverWidget> {
+    let word = word_at(lines, caret);
+    if word.is_empty() {
+        return marker_hover(resource, caret, markers);
+    }
+    let occurrences = find_word(lines, &word).len();
+    let mut body = format!("{word}\n{} occurrence{}", occurrences, if occurrences == 1 { "" } else { "s" });
+    if let Some(extra) = marker_lines(resource, caret, markers) {
+        body.push('\n');
+        body.push_str(&extra);
+    }
+    Some(HoverWidget::new(HoverContent::Text(body), HoverOptions::editor()))
+}
+
+pub fn marker_hover(resource: Option<&str>, caret: Position, markers: &MarkerService) -> Option<HoverWidget> {
+    marker_lines(resource, caret, markers).map(|text| HoverWidget::new(HoverContent::Text(text), HoverOptions::editor()))
+}
+
+fn marker_lines(resource: Option<&str>, caret: Position, markers: &MarkerService) -> Option<String> {
+    let resource = resource?;
+    let line = caret.line + 1;
+    let column = caret.column + 1;
+    let mut lines = Vec::new();
+    for marker in markers.read(ReadOptions::default()) {
+        if marker.resource != resource {
+            continue;
+        }
+        if !covers(marker.as_ref(), line, column) {
+            continue;
+        }
+        lines.push(format!("{}: {}", severity_label(marker.severity), marker.message));
+    }
+    if lines.is_empty() {
+        None
+    } else {
+        Some(lines.join("\n"))
+    }
+}
+
+fn covers(marker: &Marker, line: usize, column: usize) -> bool {
+    if line < marker.start_line || line > marker.end_line {
+        return false;
+    }
+    if line == marker.start_line && column < marker.start_column {
+        return false;
+    }
+    if line == marker.end_line && column > marker.end_column {
+        return false;
+    }
+    true
+}
+
+pub fn severity_color(severity: u8) -> (u8, u8, u8) {
+    match severity {
+        ERROR => (0xf1, 0x4c, 0x4c),
+        WARNING => (0xcc, 0xa7, 0x00),
+        INFO => (0x37, 0x9e, 0xd8),
+        _ => (0xbb, 0xbb, 0xbb),
+    }
+}

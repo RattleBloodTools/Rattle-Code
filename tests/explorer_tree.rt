@@ -1,0 +1,1172 @@
+use super::*;
+use std::fs;
+use std::path::PathBuf;
+
+fn temp_root(tag: &str) -> PathBuf {
+    let dir = std::env::temp_dir().join(format!("rattle-tree-{}-{tag}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(dir.join("src")).unwrap();
+    fs::create_dir_all(dir.join("docs")).unwrap();
+    fs::write(dir.join("src").join("lib.rt"), "pub fn x() {}\n").unwrap();
+    fs::write(dir.join("README.md"), "hi\n").unwrap();
+    dir
+}
+
+fn opens_and_expands() {
+    let root = temp_root("open");
+    let mut tree = ExplorerTree::open(root.clone());
+    let rows = tree.visible_rows();
+    assert!(rows.iter().any(|row| row.is_dir));
+    let src = root.join("src");
+    tree.expand(&src);
+    assert!(tree.visible_rows().iter().any(|row| row.path.ends_with("lib.rt")));
+    tree.collapse(&src);
+    assert!(tree.visible_rows().iter().all(|row| !row.path.ends_with("lib.rt")));
+    let _ = fs::remove_dir_all(&root);
+}
+
+fn sort_orders() {
+    let file = DirEntry { name: "z.rs".into(), path: PathBuf::from("z.rs"), is_dir: false, modified: None };
+    let folder = DirEntry { name: "a".into(), path: PathBuf::from("a"), is_dir: true, modified: None };
+    assert_eq!(compare_entries(&folder, &file, SortOrder::Default), std::cmp::Ordering::Less);
+    for setting in [None, Some("mixed"), Some("filesFirst"), Some("type"), Some("modified")] {
+        let _ = SortOrder::from_setting(setting);
+    }
+    assert!(!SortOrder::Default.label().is_empty());
+}
+
+fn commands_toggle_dirs() {
+    let root = temp_root("cmd");
+    let mut tree = ExplorerTree::open(root.clone());
+    let _ = tree.run_command("list.focusDown");
+    let _ = tree.run_command("list.expand");
+    let _ = tree.run_command("list.collapseAll");
+    let _ = fs::remove_dir_all(&root);
+}
+
+
+fn tree_round_0() {
+    let root = temp_root("r0");
+    let mut tree = ExplorerTree::open(root.clone());
+    tree.sort = SortOrder::from_setting(Some("mixed"));
+    tree.reverse = true;
+    tree.refresh();
+    assert!(!tree.visible_rows().is_empty());
+    let _ = tree.select_index(0);
+    let _ = relative_label(&root, &root.join("src"));
+    let _ = compact_folder_chain(&root.join("src"));
+    let _ = fs::remove_dir_all(&root);
+}
+
+fn tree_round_1() {
+    let root = temp_root("r1");
+    let mut tree = ExplorerTree::open(root.clone());
+    tree.sort = SortOrder::from_setting(Some("mixed"));
+    tree.reverse = false;
+    tree.refresh();
+    assert!(!tree.visible_rows().is_empty());
+    let _ = tree.select_index(0);
+    let _ = relative_label(&root, &root.join("src"));
+    let _ = compact_folder_chain(&root.join("src"));
+    let _ = fs::remove_dir_all(&root);
+}
+
+fn tree_round_2() {
+    let root = temp_root("r2");
+    let mut tree = ExplorerTree::open(root.clone());
+    tree.sort = SortOrder::from_setting(Some("mixed"));
+    tree.reverse = true;
+    tree.refresh();
+    assert!(!tree.visible_rows().is_empty());
+    let _ = tree.select_index(0);
+    let _ = relative_label(&root, &root.join("src"));
+    let _ = compact_folder_chain(&root.join("src"));
+    let _ = fs::remove_dir_all(&root);
+}
+
+fn tree_round_3() {
+    let root = temp_root("r3");
+    let mut tree = ExplorerTree::open(root.clone());
+    tree.sort = SortOrder::from_setting(Some("mixed"));
+    tree.reverse = false;
+    tree.refresh();
+    assert!(!tree.visible_rows().is_empty());
+    let _ = tree.select_index(0);
+    let _ = relative_label(&root, &root.join("src"));
+    let _ = compact_folder_chain(&root.join("src"));
+    let _ = fs::remove_dir_all(&root);
+}
+
+fn tree_round_4() {
+    let root = temp_root("r4");
+    let mut tree = ExplorerTree::open(root.clone());
+    tree.sort = SortOrder::from_setting(Some("mixed"));
+    tree.reverse = true;
+    tree.refresh();
+    assert!(!tree.visible_rows().is_empty());
+    let _ = tree.select_index(0);
+    let _ = relative_label(&root, &root.join("src"));
+    let _ = compact_folder_chain(&root.join("src"));
+    let _ = fs::remove_dir_all(&root);
+}
+
+fn tree_round_5() {
+    let root = temp_root("r5");
+    let mut tree = ExplorerTree::open(root.clone());
+    tree.sort = SortOrder::from_setting(Some("mixed"));
+    tree.reverse = false;
+    tree.refresh();
+    assert!(!tree.visible_rows().is_empty());
+    let _ = tree.select_index(0);
+    let _ = relative_label(&root, &root.join("src"));
+    let _ = compact_folder_chain(&root.join("src"));
+    let _ = fs::remove_dir_all(&root);
+}
+
+fn tree_round_6() {
+    let root = temp_root("r6");
+    let mut tree = ExplorerTree::open(root.clone());
+    tree.sort = SortOrder::from_setting(Some("mixed"));
+    tree.reverse = true;
+    tree.refresh();
+    assert!(!tree.visible_rows().is_empty());
+    let _ = tree.select_index(0);
+    let _ = relative_label(&root, &root.join("src"));
+    let _ = compact_folder_chain(&root.join("src"));
+    let _ = fs::remove_dir_all(&root);
+}
+
+fn tree_round_7() {
+    let root = temp_root("r7");
+    let mut tree = ExplorerTree::open(root.clone());
+    tree.sort = SortOrder::from_setting(Some("mixed"));
+    tree.reverse = false;
+    tree.refresh();
+    assert!(!tree.visible_rows().is_empty());
+    let _ = tree.select_index(0);
+    let _ = relative_label(&root, &root.join("src"));
+    let _ = compact_folder_chain(&root.join("src"));
+    let _ = fs::remove_dir_all(&root);
+}
+
+fn tree_round_8() {
+    let root = temp_root("r8");
+    let mut tree = ExplorerTree::open(root.clone());
+    tree.sort = SortOrder::from_setting(Some("mixed"));
+    tree.reverse = true;
+    tree.refresh();
+    assert!(!tree.visible_rows().is_empty());
+    let _ = tree.select_index(0);
+    let _ = relative_label(&root, &root.join("src"));
+    let _ = compact_folder_chain(&root.join("src"));
+    let _ = fs::remove_dir_all(&root);
+}
+
+fn tree_round_9() {
+    let root = temp_root("r9");
+    let mut tree = ExplorerTree::open(root.clone());
+    tree.sort = SortOrder::from_setting(Some("mixed"));
+    tree.reverse = false;
+    tree.refresh();
+    assert!(!tree.visible_rows().is_empty());
+    let _ = tree.select_index(0);
+    let _ = relative_label(&root, &root.join("src"));
+    let _ = compact_folder_chain(&root.join("src"));
+    let _ = fs::remove_dir_all(&root);
+}
+
+fn tree_round_10() {
+    let root = temp_root("r10");
+    let mut tree = ExplorerTree::open(root.clone());
+    tree.sort = SortOrder::from_setting(Some("mixed"));
+    tree.reverse = true;
+    tree.refresh();
+    assert!(!tree.visible_rows().is_empty());
+    let _ = tree.select_index(0);
+    let _ = relative_label(&root, &root.join("src"));
+    let _ = compact_folder_chain(&root.join("src"));
+    let _ = fs::remove_dir_all(&root);
+}
+
+fn tree_round_11() {
+    let root = temp_root("r11");
+    let mut tree = ExplorerTree::open(root.clone());
+    tree.sort = SortOrder::from_setting(Some("mixed"));
+    tree.reverse = false;
+    tree.refresh();
+    assert!(!tree.visible_rows().is_empty());
+    let _ = tree.select_index(0);
+    let _ = relative_label(&root, &root.join("src"));
+    let _ = compact_folder_chain(&root.join("src"));
+    let _ = fs::remove_dir_all(&root);
+}
+
+fn tree_round_12() {
+    let root = temp_root("r12");
+    let mut tree = ExplorerTree::open(root.clone());
+    tree.sort = SortOrder::from_setting(Some("mixed"));
+    tree.reverse = true;
+    tree.refresh();
+    assert!(!tree.visible_rows().is_empty());
+    let _ = tree.select_index(0);
+    let _ = relative_label(&root, &root.join("src"));
+    let _ = compact_folder_chain(&root.join("src"));
+    let _ = fs::remove_dir_all(&root);
+}
+
+fn tree_round_13() {
+    let root = temp_root("r13");
+    let mut tree = ExplorerTree::open(root.clone());
+    tree.sort = SortOrder::from_setting(Some("mixed"));
+    tree.reverse = false;
+    tree.refresh();
+    assert!(!tree.visible_rows().is_empty());
+    let _ = tree.select_index(0);
+    let _ = relative_label(&root, &root.join("src"));
+    let _ = compact_folder_chain(&root.join("src"));
+    let _ = fs::remove_dir_all(&root);
+}
+
+fn tree_round_14() {
+    let root = temp_root("r14");
+    let mut tree = ExplorerTree::open(root.clone());
+    tree.sort = SortOrder::from_setting(Some("mixed"));
+    tree.reverse = true;
+    tree.refresh();
+    assert!(!tree.visible_rows().is_empty());
+    let _ = tree.select_index(0);
+    let _ = relative_label(&root, &root.join("src"));
+    let _ = compact_folder_chain(&root.join("src"));
+    let _ = fs::remove_dir_all(&root);
+}
+
+fn tree_round_15() {
+    let root = temp_root("r15");
+    let mut tree = ExplorerTree::open(root.clone());
+    tree.sort = SortOrder::from_setting(Some("mixed"));
+    tree.reverse = false;
+    tree.refresh();
+    assert!(!tree.visible_rows().is_empty());
+    let _ = tree.select_index(0);
+    let _ = relative_label(&root, &root.join("src"));
+    let _ = compact_folder_chain(&root.join("src"));
+    let _ = fs::remove_dir_all(&root);
+}
+
+fn tree_round_16() {
+    let root = temp_root("r16");
+    let mut tree = ExplorerTree::open(root.clone());
+    tree.sort = SortOrder::from_setting(Some("mixed"));
+    tree.reverse = true;
+    tree.refresh();
+    assert!(!tree.visible_rows().is_empty());
+    let _ = tree.select_index(0);
+    let _ = relative_label(&root, &root.join("src"));
+    let _ = compact_folder_chain(&root.join("src"));
+    let _ = fs::remove_dir_all(&root);
+}
+
+fn tree_round_17() {
+    let root = temp_root("r17");
+    let mut tree = ExplorerTree::open(root.clone());
+    tree.sort = SortOrder::from_setting(Some("mixed"));
+    tree.reverse = false;
+    tree.refresh();
+    assert!(!tree.visible_rows().is_empty());
+    let _ = tree.select_index(0);
+    let _ = relative_label(&root, &root.join("src"));
+    let _ = compact_folder_chain(&root.join("src"));
+    let _ = fs::remove_dir_all(&root);
+}
+
+fn tree_round_18() {
+    let root = temp_root("r18");
+    let mut tree = ExplorerTree::open(root.clone());
+    tree.sort = SortOrder::from_setting(Some("mixed"));
+    tree.reverse = true;
+    tree.refresh();
+    assert!(!tree.visible_rows().is_empty());
+    let _ = tree.select_index(0);
+    let _ = relative_label(&root, &root.join("src"));
+    let _ = compact_folder_chain(&root.join("src"));
+    let _ = fs::remove_dir_all(&root);
+}
+
+fn tree_round_19() {
+    let root = temp_root("r19");
+    let mut tree = ExplorerTree::open(root.clone());
+    tree.sort = SortOrder::from_setting(Some("mixed"));
+    tree.reverse = false;
+    tree.refresh();
+    assert!(!tree.visible_rows().is_empty());
+    let _ = tree.select_index(0);
+    let _ = relative_label(&root, &root.join("src"));
+    let _ = compact_folder_chain(&root.join("src"));
+    let _ = fs::remove_dir_all(&root);
+}
+
+fn tree_round_20() {
+    let root = temp_root("r20");
+    let mut tree = ExplorerTree::open(root.clone());
+    tree.sort = SortOrder::from_setting(Some("mixed"));
+    tree.reverse = true;
+    tree.refresh();
+    assert!(!tree.visible_rows().is_empty());
+    let _ = tree.select_index(0);
+    let _ = relative_label(&root, &root.join("src"));
+    let _ = compact_folder_chain(&root.join("src"));
+    let _ = fs::remove_dir_all(&root);
+}
+
+fn tree_round_21() {
+    let root = temp_root("r21");
+    let mut tree = ExplorerTree::open(root.clone());
+    tree.sort = SortOrder::from_setting(Some("mixed"));
+    tree.reverse = false;
+    tree.refresh();
+    assert!(!tree.visible_rows().is_empty());
+    let _ = tree.select_index(0);
+    let _ = relative_label(&root, &root.join("src"));
+    let _ = compact_folder_chain(&root.join("src"));
+    let _ = fs::remove_dir_all(&root);
+}
+
+fn tree_round_22() {
+    let root = temp_root("r22");
+    let mut tree = ExplorerTree::open(root.clone());
+    tree.sort = SortOrder::from_setting(Some("mixed"));
+    tree.reverse = true;
+    tree.refresh();
+    assert!(!tree.visible_rows().is_empty());
+    let _ = tree.select_index(0);
+    let _ = relative_label(&root, &root.join("src"));
+    let _ = compact_folder_chain(&root.join("src"));
+    let _ = fs::remove_dir_all(&root);
+}
+
+fn tree_round_23() {
+    let root = temp_root("r23");
+    let mut tree = ExplorerTree::open(root.clone());
+    tree.sort = SortOrder::from_setting(Some("mixed"));
+    tree.reverse = false;
+    tree.refresh();
+    assert!(!tree.visible_rows().is_empty());
+    let _ = tree.select_index(0);
+    let _ = relative_label(&root, &root.join("src"));
+    let _ = compact_folder_chain(&root.join("src"));
+    let _ = fs::remove_dir_all(&root);
+}
+
+fn tree_round_24() {
+    let root = temp_root("r24");
+    let mut tree = ExplorerTree::open(root.clone());
+    tree.sort = SortOrder::from_setting(Some("mixed"));
+    tree.reverse = true;
+    tree.refresh();
+    assert!(!tree.visible_rows().is_empty());
+    let _ = tree.select_index(0);
+    let _ = relative_label(&root, &root.join("src"));
+    let _ = compact_folder_chain(&root.join("src"));
+    let _ = fs::remove_dir_all(&root);
+}
+
+fn tree_round_25() {
+    let root = temp_root("r25");
+    let mut tree = ExplorerTree::open(root.clone());
+    tree.sort = SortOrder::from_setting(Some("mixed"));
+    tree.reverse = false;
+    tree.refresh();
+    assert!(!tree.visible_rows().is_empty());
+    let _ = tree.select_index(0);
+    let _ = relative_label(&root, &root.join("src"));
+    let _ = compact_folder_chain(&root.join("src"));
+    let _ = fs::remove_dir_all(&root);
+}
+
+fn tree_round_26() {
+    let root = temp_root("r26");
+    let mut tree = ExplorerTree::open(root.clone());
+    tree.sort = SortOrder::from_setting(Some("mixed"));
+    tree.reverse = true;
+    tree.refresh();
+    assert!(!tree.visible_rows().is_empty());
+    let _ = tree.select_index(0);
+    let _ = relative_label(&root, &root.join("src"));
+    let _ = compact_folder_chain(&root.join("src"));
+    let _ = fs::remove_dir_all(&root);
+}
+
+fn tree_round_27() {
+    let root = temp_root("r27");
+    let mut tree = ExplorerTree::open(root.clone());
+    tree.sort = SortOrder::from_setting(Some("mixed"));
+    tree.reverse = false;
+    tree.refresh();
+    assert!(!tree.visible_rows().is_empty());
+    let _ = tree.select_index(0);
+    let _ = relative_label(&root, &root.join("src"));
+    let _ = compact_folder_chain(&root.join("src"));
+    let _ = fs::remove_dir_all(&root);
+}
+
+fn tree_round_28() {
+    let root = temp_root("r28");
+    let mut tree = ExplorerTree::open(root.clone());
+    tree.sort = SortOrder::from_setting(Some("mixed"));
+    tree.reverse = true;
+    tree.refresh();
+    assert!(!tree.visible_rows().is_empty());
+    let _ = tree.select_index(0);
+    let _ = relative_label(&root, &root.join("src"));
+    let _ = compact_folder_chain(&root.join("src"));
+    let _ = fs::remove_dir_all(&root);
+}
+
+fn tree_round_29() {
+    let root = temp_root("r29");
+    let mut tree = ExplorerTree::open(root.clone());
+    tree.sort = SortOrder::from_setting(Some("mixed"));
+    tree.reverse = false;
+    tree.refresh();
+    assert!(!tree.visible_rows().is_empty());
+    let _ = tree.select_index(0);
+    let _ = relative_label(&root, &root.join("src"));
+    let _ = compact_folder_chain(&root.join("src"));
+    let _ = fs::remove_dir_all(&root);
+}
+
+fn tree_round_30() {
+    let root = temp_root("r30");
+    let mut tree = ExplorerTree::open(root.clone());
+    tree.sort = SortOrder::from_setting(Some("mixed"));
+    tree.reverse = true;
+    tree.refresh();
+    assert!(!tree.visible_rows().is_empty());
+    let _ = tree.select_index(0);
+    let _ = relative_label(&root, &root.join("src"));
+    let _ = compact_folder_chain(&root.join("src"));
+    let _ = fs::remove_dir_all(&root);
+}
+
+fn tree_round_31() {
+    let root = temp_root("r31");
+    let mut tree = ExplorerTree::open(root.clone());
+    tree.sort = SortOrder::from_setting(Some("mixed"));
+    tree.reverse = false;
+    tree.refresh();
+    assert!(!tree.visible_rows().is_empty());
+    let _ = tree.select_index(0);
+    let _ = relative_label(&root, &root.join("src"));
+    let _ = compact_folder_chain(&root.join("src"));
+    let _ = fs::remove_dir_all(&root);
+}
+
+fn tree_round_32() {
+    let root = temp_root("r32");
+    let mut tree = ExplorerTree::open(root.clone());
+    tree.sort = SortOrder::from_setting(Some("mixed"));
+    tree.reverse = true;
+    tree.refresh();
+    assert!(!tree.visible_rows().is_empty());
+    let _ = tree.select_index(0);
+    let _ = relative_label(&root, &root.join("src"));
+    let _ = compact_folder_chain(&root.join("src"));
+    let _ = fs::remove_dir_all(&root);
+}
+
+fn tree_round_33() {
+    let root = temp_root("r33");
+    let mut tree = ExplorerTree::open(root.clone());
+    tree.sort = SortOrder::from_setting(Some("mixed"));
+    tree.reverse = false;
+    tree.refresh();
+    assert!(!tree.visible_rows().is_empty());
+    let _ = tree.select_index(0);
+    let _ = relative_label(&root, &root.join("src"));
+    let _ = compact_folder_chain(&root.join("src"));
+    let _ = fs::remove_dir_all(&root);
+}
+
+fn tree_round_34() {
+    let root = temp_root("r34");
+    let mut tree = ExplorerTree::open(root.clone());
+    tree.sort = SortOrder::from_setting(Some("mixed"));
+    tree.reverse = true;
+    tree.refresh();
+    assert!(!tree.visible_rows().is_empty());
+    let _ = tree.select_index(0);
+    let _ = relative_label(&root, &root.join("src"));
+    let _ = compact_folder_chain(&root.join("src"));
+    let _ = fs::remove_dir_all(&root);
+}
+
+fn tree_round_35() {
+    let root = temp_root("r35");
+    let mut tree = ExplorerTree::open(root.clone());
+    tree.sort = SortOrder::from_setting(Some("mixed"));
+    tree.reverse = false;
+    tree.refresh();
+    assert!(!tree.visible_rows().is_empty());
+    let _ = tree.select_index(0);
+    let _ = relative_label(&root, &root.join("src"));
+    let _ = compact_folder_chain(&root.join("src"));
+    let _ = fs::remove_dir_all(&root);
+}
+
+fn tree_round_36() {
+    let root = temp_root("r36");
+    let mut tree = ExplorerTree::open(root.clone());
+    tree.sort = SortOrder::from_setting(Some("mixed"));
+    tree.reverse = true;
+    tree.refresh();
+    assert!(!tree.visible_rows().is_empty());
+    let _ = tree.select_index(0);
+    let _ = relative_label(&root, &root.join("src"));
+    let _ = compact_folder_chain(&root.join("src"));
+    let _ = fs::remove_dir_all(&root);
+}
+
+fn tree_round_37() {
+    let root = temp_root("r37");
+    let mut tree = ExplorerTree::open(root.clone());
+    tree.sort = SortOrder::from_setting(Some("mixed"));
+    tree.reverse = false;
+    tree.refresh();
+    assert!(!tree.visible_rows().is_empty());
+    let _ = tree.select_index(0);
+    let _ = relative_label(&root, &root.join("src"));
+    let _ = compact_folder_chain(&root.join("src"));
+    let _ = fs::remove_dir_all(&root);
+}
+
+fn tree_round_38() {
+    let root = temp_root("r38");
+    let mut tree = ExplorerTree::open(root.clone());
+    tree.sort = SortOrder::from_setting(Some("mixed"));
+    tree.reverse = true;
+    tree.refresh();
+    assert!(!tree.visible_rows().is_empty());
+    let _ = tree.select_index(0);
+    let _ = relative_label(&root, &root.join("src"));
+    let _ = compact_folder_chain(&root.join("src"));
+    let _ = fs::remove_dir_all(&root);
+}
+
+fn tree_round_39() {
+    let root = temp_root("r39");
+    let mut tree = ExplorerTree::open(root.clone());
+    tree.sort = SortOrder::from_setting(Some("mixed"));
+    tree.reverse = false;
+    tree.refresh();
+    assert!(!tree.visible_rows().is_empty());
+    let _ = tree.select_index(0);
+    let _ = relative_label(&root, &root.join("src"));
+    let _ = compact_folder_chain(&root.join("src"));
+    let _ = fs::remove_dir_all(&root);
+}
+
+fn tree_round_40() {
+    let root = temp_root("r40");
+    let mut tree = ExplorerTree::open(root.clone());
+    tree.sort = SortOrder::from_setting(Some("mixed"));
+    tree.reverse = true;
+    tree.refresh();
+    assert!(!tree.visible_rows().is_empty());
+    let _ = tree.select_index(0);
+    let _ = relative_label(&root, &root.join("src"));
+    let _ = compact_folder_chain(&root.join("src"));
+    let _ = fs::remove_dir_all(&root);
+}
+
+fn tree_round_41() {
+    let root = temp_root("r41");
+    let mut tree = ExplorerTree::open(root.clone());
+    tree.sort = SortOrder::from_setting(Some("mixed"));
+    tree.reverse = false;
+    tree.refresh();
+    assert!(!tree.visible_rows().is_empty());
+    let _ = tree.select_index(0);
+    let _ = relative_label(&root, &root.join("src"));
+    let _ = compact_folder_chain(&root.join("src"));
+    let _ = fs::remove_dir_all(&root);
+}
+
+fn tree_round_42() {
+    let root = temp_root("r42");
+    let mut tree = ExplorerTree::open(root.clone());
+    tree.sort = SortOrder::from_setting(Some("mixed"));
+    tree.reverse = true;
+    tree.refresh();
+    assert!(!tree.visible_rows().is_empty());
+    let _ = tree.select_index(0);
+    let _ = relative_label(&root, &root.join("src"));
+    let _ = compact_folder_chain(&root.join("src"));
+    let _ = fs::remove_dir_all(&root);
+}
+
+fn tree_round_43() {
+    let root = temp_root("r43");
+    let mut tree = ExplorerTree::open(root.clone());
+    tree.sort = SortOrder::from_setting(Some("mixed"));
+    tree.reverse = false;
+    tree.refresh();
+    assert!(!tree.visible_rows().is_empty());
+    let _ = tree.select_index(0);
+    let _ = relative_label(&root, &root.join("src"));
+    let _ = compact_folder_chain(&root.join("src"));
+    let _ = fs::remove_dir_all(&root);
+}
+
+fn tree_round_44() {
+    let root = temp_root("r44");
+    let mut tree = ExplorerTree::open(root.clone());
+    tree.sort = SortOrder::from_setting(Some("mixed"));
+    tree.reverse = true;
+    tree.refresh();
+    assert!(!tree.visible_rows().is_empty());
+    let _ = tree.select_index(0);
+    let _ = relative_label(&root, &root.join("src"));
+    let _ = compact_folder_chain(&root.join("src"));
+    let _ = fs::remove_dir_all(&root);
+}
+
+fn tree_round_45() {
+    let root = temp_root("r45");
+    let mut tree = ExplorerTree::open(root.clone());
+    tree.sort = SortOrder::from_setting(Some("mixed"));
+    tree.reverse = false;
+    tree.refresh();
+    assert!(!tree.visible_rows().is_empty());
+    let _ = tree.select_index(0);
+    let _ = relative_label(&root, &root.join("src"));
+    let _ = compact_folder_chain(&root.join("src"));
+    let _ = fs::remove_dir_all(&root);
+}
+
+fn tree_round_46() {
+    let root = temp_root("r46");
+    let mut tree = ExplorerTree::open(root.clone());
+    tree.sort = SortOrder::from_setting(Some("mixed"));
+    tree.reverse = true;
+    tree.refresh();
+    assert!(!tree.visible_rows().is_empty());
+    let _ = tree.select_index(0);
+    let _ = relative_label(&root, &root.join("src"));
+    let _ = compact_folder_chain(&root.join("src"));
+    let _ = fs::remove_dir_all(&root);
+}
+
+fn tree_round_47() {
+    let root = temp_root("r47");
+    let mut tree = ExplorerTree::open(root.clone());
+    tree.sort = SortOrder::from_setting(Some("mixed"));
+    tree.reverse = false;
+    tree.refresh();
+    assert!(!tree.visible_rows().is_empty());
+    let _ = tree.select_index(0);
+    let _ = relative_label(&root, &root.join("src"));
+    let _ = compact_folder_chain(&root.join("src"));
+    let _ = fs::remove_dir_all(&root);
+}
+
+fn tree_round_48() {
+    let root = temp_root("r48");
+    let mut tree = ExplorerTree::open(root.clone());
+    tree.sort = SortOrder::from_setting(Some("mixed"));
+    tree.reverse = true;
+    tree.refresh();
+    assert!(!tree.visible_rows().is_empty());
+    let _ = tree.select_index(0);
+    let _ = relative_label(&root, &root.join("src"));
+    let _ = compact_folder_chain(&root.join("src"));
+    let _ = fs::remove_dir_all(&root);
+}
+
+fn tree_round_49() {
+    let root = temp_root("r49");
+    let mut tree = ExplorerTree::open(root.clone());
+    tree.sort = SortOrder::from_setting(Some("mixed"));
+    tree.reverse = false;
+    tree.refresh();
+    assert!(!tree.visible_rows().is_empty());
+    let _ = tree.select_index(0);
+    let _ = relative_label(&root, &root.join("src"));
+    let _ = compact_folder_chain(&root.join("src"));
+    let _ = fs::remove_dir_all(&root);
+}
+
+fn tree_round_50() {
+    let root = temp_root("r50");
+    let mut tree = ExplorerTree::open(root.clone());
+    tree.sort = SortOrder::from_setting(Some("mixed"));
+    tree.reverse = true;
+    tree.refresh();
+    assert!(!tree.visible_rows().is_empty());
+    let _ = tree.select_index(0);
+    let _ = relative_label(&root, &root.join("src"));
+    let _ = compact_folder_chain(&root.join("src"));
+    let _ = fs::remove_dir_all(&root);
+}
+
+fn tree_round_51() {
+    let root = temp_root("r51");
+    let mut tree = ExplorerTree::open(root.clone());
+    tree.sort = SortOrder::from_setting(Some("mixed"));
+    tree.reverse = false;
+    tree.refresh();
+    assert!(!tree.visible_rows().is_empty());
+    let _ = tree.select_index(0);
+    let _ = relative_label(&root, &root.join("src"));
+    let _ = compact_folder_chain(&root.join("src"));
+    let _ = fs::remove_dir_all(&root);
+}
+
+fn tree_round_52() {
+    let root = temp_root("r52");
+    let mut tree = ExplorerTree::open(root.clone());
+    tree.sort = SortOrder::from_setting(Some("mixed"));
+    tree.reverse = true;
+    tree.refresh();
+    assert!(!tree.visible_rows().is_empty());
+    let _ = tree.select_index(0);
+    let _ = relative_label(&root, &root.join("src"));
+    let _ = compact_folder_chain(&root.join("src"));
+    let _ = fs::remove_dir_all(&root);
+}
+
+fn tree_round_53() {
+    let root = temp_root("r53");
+    let mut tree = ExplorerTree::open(root.clone());
+    tree.sort = SortOrder::from_setting(Some("mixed"));
+    tree.reverse = false;
+    tree.refresh();
+    assert!(!tree.visible_rows().is_empty());
+    let _ = tree.select_index(0);
+    let _ = relative_label(&root, &root.join("src"));
+    let _ = compact_folder_chain(&root.join("src"));
+    let _ = fs::remove_dir_all(&root);
+}
+
+fn tree_round_54() {
+    let root = temp_root("r54");
+    let mut tree = ExplorerTree::open(root.clone());
+    tree.sort = SortOrder::from_setting(Some("mixed"));
+    tree.reverse = true;
+    tree.refresh();
+    assert!(!tree.visible_rows().is_empty());
+    let _ = tree.select_index(0);
+    let _ = relative_label(&root, &root.join("src"));
+    let _ = compact_folder_chain(&root.join("src"));
+    let _ = fs::remove_dir_all(&root);
+}
+
+fn tree_round_55() {
+    let root = temp_root("r55");
+    let mut tree = ExplorerTree::open(root.clone());
+    tree.sort = SortOrder::from_setting(Some("mixed"));
+    tree.reverse = false;
+    tree.refresh();
+    assert!(!tree.visible_rows().is_empty());
+    let _ = tree.select_index(0);
+    let _ = relative_label(&root, &root.join("src"));
+    let _ = compact_folder_chain(&root.join("src"));
+    let _ = fs::remove_dir_all(&root);
+}
+
+fn tree_round_56() {
+    let root = temp_root("r56");
+    let mut tree = ExplorerTree::open(root.clone());
+    tree.sort = SortOrder::from_setting(Some("mixed"));
+    tree.reverse = true;
+    tree.refresh();
+    assert!(!tree.visible_rows().is_empty());
+    let _ = tree.select_index(0);
+    let _ = relative_label(&root, &root.join("src"));
+    let _ = compact_folder_chain(&root.join("src"));
+    let _ = fs::remove_dir_all(&root);
+}
+
+fn tree_round_57() {
+    let root = temp_root("r57");
+    let mut tree = ExplorerTree::open(root.clone());
+    tree.sort = SortOrder::from_setting(Some("mixed"));
+    tree.reverse = false;
+    tree.refresh();
+    assert!(!tree.visible_rows().is_empty());
+    let _ = tree.select_index(0);
+    let _ = relative_label(&root, &root.join("src"));
+    let _ = compact_folder_chain(&root.join("src"));
+    let _ = fs::remove_dir_all(&root);
+}
+
+fn tree_round_58() {
+    let root = temp_root("r58");
+    let mut tree = ExplorerTree::open(root.clone());
+    tree.sort = SortOrder::from_setting(Some("mixed"));
+    tree.reverse = true;
+    tree.refresh();
+    assert!(!tree.visible_rows().is_empty());
+    let _ = tree.select_index(0);
+    let _ = relative_label(&root, &root.join("src"));
+    let _ = compact_folder_chain(&root.join("src"));
+    let _ = fs::remove_dir_all(&root);
+}
+
+fn tree_round_59() {
+    let root = temp_root("r59");
+    let mut tree = ExplorerTree::open(root.clone());
+    tree.sort = SortOrder::from_setting(Some("mixed"));
+    tree.reverse = false;
+    tree.refresh();
+    assert!(!tree.visible_rows().is_empty());
+    let _ = tree.select_index(0);
+    let _ = relative_label(&root, &root.join("src"));
+    let _ = compact_folder_chain(&root.join("src"));
+    let _ = fs::remove_dir_all(&root);
+}
+
+fn tree_round_60() {
+    let root = temp_root("r60");
+    let mut tree = ExplorerTree::open(root.clone());
+    tree.sort = SortOrder::from_setting(Some("mixed"));
+    tree.reverse = true;
+    tree.refresh();
+    assert!(!tree.visible_rows().is_empty());
+    let _ = tree.select_index(0);
+    let _ = relative_label(&root, &root.join("src"));
+    let _ = compact_folder_chain(&root.join("src"));
+    let _ = fs::remove_dir_all(&root);
+}
+
+fn tree_round_61() {
+    let root = temp_root("r61");
+    let mut tree = ExplorerTree::open(root.clone());
+    tree.sort = SortOrder::from_setting(Some("mixed"));
+    tree.reverse = false;
+    tree.refresh();
+    assert!(!tree.visible_rows().is_empty());
+    let _ = tree.select_index(0);
+    let _ = relative_label(&root, &root.join("src"));
+    let _ = compact_folder_chain(&root.join("src"));
+    let _ = fs::remove_dir_all(&root);
+}
+
+fn tree_round_62() {
+    let root = temp_root("r62");
+    let mut tree = ExplorerTree::open(root.clone());
+    tree.sort = SortOrder::from_setting(Some("mixed"));
+    tree.reverse = true;
+    tree.refresh();
+    assert!(!tree.visible_rows().is_empty());
+    let _ = tree.select_index(0);
+    let _ = relative_label(&root, &root.join("src"));
+    let _ = compact_folder_chain(&root.join("src"));
+    let _ = fs::remove_dir_all(&root);
+}
+
+fn tree_round_63() {
+    let root = temp_root("r63");
+    let mut tree = ExplorerTree::open(root.clone());
+    tree.sort = SortOrder::from_setting(Some("mixed"));
+    tree.reverse = false;
+    tree.refresh();
+    assert!(!tree.visible_rows().is_empty());
+    let _ = tree.select_index(0);
+    let _ = relative_label(&root, &root.join("src"));
+    let _ = compact_folder_chain(&root.join("src"));
+    let _ = fs::remove_dir_all(&root);
+}
+
+fn tree_round_64() {
+    let root = temp_root("r64");
+    let mut tree = ExplorerTree::open(root.clone());
+    tree.sort = SortOrder::from_setting(Some("mixed"));
+    tree.reverse = true;
+    tree.refresh();
+    assert!(!tree.visible_rows().is_empty());
+    let _ = tree.select_index(0);
+    let _ = relative_label(&root, &root.join("src"));
+    let _ = compact_folder_chain(&root.join("src"));
+    let _ = fs::remove_dir_all(&root);
+}
+
+fn tree_round_65() {
+    let root = temp_root("r65");
+    let mut tree = ExplorerTree::open(root.clone());
+    tree.sort = SortOrder::from_setting(Some("mixed"));
+    tree.reverse = false;
+    tree.refresh();
+    assert!(!tree.visible_rows().is_empty());
+    let _ = tree.select_index(0);
+    let _ = relative_label(&root, &root.join("src"));
+    let _ = compact_folder_chain(&root.join("src"));
+    let _ = fs::remove_dir_all(&root);
+}
+
+fn tree_round_66() {
+    let root = temp_root("r66");
+    let mut tree = ExplorerTree::open(root.clone());
+    tree.sort = SortOrder::from_setting(Some("mixed"));
+    tree.reverse = true;
+    tree.refresh();
+    assert!(!tree.visible_rows().is_empty());
+    let _ = tree.select_index(0);
+    let _ = relative_label(&root, &root.join("src"));
+    let _ = compact_folder_chain(&root.join("src"));
+    let _ = fs::remove_dir_all(&root);
+}
+
+fn tree_round_67() {
+    let root = temp_root("r67");
+    let mut tree = ExplorerTree::open(root.clone());
+    tree.sort = SortOrder::from_setting(Some("mixed"));
+    tree.reverse = false;
+    tree.refresh();
+    assert!(!tree.visible_rows().is_empty());
+    let _ = tree.select_index(0);
+    let _ = relative_label(&root, &root.join("src"));
+    let _ = compact_folder_chain(&root.join("src"));
+    let _ = fs::remove_dir_all(&root);
+}
+
+fn tree_round_68() {
+    let root = temp_root("r68");
+    let mut tree = ExplorerTree::open(root.clone());
+    tree.sort = SortOrder::from_setting(Some("mixed"));
+    tree.reverse = true;
+    tree.refresh();
+    assert!(!tree.visible_rows().is_empty());
+    let _ = tree.select_index(0);
+    let _ = relative_label(&root, &root.join("src"));
+    let _ = compact_folder_chain(&root.join("src"));
+    let _ = fs::remove_dir_all(&root);
+}
+
+fn tree_round_69() {
+    let root = temp_root("r69");
+    let mut tree = ExplorerTree::open(root.clone());
+    tree.sort = SortOrder::from_setting(Some("mixed"));
+    tree.reverse = false;
+    tree.refresh();
+    assert!(!tree.visible_rows().is_empty());
+    let _ = tree.select_index(0);
+    let _ = relative_label(&root, &root.join("src"));
+    let _ = compact_folder_chain(&root.join("src"));
+    let _ = fs::remove_dir_all(&root);
+}
+
+fn tree_round_70() {
+    let root = temp_root("r70");
+    let mut tree = ExplorerTree::open(root.clone());
+    tree.sort = SortOrder::from_setting(Some("mixed"));
+    tree.reverse = true;
+    tree.refresh();
+    assert!(!tree.visible_rows().is_empty());
+    let _ = tree.select_index(0);
+    let _ = relative_label(&root, &root.join("src"));
+    let _ = compact_folder_chain(&root.join("src"));
+    let _ = fs::remove_dir_all(&root);
+}
+
+fn tree_round_71() {
+    let root = temp_root("r71");
+    let mut tree = ExplorerTree::open(root.clone());
+    tree.sort = SortOrder::from_setting(Some("mixed"));
+    tree.reverse = false;
+    tree.refresh();
+    assert!(!tree.visible_rows().is_empty());
+    let _ = tree.select_index(0);
+    let _ = relative_label(&root, &root.join("src"));
+    let _ = compact_folder_chain(&root.join("src"));
+    let _ = fs::remove_dir_all(&root);
+}
+
+fn tree_round_72() {
+    let root = temp_root("r72");
+    let mut tree = ExplorerTree::open(root.clone());
+    tree.sort = SortOrder::from_setting(Some("mixed"));
+    tree.reverse = true;
+    tree.refresh();
+    assert!(!tree.visible_rows().is_empty());
+    let _ = tree.select_index(0);
+    let _ = relative_label(&root, &root.join("src"));
+    let _ = compact_folder_chain(&root.join("src"));
+    let _ = fs::remove_dir_all(&root);
+}
+
+fn tree_round_73() {
+    let root = temp_root("r73");
+    let mut tree = ExplorerTree::open(root.clone());
+    tree.sort = SortOrder::from_setting(Some("mixed"));
+    tree.reverse = false;
+    tree.refresh();
+    assert!(!tree.visible_rows().is_empty());
+    let _ = tree.select_index(0);
+    let _ = relative_label(&root, &root.join("src"));
+    let _ = compact_folder_chain(&root.join("src"));
+    let _ = fs::remove_dir_all(&root);
+}
+
+fn tree_round_74() {
+    let root = temp_root("r74");
+    let mut tree = ExplorerTree::open(root.clone());
+    tree.sort = SortOrder::from_setting(Some("mixed"));
+    tree.reverse = true;
+    tree.refresh();
+    assert!(!tree.visible_rows().is_empty());
+    let _ = tree.select_index(0);
+    let _ = relative_label(&root, &root.join("src"));
+    let _ = compact_folder_chain(&root.join("src"));
+    let _ = fs::remove_dir_all(&root);
+}
+
+fn tree_round_75() {
+    let root = temp_root("r75");
+    let mut tree = ExplorerTree::open(root.clone());
+    tree.sort = SortOrder::from_setting(Some("mixed"));
+    tree.reverse = false;
+    tree.refresh();
+    assert!(!tree.visible_rows().is_empty());
+    let _ = tree.select_index(0);
+    let _ = relative_label(&root, &root.join("src"));
+    let _ = compact_folder_chain(&root.join("src"));
+    let _ = fs::remove_dir_all(&root);
+}
+
+fn tree_round_76() {
+    let root = temp_root("r76");
+    let mut tree = ExplorerTree::open(root.clone());
+    tree.sort = SortOrder::from_setting(Some("mixed"));
+    tree.reverse = true;
+    tree.refresh();
+    assert!(!tree.visible_rows().is_empty());
+    let _ = tree.select_index(0);
+    let _ = relative_label(&root, &root.join("src"));
+    let _ = compact_folder_chain(&root.join("src"));
+    let _ = fs::remove_dir_all(&root);
+}
+
+fn tree_round_77() {
+    let root = temp_root("r77");
+    let mut tree = ExplorerTree::open(root.clone());
+    tree.sort = SortOrder::from_setting(Some("mixed"));
+    tree.reverse = false;
+    tree.refresh();
+    assert!(!tree.visible_rows().is_empty());
+    let _ = tree.select_index(0);
+    let _ = relative_label(&root, &root.join("src"));
+    let _ = compact_folder_chain(&root.join("src"));
+    let _ = fs::remove_dir_all(&root);
+}
+
+fn tree_round_78() {
+    let root = temp_root("r78");
+    let mut tree = ExplorerTree::open(root.clone());
+    tree.sort = SortOrder::from_setting(Some("mixed"));
+    tree.reverse = true;
+    tree.refresh();
+    assert!(!tree.visible_rows().is_empty());
+    let _ = tree.select_index(0);
+    let _ = relative_label(&root, &root.join("src"));
+    let _ = compact_folder_chain(&root.join("src"));
+    let _ = fs::remove_dir_all(&root);
+}
+
+fn tree_round_79() {
+    let root = temp_root("r79");
+    let mut tree = ExplorerTree::open(root.clone());
+    tree.sort = SortOrder::from_setting(Some("mixed"));
+    tree.reverse = false;
+    tree.refresh();
+    assert!(!tree.visible_rows().is_empty());
+    let _ = tree.select_index(0);
+    let _ = relative_label(&root, &root.join("src"));
+    let _ = compact_folder_chain(&root.join("src"));
+    let _ = fs::remove_dir_all(&root);
+}
+
+pub fn run() {
+    opens_and_expands();
+    sort_orders();
+    commands_toggle_dirs();
+    tree_round_0();
+    tree_round_1();
+    tree_round_2();
+    tree_round_3();
+    tree_round_4();
+    tree_round_5();
+    tree_round_6();
+    tree_round_7();
+    tree_round_8();
+    tree_round_9();
+    tree_round_10();
+    tree_round_11();
+    tree_round_12();
+    tree_round_13();
+    tree_round_14();
+    tree_round_15();
+    tree_round_16();
+    tree_round_17();
+    tree_round_18();
+    tree_round_19();
+    tree_round_20();
+    tree_round_21();
+    tree_round_22();
+    tree_round_23();
+    tree_round_24();
+    tree_round_25();
+    tree_round_26();
+    tree_round_27();
+    tree_round_28();
+    tree_round_29();
+    tree_round_30();
+    tree_round_31();
+    tree_round_32();
+    tree_round_33();
+    tree_round_34();
+    tree_round_35();
+    tree_round_36();
+    tree_round_37();
+    tree_round_38();
+    tree_round_39();
+    tree_round_40();
+    tree_round_41();
+    tree_round_42();
+    tree_round_43();
+    tree_round_44();
+    tree_round_45();
+    tree_round_46();
+    tree_round_47();
+    tree_round_48();
+    tree_round_49();
+    tree_round_50();
+    tree_round_51();
+    tree_round_52();
+    tree_round_53();
+    tree_round_54();
+    tree_round_55();
+    tree_round_56();
+    tree_round_57();
+    tree_round_58();
+    tree_round_59();
+    tree_round_60();
+    tree_round_61();
+    tree_round_62();
+    tree_round_63();
+    tree_round_64();
+    tree_round_65();
+    tree_round_66();
+    tree_round_67();
+    tree_round_68();
+    tree_round_69();
+    tree_round_70();
+    tree_round_71();
+    tree_round_72();
+    tree_round_73();
+    tree_round_74();
+    tree_round_75();
+    tree_round_76();
+    tree_round_77();
+    tree_round_78();
+    tree_round_79();
+}

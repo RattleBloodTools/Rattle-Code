@@ -1,0 +1,236 @@
+//! hoverService.ts / hoverWidget.ts layout and action tooltips, without GPUI.
+//!
+//! Adapted from RSCode `native/crates/app/src/workbench/hover.rs`.
+
+use crate::nls;
+
+pub const POINTER_SIZE: f32 = 3.0;
+pub const HOVER_BORDER_WIDTH: f32 = 2.0;
+pub const WINDOW_EDGE_MARGIN: f32 = 2.0;
+pub const FONT_SIZE: f32 = 12.0;
+pub const LINE_HEIGHT: f32 = 19.0;
+pub const PADDING_X: f32 = 8.0;
+pub const PADDING_Y: f32 = 2.0;
+pub const MAX_WIDTH: f32 = 700.0;
+pub const TEXT_MAX_WIDTH: f32 = 500.0;
+pub const STATUS_BAR_HEIGHT: f32 = 22.0;
+pub const MOUSE_OUT_DELAY_MS: u64 = 200;
+pub const POINTER_RADIUS: f32 = 3.0;
+pub const RADIUS: f32 = 8.0;
+pub const HOVER_CONTENTS: &str = "workbench-hover-contents";
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum HoverPosition { Left, Right, Below, Above }
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum HoverContent {
+    Text(String),
+    Action { title: &'static str, command: &'static str },
+    Preview(String),
+    Markdown(String),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct HoverOptions {
+    pub position: HoverPosition,
+    pub follows_mouse: bool,
+    pub instant: bool,
+    pub max_height_ratio: f32,
+    pub sticky: bool,
+    pub anchor_right: bool,
+    pub hide_on_key_down: bool,
+    pub extra_padding_x: f32,
+}
+
+impl HoverOptions {
+    pub fn mouse() -> Self {
+        HoverOptions { position: HoverPosition::Below, follows_mouse: true, instant: false, max_height_ratio: 0.5, sticky: false, anchor_right: false, hide_on_key_down: true, extra_padding_x: 0.0 }
+    }
+    pub fn instant() -> Self {
+        HoverOptions { position: HoverPosition::Above, follows_mouse: false, instant: true, max_height_ratio: 0.5, sticky: false, anchor_right: false, hide_on_key_down: true, extra_padding_x: 0.0 }
+    }
+    pub fn status_bar() -> Self { HoverOptions { max_height_ratio: 0.9, ..Self::instant() } }
+    pub fn editor() -> Self { HoverOptions { position: HoverPosition::Above, follows_mouse: false, instant: false, max_height_ratio: 0.4, sticky: false, anchor_right: false, hide_on_key_down: true, extra_padding_x: 0.0 } }
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct HoverLayout {
+    pub x: f32,
+    pub y: f32,
+    pub width: f32,
+    pub height: f32,
+    pub pointer: HoverPosition,
+}
+
+#[derive(Clone, Debug)]
+pub struct HoverWidget {
+    pub content: HoverContent,
+    pub options: HoverOptions,
+    pub visible: bool,
+    pub text: String,
+}
+
+impl HoverWidget {
+    pub fn new(content: HoverContent, options: HoverOptions) -> Self {
+        let text = resolve_text(&content);
+        HoverWidget { content, options, visible: true, text }
+    }
+    pub fn hide(&mut self) { self.visible = false; }
+    pub fn show(&mut self) { self.visible = true; }
+    pub fn lines(&self) -> Vec<String> {
+        wrap_text(&self.text, 72)
+    }
+    pub fn layout(&self, target: (f32, f32, f32, f32), window: (f32, f32), mouse: Option<(f32, f32)>) -> HoverLayout {
+        layout_hover(&self.lines(), self.options, target, window, mouse)
+    }
+}
+
+pub fn resolve_text(content: &HoverContent) -> String {
+    match content {
+        HoverContent::Text(text) => text.clone(),
+        HoverContent::Action { title, command } => action_title(command, title).into_owned(),
+        HoverContent::Preview(title) => format!("{title} (preview)"),
+        HoverContent::Markdown(text) => text.clone(),
+    }
+}
+
+pub fn wrap_text(text: &str, width: usize) -> Vec<String> {
+    let mut lines = Vec::new();
+    for raw in text.split('\n') {
+        if raw.is_empty() { lines.push(String::new()); continue; }
+        let mut current = String::new();
+        for word in raw.split_whitespace() {
+            if current.is_empty() { current = word.to_string(); continue; }
+            if current.len() + 1 + word.len() > width { lines.push(current); current = word.to_string(); }
+            else { current.push(' '); current.push_str(word); }
+        }
+        if !current.is_empty() { lines.push(current); }
+    }
+    if lines.is_empty() { lines.push(String::new()); }
+    lines
+}
+
+pub fn layout_hover(lines: &[String], options: HoverOptions, target: (f32, f32, f32, f32), window: (f32, f32), mouse: Option<(f32, f32)>) -> HoverLayout {
+    let (tx, ty, tw, th) = target;
+    let (ww, wh) = window;
+    let width = (lines.iter().map(|line| line.chars().count()).max().unwrap_or(0) as f32 * 6.0 + PADDING_X * 2.0 + options.extra_padding_x * 2.0).clamp(80.0, MAX_WIDTH.min(ww - WINDOW_EDGE_MARGIN * 2.0));
+    let height = (lines.len() as f32 * LINE_HEIGHT + PADDING_Y * 2.0).min(wh * options.max_height_ratio).max(LINE_HEIGHT);
+    let mut x = tx;
+    let mut y = ty + th;
+    let mut pointer = options.position;
+    if options.follows_mouse {
+        if let Some((mx, my)) = mouse { x = mx + 10.0; y = my + 10.0; }
+    }
+    match options.position {
+        HoverPosition::Above => { y = ty - height - POINTER_SIZE; }
+        HoverPosition::Below => { y = ty + th + POINTER_SIZE; }
+        HoverPosition::Right => { x = tx + tw + POINTER_SIZE; y = ty; }
+        HoverPosition::Left => { x = tx - width - POINTER_SIZE; y = ty; }
+    }
+    if options.anchor_right { x = tx + tw - width; }
+    if x + width > ww - WINDOW_EDGE_MARGIN { x = (ww - WINDOW_EDGE_MARGIN - width).max(WINDOW_EDGE_MARGIN); }
+    if x < WINDOW_EDGE_MARGIN { x = WINDOW_EDGE_MARGIN; }
+    if y + height > wh - WINDOW_EDGE_MARGIN {
+        y = (ty - height - POINTER_SIZE).max(WINDOW_EDGE_MARGIN);
+        pointer = HoverPosition::Above;
+    }
+    if y < WINDOW_EDGE_MARGIN { y = WINDOW_EDGE_MARGIN; }
+    HoverLayout { x, y, width, height, pointer }
+}
+
+pub fn action_title<'a>(command: &str, title: &'a str) -> std::borrow::Cow<'a, str> {
+    let key = match (command, title) {
+        ("workbench.action.navigateBack", "Go Back") => "vs/workbench/browser/parts/editor/editorActions#navigateBack",
+        ("workbench.action.navigateForward", "Go Forward") => "vs/workbench/browser/parts/editor/editorActions#navigateForward",
+        ("workbench.action.customizeLayout", "Customize Layout...") => "vs/workbench/browser/actions/layoutActions#customizeLayout",
+        ("workbench.action.toggleSidebarVisibility", "Toggle Primary Side Bar") => "vs/workbench/browser/actions/layoutActions#toggleSideBar",
+        ("workbench.action.togglePanel", "Toggle Panel") => "vs/workbench/browser/parts/panel/panelActions#togglePanel",
+        ("workbench.action.toggleAuxiliaryBar", "Toggle Secondary Side Bar") => "vs/workbench/browser/parts/auxiliarybar/auxiliaryBarActions#toggleSecondarySideBar",
+        ("editor.closeTestPeek", "Close") => "vs/workbench/contrib/testing/browser/testingOutputPeek#close",
+        ("workbench.action.openSettingsJson", "Open Settings (JSON)") => "vs/workbench/contrib/preferences/browser/preferences.contribution#openSettingsJson",
+        ("workbench.action.openGlobalKeybindingsFile", "Open Keyboard Shortcuts (JSON)") => "vs/workbench/contrib/preferences/browser/preferences.contribution#openGlobalKeybindingsFile",
+        ("workbench.files.action.createFileFromExplorer", "New File...") => "vs/workbench/contrib/files/browser/views/explorerView#createNewFile",
+        ("workbench.files.action.createFolderFromExplorer", "New Folder...") => "vs/workbench/contrib/files/browser/views/explorerView#createNewFolder",
+        ("workbench.files.action.refreshFilesExplorer", "Refresh Explorer") => "vs/workbench/contrib/files/browser/views/explorerView#refreshExplorer",
+        ("workbench.files.action.collapseExplorerFolders", "Collapse Folders in Explorer") => "vs/workbench/contrib/files/browser/views/explorerView#collapseExplorerFolders",
+        ("workbench.action.files.newUntitledFile", "New Untitled Text File") => "vs/workbench/contrib/files/browser/views/openEditorsView#newUntitledFile",
+        ("workbench.action.toggleEditorGroupLayout", "Toggle Vertical/Horizontal Editor Layout") => "vs/workbench/contrib/files/browser/views/openEditorsView#flipLayout",
+        ("workbench.action.files.saveAll", "Save All") => "vs/workbench/contrib/files/browser/fileConstants#saveAll",
+        ("workbench.action.closeAllEditors", "Close All Editors") => "vs/workbench/browser/parts/editor/editorActions#closeAllEditors",
+        ("workbench.action.disableCompactAuxiliaryWindow", "Turn Off Compact Mode") => "vs/workbench/browser/parts/editor/auxiliaryEditorPart#disableCompactAuxiliaryWindow",
+        ("workbench.action.enableCompactAuxiliaryWindow", "Turn On Compact Mode") => "vs/workbench/browser/parts/editor/auxiliaryEditorPart#enableCompactAuxiliaryWindow",
+        ("workbench.action.disableWindowAlwaysOnTop", "Turn Off Always on Top") => "vs/workbench/electron-browser/actions/windowActions#disableWindowAlwaysOnTop",
+        ("workbench.action.enableWindowAlwaysOnTop", "Turn On Always on Top") => "vs/workbench/electron-browser/actions/windowActions#enableWindowAlwaysOnTop",
+        ("workbench.action.unlockEditorGroup", "Unlock Group") => "vs/workbench/browser/parts/editor/editor.contribution#unlockGroupAction",
+        ("workbench.action.lockEditorGroup", "Lock Group") => "vs/workbench/browser/parts/editor/editor.contribution#lockGroupAction",
+        ("workbench.action.closeGroup", "Close Group") => "vs/workbench/browser/parts/editor/editor.contribution#closeGroupAction",
+        ("editor.action.dirtydiff.next", "Show Next Change") => "vs/workbench/contrib/scm/browser/quickDiffWidget#show next change",
+        ("editor.action.dirtydiff.previous", "Show Previous Change") => "vs/workbench/contrib/scm/browser/quickDiffWidget#show previous change",
+        ("workbench.action.compareEditor.swapSides", "Swap Left and Right Side") => "vs/workbench/browser/parts/editor/editor.contribution#swapDiffSides",
+        ("workbench.action.compareEditor.previousChange", "Previous Change") => "vs/workbench/browser/parts/editor/editor.contribution#navigate.prev.label",
+        ("workbench.action.compareEditor.nextChange", "Next Change") => "vs/workbench/browser/parts/editor/editor.contribution#navigate.next.label",
+        ("toggle.diff.ignoreTrimWhitespace", "Show Leading/Trailing Whitespace Differences") => "vs/workbench/browser/parts/editor/editor.contribution#ignoreTrimWhitespace.label",
+        ("diffEditor.toggleCollapseUnchangedRegions", "Toggle Collapse Unchanged Regions") => "vs/editor/browser/widget/diffEditor/commands#toggleCollapseUnchangedRegions",
+        ("editor.action.increaseHoverVerbosityLevel", "Increase Hover Verbosity") => "vs/editor/contrib/hover/browser/markdownHoverParticipant#increaseVerbosity",
+        ("editor.action.decreaseHoverVerbosityLevel", "Decrease Hover Verbosity") => "vs/editor/contrib/hover/browser/markdownHoverParticipant#decreaseVerbosity",
+        ("editor.action.marker.next", "Go to Next Problem (Error, Warning, Info)") => "vs/editor/contrib/gotoError/browser/gotoError#markerAction.next.label",
+        ("editor.action.marker.prev", "Go to Previous Problem (Error, Warning, Info)") => "vs/editor/contrib/gotoError/browser/gotoError#markerAction.previous.label",
+        ("editor.showOutgoingCalls", "Show Outgoing Calls") => "vs/workbench/contrib/callHierarchy/browser/callHierarchy.contribution#title.outgoing",
+        ("editor.showIncomingCalls", "Show Incoming Calls") => "vs/workbench/contrib/callHierarchy/browser/callHierarchy.contribution#title.incoming",
+        ("editor.showSubtypes", "Show Subtypes") => "vs/workbench/contrib/typeHierarchy/browser/typeHierarchy.contribution#title.subtypes",
+        ("editor.showSupertypes", "Show Supertypes") => "vs/workbench/contrib/typeHierarchy/browser/typeHierarchy.contribution#title.supertypes",
+        ("closeReferenceSearch", "Close") => "vs/editor/contrib/peekView/browser/peekView#label.close",
+        ("editor.closeCallHierarchy", "Close") => "vs/editor/contrib/peekView/browser/peekView#label.close",
+        ("editor.closeTypeHierarchy", "Close") => "vs/editor/contrib/peekView/browser/peekView#label.close",
+        ("merge.acceptAllInput1", "Accept All Incoming Changes from Left") => "vs/workbench/contrib/mergeEditor/browser/commands/commands#merge.acceptAllInput1",
+        ("merge.acceptAllInput2", "Accept All Current Changes from Right") => "vs/workbench/contrib/mergeEditor/browser/commands/commands#merge.acceptAllInput2",
+        ("mergeEditor.compareInput1WithBase", "Compare With Base") => "vs/workbench/contrib/mergeEditor/browser/commands/commands#mergeEditor.compareWithBase",
+        ("mergeEditor.compareInput2WithBase", "Compare With Base") => "vs/workbench/contrib/mergeEditor/browser/commands/commands#mergeEditor.compareWithBase",
+        ("mergeEditor.resetResultToBaseAndAutoMerge", "Reset Result") => "vs/workbench/contrib/mergeEditor/browser/commands/commands#mergeEditor.resetResultToBaseAndAutoMerge",
+        ("closeMarkersNavigation", "Close") => "vs/editor/contrib/peekView/browser/peekView#label.close",
+        ("notification.clear", "Clear Notification") => "vs/workbench/browser/parts/notifications/notificationsActions#clearNotification",
+        ("notification.collapse", "Collapse Notification") => "vs/workbench/browser/parts/notifications/notificationsActions#collapseNotification",
+        ("notification.expand", "Expand Notification") => "vs/workbench/browser/parts/notifications/notificationsActions#expandNotification",
+        ("notifications.clearAll", "Clear All Notifications") => "vs/workbench/browser/parts/notifications/notificationsActions#clearNotifications",
+        ("notifications.hideList", "Hide Notifications") => "vs/workbench/browser/parts/notifications/notificationsActions#hideNotificationsCenter",
+        ("notifications.toggleList", "Toggle Notifications") => "vs/workbench/browser/parts/notifications/notificationsCommands#toggleNotifications",
+        ("settings.action.clearSearchResults", "Clear Settings Search Input") => "vs/workbench/contrib/preferences/browser/settingsEditor2#clearInput",
+        ("settings.action.suggestFilters", "Filter Settings") => "vs/workbench/contrib/preferences/browser/settingsEditor2#filterInput",
+        ("settings.action.showContextMenu", "More Actions...") => "vs/workbench/contrib/preferences/browser/settingsTree#settingsContextMenuTitle",
+        ("keybindings.editor.clearSearchResults", "Clear Keybindings Search Input") => "vs/workbench/contrib/preferences/browser/keybindingsEditor#clearInput",
+        ("keybindings.editor.recordSearchKeys", "Record Keys") => "vs/workbench/contrib/preferences/browser/keybindingsEditor#recordKeysLabel",
+        ("keybindings.editor.toggleSortByPrecedence", "Sort by Precedence (Highest first)") => "vs/workbench/contrib/preferences/browser/keybindingsEditor#sortByPrecedeneLabel",
+        ("keybindings.editor.defineKeybinding", "Change Keybinding") => "vs/workbench/contrib/preferences/browser/keybindingsEditor#editKeybindingLabel",
+        ("keybindings.editor.defineKeybinding", "Add Keybinding") => "vs/workbench/contrib/preferences/browser/keybindingsEditor#addKeybindingLabel",
+        ("workbench.action.moveModalEditorToMain", "Open Modal Editor in Main Window") => "vs/workbench/browser/parts/editor/editorCommands#moveToMainWindow",
+        ("workbench.action.toggleModalEditorMaximized", "Restore Modal Editor") => "vs/workbench/browser/parts/editor/editorCommands#restoreModalEditorSize",
+        ("workbench.action.toggleModalEditorMaximized", "Maximize Modal Editor") => "vs/workbench/browser/parts/editor/editorCommands#toggleModalEditorMaximized",
+        ("workbench.action.closeModalEditor", "Close Modal Editor") => "vs/workbench/browser/parts/editor/editorCommands#closeModalEditor",
+        ("workbench.action.toggleMaximizedPanel", "Maximize Panel Size") => "vs/workbench/browser/parts/panel/panelActions#maximizePanel",
+        ("workbench.action.toggleMaximizedPanel", "Restore Panel Size") => "vs/workbench/browser/parts/panel/panelActions#minimizePanel",
+        ("workbench.action.closePanel", "Hide Panel") => "vs/workbench/browser/parts/panel/panelActions#closePanel",
+        ("workbench.action.toggleMaximizedAuxiliaryBar", "Restore Secondary Side Bar") => "vs/workbench/browser/parts/auxiliarybar/auxiliaryBarActions#restoreAuxiliaryBar",
+        ("workbench.action.toggleMaximizedAuxiliaryBar", "Maximize Secondary Side Bar") => "vs/workbench/browser/parts/auxiliarybar/auxiliaryBarActions#maximizeAuxiliaryBarTooltip",
+        ("workbench.action.closeAuxiliaryBar", "Hide Secondary Side Bar") => "vs/workbench/browser/parts/auxiliarybar/auxiliaryBarActions#closeSecondarySideBar",
+        ("additionalComposites.action", "Additional Views") => "vs/workbench/browser/parts/compositeBarActions#additionalViews",
+        ("merge.openResult", "Open File") => "vs/workbench/contrib/mergeEditor/browser/commands/commands#openfile",
+        ("merge.goToPreviousUnhandledConflict", "Go to Previous Unhandled Conflict") => "vs/workbench/contrib/mergeEditor/browser/commands/commands#merge.goToPreviousUnhandledConflict",
+        ("merge.goToNextUnhandledConflict", "Go to Next Unhandled Conflict") => "vs/workbench/contrib/mergeEditor/browser/commands/commands#merge.goToNextUnhandledConflict",
+        ("multiDiffEditor.goToFile", "Open File") => "vs/workbench/contrib/multiDiffEditor/browser/actions#goToFile",
+        ("multiDiffEditor.goToPreviousChange", "Go to Previous Change") => "vs/workbench/contrib/multiDiffEditor/browser/actions#goToPreviousChange",
+        ("multiDiffEditor.goToNextChange", "Go to Next Change") => "vs/workbench/contrib/multiDiffEditor/browser/actions#goToNextChange",
+        ("multiDiffEditor.collapseAll", "Collapse All Diffs") => "vs/workbench/contrib/multiDiffEditor/browser/actions#collapseAllDiffs",
+        ("multiDiffEditor.expandAll", "Expand All Diffs") => "vs/workbench/contrib/multiDiffEditor/browser/actions#ExpandAllDiffs",
+        _ => return std::borrow::Cow::Borrowed(title),
+    };
+    nls::localize_key(Some(key), title)
+}
+
+pub fn editor_identifier_hover(word: &str, line: usize, column: usize, occurrences: usize) -> HoverWidget {
+    let text = if word.is_empty() {
+        String::new()
+    } else {
+        format!("{word}\nLn {}, Col {}\n{} occurrence{}", line + 1, column + 1, occurrences, if occurrences == 1 { "" } else { "s" })
+    };
+    HoverWidget::new(HoverContent::Text(text), HoverOptions::editor())
+}

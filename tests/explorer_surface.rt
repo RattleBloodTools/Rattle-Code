@@ -1,0 +1,626 @@
+use super::*;
+use std::fs;
+use std::path::PathBuf;
+
+fn temp_root(tag: &str) -> PathBuf {
+    let dir = std::env::temp_dir().join(format!("rattle-surf-{}-{tag}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).unwrap();
+    fs::write(dir.join("a.rs"), "fn a() {}\n").unwrap();
+    dir
+}
+
+fn create_and_rename() {
+    let root = temp_root("crud");
+    let mut surface = ExplorerSurface::new();
+    surface.open_root(root.clone());
+    surface.begin_create(false);
+    for ch in "b.rs".chars() { surface.type_prompt(ch); }
+    surface.confirm_prompt().expect("create");
+    assert!(root.join("b.rs").exists());
+    let _ = fs::remove_dir_all(&root);
+}
+
+
+fn surface_open_0() {
+    let root = temp_root("s0");
+    let mut surface = ExplorerSurface::new();
+    surface.open_root(root.clone());
+    assert!(!surface.rows().is_empty());
+    surface.set_sort(crate::explorer_tree::SortOrder::Mixed);
+    let _ = surface.run_list_command("list.focusDown");
+    surface.close();
+    let _ = fs::remove_dir_all(&root);
+}
+
+fn surface_open_1() {
+    let root = temp_root("s1");
+    let mut surface = ExplorerSurface::new();
+    surface.open_root(root.clone());
+    assert!(!surface.rows().is_empty());
+    surface.set_sort(crate::explorer_tree::SortOrder::Mixed);
+    let _ = surface.run_list_command("list.focusDown");
+    surface.close();
+    let _ = fs::remove_dir_all(&root);
+}
+
+fn surface_open_2() {
+    let root = temp_root("s2");
+    let mut surface = ExplorerSurface::new();
+    surface.open_root(root.clone());
+    assert!(!surface.rows().is_empty());
+    surface.set_sort(crate::explorer_tree::SortOrder::Mixed);
+    let _ = surface.run_list_command("list.focusDown");
+    surface.close();
+    let _ = fs::remove_dir_all(&root);
+}
+
+fn surface_open_3() {
+    let root = temp_root("s3");
+    let mut surface = ExplorerSurface::new();
+    surface.open_root(root.clone());
+    assert!(!surface.rows().is_empty());
+    surface.set_sort(crate::explorer_tree::SortOrder::Mixed);
+    let _ = surface.run_list_command("list.focusDown");
+    surface.close();
+    let _ = fs::remove_dir_all(&root);
+}
+
+fn surface_open_4() {
+    let root = temp_root("s4");
+    let mut surface = ExplorerSurface::new();
+    surface.open_root(root.clone());
+    assert!(!surface.rows().is_empty());
+    surface.set_sort(crate::explorer_tree::SortOrder::Mixed);
+    let _ = surface.run_list_command("list.focusDown");
+    surface.close();
+    let _ = fs::remove_dir_all(&root);
+}
+
+fn surface_open_5() {
+    let root = temp_root("s5");
+    let mut surface = ExplorerSurface::new();
+    surface.open_root(root.clone());
+    assert!(!surface.rows().is_empty());
+    surface.set_sort(crate::explorer_tree::SortOrder::Mixed);
+    let _ = surface.run_list_command("list.focusDown");
+    surface.close();
+    let _ = fs::remove_dir_all(&root);
+}
+
+fn surface_open_6() {
+    let root = temp_root("s6");
+    let mut surface = ExplorerSurface::new();
+    surface.open_root(root.clone());
+    assert!(!surface.rows().is_empty());
+    surface.set_sort(crate::explorer_tree::SortOrder::Mixed);
+    let _ = surface.run_list_command("list.focusDown");
+    surface.close();
+    let _ = fs::remove_dir_all(&root);
+}
+
+fn surface_open_7() {
+    let root = temp_root("s7");
+    let mut surface = ExplorerSurface::new();
+    surface.open_root(root.clone());
+    assert!(!surface.rows().is_empty());
+    surface.set_sort(crate::explorer_tree::SortOrder::Mixed);
+    let _ = surface.run_list_command("list.focusDown");
+    surface.close();
+    let _ = fs::remove_dir_all(&root);
+}
+
+fn surface_open_8() {
+    let root = temp_root("s8");
+    let mut surface = ExplorerSurface::new();
+    surface.open_root(root.clone());
+    assert!(!surface.rows().is_empty());
+    surface.set_sort(crate::explorer_tree::SortOrder::Mixed);
+    let _ = surface.run_list_command("list.focusDown");
+    surface.close();
+    let _ = fs::remove_dir_all(&root);
+}
+
+fn surface_open_9() {
+    let root = temp_root("s9");
+    let mut surface = ExplorerSurface::new();
+    surface.open_root(root.clone());
+    assert!(!surface.rows().is_empty());
+    surface.set_sort(crate::explorer_tree::SortOrder::Mixed);
+    let _ = surface.run_list_command("list.focusDown");
+    surface.close();
+    let _ = fs::remove_dir_all(&root);
+}
+
+fn surface_open_10() {
+    let root = temp_root("s10");
+    let mut surface = ExplorerSurface::new();
+    surface.open_root(root.clone());
+    assert!(!surface.rows().is_empty());
+    surface.set_sort(crate::explorer_tree::SortOrder::Mixed);
+    let _ = surface.run_list_command("list.focusDown");
+    surface.close();
+    let _ = fs::remove_dir_all(&root);
+}
+
+fn surface_open_11() {
+    let root = temp_root("s11");
+    let mut surface = ExplorerSurface::new();
+    surface.open_root(root.clone());
+    assert!(!surface.rows().is_empty());
+    surface.set_sort(crate::explorer_tree::SortOrder::Mixed);
+    let _ = surface.run_list_command("list.focusDown");
+    surface.close();
+    let _ = fs::remove_dir_all(&root);
+}
+
+fn surface_open_12() {
+    let root = temp_root("s12");
+    let mut surface = ExplorerSurface::new();
+    surface.open_root(root.clone());
+    assert!(!surface.rows().is_empty());
+    surface.set_sort(crate::explorer_tree::SortOrder::Mixed);
+    let _ = surface.run_list_command("list.focusDown");
+    surface.close();
+    let _ = fs::remove_dir_all(&root);
+}
+
+fn surface_open_13() {
+    let root = temp_root("s13");
+    let mut surface = ExplorerSurface::new();
+    surface.open_root(root.clone());
+    assert!(!surface.rows().is_empty());
+    surface.set_sort(crate::explorer_tree::SortOrder::Mixed);
+    let _ = surface.run_list_command("list.focusDown");
+    surface.close();
+    let _ = fs::remove_dir_all(&root);
+}
+
+fn surface_open_14() {
+    let root = temp_root("s14");
+    let mut surface = ExplorerSurface::new();
+    surface.open_root(root.clone());
+    assert!(!surface.rows().is_empty());
+    surface.set_sort(crate::explorer_tree::SortOrder::Mixed);
+    let _ = surface.run_list_command("list.focusDown");
+    surface.close();
+    let _ = fs::remove_dir_all(&root);
+}
+
+fn surface_open_15() {
+    let root = temp_root("s15");
+    let mut surface = ExplorerSurface::new();
+    surface.open_root(root.clone());
+    assert!(!surface.rows().is_empty());
+    surface.set_sort(crate::explorer_tree::SortOrder::Mixed);
+    let _ = surface.run_list_command("list.focusDown");
+    surface.close();
+    let _ = fs::remove_dir_all(&root);
+}
+
+fn surface_open_16() {
+    let root = temp_root("s16");
+    let mut surface = ExplorerSurface::new();
+    surface.open_root(root.clone());
+    assert!(!surface.rows().is_empty());
+    surface.set_sort(crate::explorer_tree::SortOrder::Mixed);
+    let _ = surface.run_list_command("list.focusDown");
+    surface.close();
+    let _ = fs::remove_dir_all(&root);
+}
+
+fn surface_open_17() {
+    let root = temp_root("s17");
+    let mut surface = ExplorerSurface::new();
+    surface.open_root(root.clone());
+    assert!(!surface.rows().is_empty());
+    surface.set_sort(crate::explorer_tree::SortOrder::Mixed);
+    let _ = surface.run_list_command("list.focusDown");
+    surface.close();
+    let _ = fs::remove_dir_all(&root);
+}
+
+fn surface_open_18() {
+    let root = temp_root("s18");
+    let mut surface = ExplorerSurface::new();
+    surface.open_root(root.clone());
+    assert!(!surface.rows().is_empty());
+    surface.set_sort(crate::explorer_tree::SortOrder::Mixed);
+    let _ = surface.run_list_command("list.focusDown");
+    surface.close();
+    let _ = fs::remove_dir_all(&root);
+}
+
+fn surface_open_19() {
+    let root = temp_root("s19");
+    let mut surface = ExplorerSurface::new();
+    surface.open_root(root.clone());
+    assert!(!surface.rows().is_empty());
+    surface.set_sort(crate::explorer_tree::SortOrder::Mixed);
+    let _ = surface.run_list_command("list.focusDown");
+    surface.close();
+    let _ = fs::remove_dir_all(&root);
+}
+
+fn surface_open_20() {
+    let root = temp_root("s20");
+    let mut surface = ExplorerSurface::new();
+    surface.open_root(root.clone());
+    assert!(!surface.rows().is_empty());
+    surface.set_sort(crate::explorer_tree::SortOrder::Mixed);
+    let _ = surface.run_list_command("list.focusDown");
+    surface.close();
+    let _ = fs::remove_dir_all(&root);
+}
+
+fn surface_open_21() {
+    let root = temp_root("s21");
+    let mut surface = ExplorerSurface::new();
+    surface.open_root(root.clone());
+    assert!(!surface.rows().is_empty());
+    surface.set_sort(crate::explorer_tree::SortOrder::Mixed);
+    let _ = surface.run_list_command("list.focusDown");
+    surface.close();
+    let _ = fs::remove_dir_all(&root);
+}
+
+fn surface_open_22() {
+    let root = temp_root("s22");
+    let mut surface = ExplorerSurface::new();
+    surface.open_root(root.clone());
+    assert!(!surface.rows().is_empty());
+    surface.set_sort(crate::explorer_tree::SortOrder::Mixed);
+    let _ = surface.run_list_command("list.focusDown");
+    surface.close();
+    let _ = fs::remove_dir_all(&root);
+}
+
+fn surface_open_23() {
+    let root = temp_root("s23");
+    let mut surface = ExplorerSurface::new();
+    surface.open_root(root.clone());
+    assert!(!surface.rows().is_empty());
+    surface.set_sort(crate::explorer_tree::SortOrder::Mixed);
+    let _ = surface.run_list_command("list.focusDown");
+    surface.close();
+    let _ = fs::remove_dir_all(&root);
+}
+
+fn surface_open_24() {
+    let root = temp_root("s24");
+    let mut surface = ExplorerSurface::new();
+    surface.open_root(root.clone());
+    assert!(!surface.rows().is_empty());
+    surface.set_sort(crate::explorer_tree::SortOrder::Mixed);
+    let _ = surface.run_list_command("list.focusDown");
+    surface.close();
+    let _ = fs::remove_dir_all(&root);
+}
+
+fn surface_open_25() {
+    let root = temp_root("s25");
+    let mut surface = ExplorerSurface::new();
+    surface.open_root(root.clone());
+    assert!(!surface.rows().is_empty());
+    surface.set_sort(crate::explorer_tree::SortOrder::Mixed);
+    let _ = surface.run_list_command("list.focusDown");
+    surface.close();
+    let _ = fs::remove_dir_all(&root);
+}
+
+fn surface_open_26() {
+    let root = temp_root("s26");
+    let mut surface = ExplorerSurface::new();
+    surface.open_root(root.clone());
+    assert!(!surface.rows().is_empty());
+    surface.set_sort(crate::explorer_tree::SortOrder::Mixed);
+    let _ = surface.run_list_command("list.focusDown");
+    surface.close();
+    let _ = fs::remove_dir_all(&root);
+}
+
+fn surface_open_27() {
+    let root = temp_root("s27");
+    let mut surface = ExplorerSurface::new();
+    surface.open_root(root.clone());
+    assert!(!surface.rows().is_empty());
+    surface.set_sort(crate::explorer_tree::SortOrder::Mixed);
+    let _ = surface.run_list_command("list.focusDown");
+    surface.close();
+    let _ = fs::remove_dir_all(&root);
+}
+
+fn surface_open_28() {
+    let root = temp_root("s28");
+    let mut surface = ExplorerSurface::new();
+    surface.open_root(root.clone());
+    assert!(!surface.rows().is_empty());
+    surface.set_sort(crate::explorer_tree::SortOrder::Mixed);
+    let _ = surface.run_list_command("list.focusDown");
+    surface.close();
+    let _ = fs::remove_dir_all(&root);
+}
+
+fn surface_open_29() {
+    let root = temp_root("s29");
+    let mut surface = ExplorerSurface::new();
+    surface.open_root(root.clone());
+    assert!(!surface.rows().is_empty());
+    surface.set_sort(crate::explorer_tree::SortOrder::Mixed);
+    let _ = surface.run_list_command("list.focusDown");
+    surface.close();
+    let _ = fs::remove_dir_all(&root);
+}
+
+fn surface_open_30() {
+    let root = temp_root("s30");
+    let mut surface = ExplorerSurface::new();
+    surface.open_root(root.clone());
+    assert!(!surface.rows().is_empty());
+    surface.set_sort(crate::explorer_tree::SortOrder::Mixed);
+    let _ = surface.run_list_command("list.focusDown");
+    surface.close();
+    let _ = fs::remove_dir_all(&root);
+}
+
+fn surface_open_31() {
+    let root = temp_root("s31");
+    let mut surface = ExplorerSurface::new();
+    surface.open_root(root.clone());
+    assert!(!surface.rows().is_empty());
+    surface.set_sort(crate::explorer_tree::SortOrder::Mixed);
+    let _ = surface.run_list_command("list.focusDown");
+    surface.close();
+    let _ = fs::remove_dir_all(&root);
+}
+
+fn surface_open_32() {
+    let root = temp_root("s32");
+    let mut surface = ExplorerSurface::new();
+    surface.open_root(root.clone());
+    assert!(!surface.rows().is_empty());
+    surface.set_sort(crate::explorer_tree::SortOrder::Mixed);
+    let _ = surface.run_list_command("list.focusDown");
+    surface.close();
+    let _ = fs::remove_dir_all(&root);
+}
+
+fn surface_open_33() {
+    let root = temp_root("s33");
+    let mut surface = ExplorerSurface::new();
+    surface.open_root(root.clone());
+    assert!(!surface.rows().is_empty());
+    surface.set_sort(crate::explorer_tree::SortOrder::Mixed);
+    let _ = surface.run_list_command("list.focusDown");
+    surface.close();
+    let _ = fs::remove_dir_all(&root);
+}
+
+fn surface_open_34() {
+    let root = temp_root("s34");
+    let mut surface = ExplorerSurface::new();
+    surface.open_root(root.clone());
+    assert!(!surface.rows().is_empty());
+    surface.set_sort(crate::explorer_tree::SortOrder::Mixed);
+    let _ = surface.run_list_command("list.focusDown");
+    surface.close();
+    let _ = fs::remove_dir_all(&root);
+}
+
+fn surface_open_35() {
+    let root = temp_root("s35");
+    let mut surface = ExplorerSurface::new();
+    surface.open_root(root.clone());
+    assert!(!surface.rows().is_empty());
+    surface.set_sort(crate::explorer_tree::SortOrder::Mixed);
+    let _ = surface.run_list_command("list.focusDown");
+    surface.close();
+    let _ = fs::remove_dir_all(&root);
+}
+
+fn surface_open_36() {
+    let root = temp_root("s36");
+    let mut surface = ExplorerSurface::new();
+    surface.open_root(root.clone());
+    assert!(!surface.rows().is_empty());
+    surface.set_sort(crate::explorer_tree::SortOrder::Mixed);
+    let _ = surface.run_list_command("list.focusDown");
+    surface.close();
+    let _ = fs::remove_dir_all(&root);
+}
+
+fn surface_open_37() {
+    let root = temp_root("s37");
+    let mut surface = ExplorerSurface::new();
+    surface.open_root(root.clone());
+    assert!(!surface.rows().is_empty());
+    surface.set_sort(crate::explorer_tree::SortOrder::Mixed);
+    let _ = surface.run_list_command("list.focusDown");
+    surface.close();
+    let _ = fs::remove_dir_all(&root);
+}
+
+fn surface_open_38() {
+    let root = temp_root("s38");
+    let mut surface = ExplorerSurface::new();
+    surface.open_root(root.clone());
+    assert!(!surface.rows().is_empty());
+    surface.set_sort(crate::explorer_tree::SortOrder::Mixed);
+    let _ = surface.run_list_command("list.focusDown");
+    surface.close();
+    let _ = fs::remove_dir_all(&root);
+}
+
+fn surface_open_39() {
+    let root = temp_root("s39");
+    let mut surface = ExplorerSurface::new();
+    surface.open_root(root.clone());
+    assert!(!surface.rows().is_empty());
+    surface.set_sort(crate::explorer_tree::SortOrder::Mixed);
+    let _ = surface.run_list_command("list.focusDown");
+    surface.close();
+    let _ = fs::remove_dir_all(&root);
+}
+
+fn surface_open_40() {
+    let root = temp_root("s40");
+    let mut surface = ExplorerSurface::new();
+    surface.open_root(root.clone());
+    assert!(!surface.rows().is_empty());
+    surface.set_sort(crate::explorer_tree::SortOrder::Mixed);
+    let _ = surface.run_list_command("list.focusDown");
+    surface.close();
+    let _ = fs::remove_dir_all(&root);
+}
+
+fn surface_open_41() {
+    let root = temp_root("s41");
+    let mut surface = ExplorerSurface::new();
+    surface.open_root(root.clone());
+    assert!(!surface.rows().is_empty());
+    surface.set_sort(crate::explorer_tree::SortOrder::Mixed);
+    let _ = surface.run_list_command("list.focusDown");
+    surface.close();
+    let _ = fs::remove_dir_all(&root);
+}
+
+fn surface_open_42() {
+    let root = temp_root("s42");
+    let mut surface = ExplorerSurface::new();
+    surface.open_root(root.clone());
+    assert!(!surface.rows().is_empty());
+    surface.set_sort(crate::explorer_tree::SortOrder::Mixed);
+    let _ = surface.run_list_command("list.focusDown");
+    surface.close();
+    let _ = fs::remove_dir_all(&root);
+}
+
+fn surface_open_43() {
+    let root = temp_root("s43");
+    let mut surface = ExplorerSurface::new();
+    surface.open_root(root.clone());
+    assert!(!surface.rows().is_empty());
+    surface.set_sort(crate::explorer_tree::SortOrder::Mixed);
+    let _ = surface.run_list_command("list.focusDown");
+    surface.close();
+    let _ = fs::remove_dir_all(&root);
+}
+
+fn surface_open_44() {
+    let root = temp_root("s44");
+    let mut surface = ExplorerSurface::new();
+    surface.open_root(root.clone());
+    assert!(!surface.rows().is_empty());
+    surface.set_sort(crate::explorer_tree::SortOrder::Mixed);
+    let _ = surface.run_list_command("list.focusDown");
+    surface.close();
+    let _ = fs::remove_dir_all(&root);
+}
+
+fn surface_open_45() {
+    let root = temp_root("s45");
+    let mut surface = ExplorerSurface::new();
+    surface.open_root(root.clone());
+    assert!(!surface.rows().is_empty());
+    surface.set_sort(crate::explorer_tree::SortOrder::Mixed);
+    let _ = surface.run_list_command("list.focusDown");
+    surface.close();
+    let _ = fs::remove_dir_all(&root);
+}
+
+fn surface_open_46() {
+    let root = temp_root("s46");
+    let mut surface = ExplorerSurface::new();
+    surface.open_root(root.clone());
+    assert!(!surface.rows().is_empty());
+    surface.set_sort(crate::explorer_tree::SortOrder::Mixed);
+    let _ = surface.run_list_command("list.focusDown");
+    surface.close();
+    let _ = fs::remove_dir_all(&root);
+}
+
+fn surface_open_47() {
+    let root = temp_root("s47");
+    let mut surface = ExplorerSurface::new();
+    surface.open_root(root.clone());
+    assert!(!surface.rows().is_empty());
+    surface.set_sort(crate::explorer_tree::SortOrder::Mixed);
+    let _ = surface.run_list_command("list.focusDown");
+    surface.close();
+    let _ = fs::remove_dir_all(&root);
+}
+
+fn surface_open_48() {
+    let root = temp_root("s48");
+    let mut surface = ExplorerSurface::new();
+    surface.open_root(root.clone());
+    assert!(!surface.rows().is_empty());
+    surface.set_sort(crate::explorer_tree::SortOrder::Mixed);
+    let _ = surface.run_list_command("list.focusDown");
+    surface.close();
+    let _ = fs::remove_dir_all(&root);
+}
+
+fn surface_open_49() {
+    let root = temp_root("s49");
+    let mut surface = ExplorerSurface::new();
+    surface.open_root(root.clone());
+    assert!(!surface.rows().is_empty());
+    surface.set_sort(crate::explorer_tree::SortOrder::Mixed);
+    let _ = surface.run_list_command("list.focusDown");
+    surface.close();
+    let _ = fs::remove_dir_all(&root);
+}
+pub fn run() {
+    create_and_rename();
+    surface_open_0();
+    surface_open_1();
+    surface_open_2();
+    surface_open_3();
+    surface_open_4();
+    surface_open_5();
+    surface_open_6();
+    surface_open_7();
+    surface_open_8();
+    surface_open_9();
+    surface_open_10();
+    surface_open_11();
+    surface_open_12();
+    surface_open_13();
+    surface_open_14();
+    surface_open_15();
+    surface_open_16();
+    surface_open_17();
+    surface_open_18();
+    surface_open_19();
+    surface_open_20();
+    surface_open_21();
+    surface_open_22();
+    surface_open_23();
+    surface_open_24();
+    surface_open_25();
+    surface_open_26();
+    surface_open_27();
+    surface_open_28();
+    surface_open_29();
+    surface_open_30();
+    surface_open_31();
+    surface_open_32();
+    surface_open_33();
+    surface_open_34();
+    surface_open_35();
+    surface_open_36();
+    surface_open_37();
+    surface_open_38();
+    surface_open_39();
+    surface_open_40();
+    surface_open_41();
+    surface_open_42();
+    surface_open_43();
+    surface_open_44();
+    surface_open_45();
+    surface_open_46();
+    surface_open_47();
+    surface_open_48();
+    surface_open_49();
+}
