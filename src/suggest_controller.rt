@@ -1,0 +1,1538 @@
+//! Completion suggest controller, ported from RSCode's `native/crates/app/src/workbench/suggest_controller.rs`
+//! (itself the port of VS Code's suggestModel.ts, suggestController.ts and suggestCommitCharacters.ts).
+//! The GPUI widget, the extension host calls, timers and tasks are out of scope: this module is a deterministic
+//! synchronous controller over `CompletionModel` / `CompletionItem`, with the same decisions made at explicit
+//! call sites.
+//!
+//! Adaptations and limits:
+//! - Provider answers are supplied as `ProviderAnswer` values (and already inflated items via `ProviderCall`),
+//!   grouped exactly as `LanguageFeatures::ordered_groups` orders the registrations. Reused items take the place a
+//!   host call would have; an unanswered registration is skipped, as an awaited cancelled call would be.
+//! - Timers are explicit events (`quick_suggest_due`, `inline_wait_timed_out`); there is no background execution.
+//!   The quick-suggest decision is a snapshot of the settings at the call.
+//! - Settings are one already-resolved JSON object (the caller folds workspace/language overrides). The show*
+//!   setting names are repeated here because `suggest_session` keeps its kind table private.
+//! - `editor_changed` returns the refilter / quick-suggest / reopen steps instead of executing them, because a
+//!   refilter can itself retrigger providers; callers run the steps in order and only run the conditional step when
+//!   no session remains.
+//! - Memory persistence is an in-memory `memory_storage` map; the caller may persist its entries. `save_memory`
+//!   has to be called on shutdown, as the Rust `onWillSaveState` listener does.
+//! - The word based provider and locality bonus scan words with the default word separators: Rattle has no
+//!   language word-definition port. `other_documents` are the caller's other models of the matching language.
+//! - `execute_completion_item_provider` resolves through a supplied synchronous closure instead of the host.
+//! - The snippet and tab-completion providers, snippet session placeholders, choice completions and the inline
+//!   completions' suggest-accepted notifications are not ported. Snippets can still arrive as ordinary answers,
+//!   and acceptance expands their templates and variables with `snippet_parser`; later tab stops have no session.
+//! - Commands an item carries are returned to the caller (`SuggestionCommand`, `AcceptResult::retrigger`), not run.
+
+use std::collections::{BTreeMap, HashSet};
+use std::ops::Range;
+
+use crate::document_editor::{selections_after, CursorEdit, EditReason, Editor, Replace};
+use crate::editor_coords::{end_of, text_between, utf16_column, Position, Selection};
+use crate::filters::FuzzyScoreOptions;
+use crate::json_value::Value;
+use crate::language_features::{Candidate, LanguageFeatures};
+use crate::paste_edit_model::escape_snippet;
+use crate::smart_select::bracket_selection_ranges;
+use crate::snippet_parser::{expand, Indentation};
+use crate::suggest::memory::Memory;
+use crate::suggest::word_distance::WordDistance;
+use crate::suggest::{compare_provided, CompletionItem, CompletionModel, LineContext, SnippetSort, INSERT_AS_SNIPPET, KIND_PROPERTY, KIND_SNIPPET, KIND_TEXT};
+use crate::word_operations::{word_at_position, WordClassifier, DEFAULT_WORD_SEPARATORS};
+
+use crate::suggest_session::{
+    additional_edits, async_edits_still_apply, can_show_trigger_characters, commit_accepts, completion_item_value,
+    hidden_kinds, inline_wait_elapsed, merge_dto, ordered_by_provider, overwrite_info, provided_sort_key,
+    quick_suggest_decision, quick_suggestions_all_off, quick_suggestions_all_on, quick_suggestions_value,
+    reopen_after_delete as reopen_after_delete_decision, replacement_ranges, should_auto_trigger, snippet_sort,
+    suggest_typed_uses_trigger, trigger_character_decision, wait_still_valid, will_type_pending as pending_will_type_marks,
+    word_based_mode, PendingEdits, ProviderTriggers, QuickDecision, TriggerDecision, TriggerOptions, WaitInline,
+    INLINE_WAIT_MS, INVOKE, QUICK_SUGGEST_DELAY_MS, TRIGGER_CHARACTER, TRIGGER_FOR_INCOMPLETE, WORD_BASED_PROVIDER,
+    WORD_SUGGESTIONS_LIMIT,
+};
+pub use crate::suggest_session::InsertFlags;
+
+/// A missing setting reads as `null`, as `serde_json`'s `Value::Null` does.
+static MISSING_SETTING: Value = Value::Null;
+
+const INSERT_TEXT_RULE_KEEP_WHITESPACE: u64 = 1;
+const TRIGGER_SUGGEST_COMMAND: &str = "editor.action.triggerSuggest";
+const EDIT_HISTORY_LIMIT: usize = 1000;
+
+/// The show* settings and the `CompletionItemKind` each hides; mirrors `SuggestModel.createSuggestFilter`.
+const SUGGEST_SHOW_SETTINGS: [&str; 28] = [
+    "showMethods", "showFunctions", "showConstructors", "showFields", "showVariables", "showClasses", "showStructs",
+    "showInterfaces", "showModules", "showProperties", "showEvents", "showOperators", "showUnits", "showValues",
+    "showConstants", "showEnums", "showEnumMembers", "showKeywords", "showWords", "showColors", "showFiles",
+    "showReferences", "showColors", "showFolders", "showTypeParameters", "showSnippets", "showUsers", "showIssues",
+];
+
+/// The textmate token kind `quickSuggestions` classifies by; the caller supplies it because Rattle's document
+/// model does not carry the textmate tokenizer.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TokenKind {
+    Other,
+    Comment,
+    String,
+}
+
+impl TokenKind {
+    pub fn quick_key(self) -> &'static str {
+        match self {
+            TokenKind::Comment => "comments",
+            TokenKind::String => "strings",
+            TokenKind::Other => "other",
+        }
+    }
+}
+
+fn object(pairs: Vec<(&str, Value)>) -> Value {
+    Value::Object(pairs.into_iter().map(|(key, value)| (key.to_owned(), value)).collect())
+}
+
+/// `IRange`, 1-based with UTF-16 columns, as `host_requests::range` validates it against the lines.
+pub fn range_from_lsp(lines: &[String], range: &Value) -> (Position, Position) {
+    let position = |line_key: &str, column_key: &str| {
+        let line = (range[line_key].as_u64().unwrap_or(1).max(1) as usize - 1).min(lines.len().saturating_sub(1));
+        let text = lines.get(line).map(String::as_str).unwrap_or("");
+        let column = crate::editor_coords::char_column(text, range[column_key].as_u64().unwrap_or(1).max(1) as usize - 1);
+        Position::new(line, column)
+    };
+    let start = position("startLineNumber", "startColumn");
+    let end = position("endLineNumber", "endColumn");
+    if end < start { (end, start) } else { (start, end) }
+}
+
+/// The words of a line separated by the default separators; Rattle has no language word-definition table.
+pub fn word_patterns(line: &str) -> Vec<Range<usize>> {
+    let classifier = WordClassifier::new(DEFAULT_WORD_SEPARATORS);
+    let chars: Vec<char> = line.chars().collect();
+    let mut words = Vec::new();
+    let mut start: Option<usize> = None;
+    for (index, character) in chars.iter().enumerate() {
+        if classifier.get(*character) == crate::word_operations::CharClass::Regular {
+            if start.is_none() {
+                start = Some(index);
+            }
+        } else if let Some(from) = start.take() {
+            words.push(from..index);
+        }
+    }
+    if let Some(from) = start {
+        words.push(from..chars.len());
+    }
+    words
+}
+
+/// The line text, the leading content, and the leading word at a cursor position of the document.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CaretContext {
+    pub line: usize,
+    pub column: usize,
+    pub leading_line_content: String,
+    /// `getWordUntilPosition`: the word's start and the text up to the cursor.
+    pub leading_word_start: usize,
+    pub leading_word: String,
+}
+
+impl CaretContext {
+    pub fn at(lines: &[String], position: Position) -> Self {
+        let line = position.line.min(lines.len().saturating_sub(1));
+        let text = lines.get(line).map(String::as_str).unwrap_or("");
+        let column = position.column.min(text.chars().count());
+        let leading_line_content: String = text.chars().take(column).collect();
+        let classifier = WordClassifier::new(DEFAULT_WORD_SEPARATORS);
+        let (leading_word_start, leading_word) = match word_at_position(&classifier, text, column) {
+            Some(word) if word.start < column => (word.start, text.chars().skip(word.start).take(column - word.start).collect()),
+            _ => (column, String::new()),
+        };
+        CaretContext { line, column, leading_line_content, leading_word_start, leading_word }
+    }
+
+    /// The indentation a session cannot outlive; leading spaces and tabs only, as in `suggest_new_context`.
+    pub fn leading_whitespace(&self) -> usize {
+        self.leading_line_content.chars().take_while(|character| *character == ' ' || *character == '\t').count()
+    }
+}
+
+/// A resolved view of the editor settings this controller reads. The JSON keys and defaults match
+/// `Workbench::suggest_setting` call sites; missing values are `null`.
+pub struct SuggestSettings<'a> {
+    values: &'a Value,
+}
+
+impl<'a> SuggestSettings<'a> {
+    pub fn new(values: &'a Value) -> Self {
+        SuggestSettings { values }
+    }
+
+    pub fn get(&self, key: &str) -> &Value {
+        self.values.get(key).unwrap_or(&MISSING_SETTING)
+    }
+
+    pub fn text(&self, key: &str) -> Option<&str> {
+        self.get(key).as_str()
+    }
+
+    pub fn is_true(&self, key: &str) -> bool {
+        self.get(key).as_bool() == Some(true)
+    }
+
+    pub fn is_false(&self, key: &str) -> bool {
+        self.get(key).as_bool() == Some(false)
+    }
+
+    /// `editor.suggest.show*`: the kinds a false setting hides, then snippets for `editor.snippetSuggestions: none`.
+    pub fn kind_filter(&self) -> Vec<u64> {
+        let disabled: Vec<&str> = SUGGEST_SHOW_SETTINGS.iter().copied().filter(|name| self.is_false(&format!("editor.suggest.{name}"))).collect();
+        let snippets_none = self.text("editor.snippetSuggestions") == Some("none");
+        hidden_kinds(&disabled, snippets_none)
+    }
+
+    pub fn snippet_sort(&self) -> SnippetSort {
+        let key = "editor.snippetSuggestions";
+        snippet_sort(self.get(key))
+    }
+
+    pub fn show_deprecated(&self) -> bool {
+        !self.is_false("editor.suggest.showDeprecated")
+    }
+
+    pub fn filter_graceful(&self) -> bool {
+        !self.is_false("editor.suggest.filterGraceful")
+    }
+
+    pub fn fuzzy_options(&self) -> FuzzyScoreOptions {
+        let weak_first = self.is_false("editor.suggest.matchOnWordStartOnly");
+        FuzzyScoreOptions { first_match_can_be_weak: weak_first, ..FuzzyScoreOptions::default() }
+    }
+
+    pub fn locality_bonus(&self) -> bool {
+        self.is_true("editor.suggest.localityBonus")
+    }
+
+    /// `editor.suggest.insertMode == "replace"`, fed to `overwrite_info` with `alternative`.
+    pub fn insert_mode_replaces(&self) -> bool {
+        self.text("editor.suggest.insertMode") == Some("replace")
+    }
+
+    /// `editor.suggest.selectionMode`, defaulting to `always`.
+    pub fn selection_mode(&self) -> &str {
+        self.text("editor.suggest.selectionMode").unwrap_or("always")
+    }
+
+    pub fn accept_suggestion_on_commit_character(&self) -> bool {
+        !self.is_false("editor.acceptSuggestionOnCommitCharacter")
+    }
+
+    pub fn reopen_on_delete(&self) -> bool {
+        self.is_true("editor.suggest.reopenOnDelete")
+    }
+
+    pub fn suggest_on_trigger_characters(&self) -> bool {
+        !self.is_false("editor.suggestOnTriggerCharacters")
+    }
+
+    pub fn quick_suggestions(&self) -> &Value {
+        self.get("editor.quickSuggestions")
+    }
+
+    pub fn quick_suggestions_delay(&self) -> u64 {
+        self.get("editor.quickSuggestionsDelay").as_u64().unwrap_or(QUICK_SUGGEST_DELAY_MS)
+    }
+
+    /// `editor.suggestSelection`, defaulting to `first`.
+    pub fn suggest_selection(&self) -> &str {
+        self.get("editor.suggestSelection").as_str().unwrap_or("first")
+    }
+
+    pub fn share_suggest_selections(&self) -> bool {
+        self.is_true("editor.suggest.shareSuggestSelections")
+    }
+}
+
+/// One provider's answer: its items, whether the list is incomplete, and the id to release.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ProviderAnswer {
+    pub provider: u64,
+    pub supports_resolve: bool,
+    pub result: Value,
+}
+
+impl ProviderAnswer {
+    /// The raw `$provideCompletionItems` result: `a` default range, `b` item DTOs, `c` incomplete, `x` cache id.
+    pub fn new(provider: u64, supports_resolve: bool, result: Value) -> Self {
+        ProviderAnswer { provider, supports_resolve, result }
+    }
+
+    pub fn list(provider: u64, supports_resolve: bool, items: Vec<Value>, defaults: Value, incomplete: bool, cache_id: Option<u64>) -> Self {
+        let mut fields = vec![("a".to_owned(), defaults), ("b".to_owned(), Value::Array(items)), ("c".to_owned(), Value::Bool(incomplete))];
+        if let Some(id) = cache_id {
+            fields.push(("x".to_owned(), Value::from(id)));
+        }
+        ProviderAnswer { provider, supports_resolve, result: Value::Object(fields.into_iter().collect()) }
+    }
+
+    pub fn items(&self) -> &[Value] {
+        match self.result.get("b").and_then(Value::as_array) {
+            Some(items) => items.as_slice(),
+            None => &[],
+        }
+    }
+
+    pub fn is_incomplete(&self) -> bool {
+        self.result["c"] == Value::Bool(true)
+    }
+
+    pub fn cache_id(&self) -> Option<u64> {
+        self.result["x"].as_u64()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.items().is_empty()
+    }
+}
+
+/// One provider call of `trigger_suggest`: reused items, an answer, or (absent, as a cancelled call would be).
+#[derive(Clone, Debug)]
+pub enum ProviderCall {
+    Reuse(Vec<CompletionItem>),
+    Answer(ProviderAnswer),
+}
+
+impl ProviderCall {
+    /// `added` of the group loop: a reused nonempty list, or an answer whose raw item list is nonempty.
+    fn has_items(&self) -> bool {
+        match self {
+            ProviderCall::Reuse(items) => !items.is_empty(),
+            ProviderCall::Answer(answer) => !answer.is_empty(),
+        }
+    }
+}
+
+/// The merged items of the first answering provider group plus the ids to release.
+#[derive(Clone, Debug, Default)]
+pub struct AnswerMerge {
+    pub items: Vec<CompletionItem>,
+    pub releases: Vec<(u64, u64)>,
+    pub incomplete_providers: Vec<u64>,
+}
+
+/// `getIncompleteProvider` over a list's valid items: the first valid item of a provider carries its flag.
+pub fn incomplete_providers_of(items: &[CompletionItem]) -> Vec<u64> {
+    let mut seen: Vec<(u64, bool)> = Vec::new();
+    for item in items.iter().filter(|item| !item.is_invalid) {
+        if !seen.iter().any(|(provider, _)| *provider == item.provider) {
+            seen.push((item.provider, item.incomplete));
+        }
+    }
+    seen.into_iter().filter(|(_, incomplete)| *incomplete).map(|(provider, _)| provider).collect()
+}
+
+/// `ordered_groups` of the registry with reuse and answers taking the place of the host call. A group whose
+/// filter leaves no answer is dropped, as failed host calls leave no `added` items.
+pub fn plan_provider_calls(features: &LanguageFeatures, candidate: &Candidate, provider_filter: &[u64], reuse: &[(u64, Vec<CompletionItem>)], answers: &[(u64, ProviderAnswer)]) -> Vec<Vec<ProviderCall>> {
+    let mut groups = Vec::new();
+    for group in features.ordered_groups("$registerCompletionsProvider", candidate) {
+        let mut calls = Vec::new();
+        for registration in group {
+            let handle = registration.handle;
+            if let Some((_, items)) = reuse.iter().find(|(provider, _)| *provider == handle) {
+                calls.push(ProviderCall::Reuse(items.clone()));
+                continue;
+            }
+            if !provider_filter.is_empty() && !provider_filter.contains(&handle) {
+                continue;
+            }
+            if let Some((_, answer)) = answers.iter().find(|(provider, _)| *provider == handle) {
+                calls.push(ProviderCall::Answer(answer.clone()));
+            }
+        }
+        if !calls.is_empty() {
+            groups.push(calls);
+        }
+    }
+    groups
+}
+
+/// The `groups` loop of `trigger_suggest`: the first group with items, then the snippet answer regardless.
+pub fn answer_calls(groups: Vec<Vec<ProviderCall>>, snippets: Option<ProviderCall>) -> Vec<ProviderCall> {
+    let mut calls = Vec::new();
+    for group in groups {
+        if group.iter().any(ProviderCall::has_items) {
+            calls = group;
+            break;
+        }
+    }
+    if let Some(snippet_call) = snippets {
+        calls.push(snippet_call);
+    }
+    calls
+}
+
+/// `suggest_items_arrived`: inflate each provider's DTOs, skip hidden kinds and deprecated items unless allowed,
+/// sort with `compare_provided`, collect releases, and report incomplete providers.
+pub fn merge_answers(lines: &[String], position: Position, calls: Vec<ProviderCall>, kind_filter: &[u64], show_deprecated: bool, snippet_sort: SnippetSort) -> AnswerMerge {
+    let mut items = Vec::new();
+    let mut releases = Vec::new();
+    for call in calls {
+        match call {
+            ProviderCall::Reuse(reused) => items.extend(reused),
+            ProviderCall::Answer(answer) => {
+                if let Some(id) = answer.cache_id() {
+                    releases.push((answer.provider, id));
+                }
+                let incomplete = answer.is_incomplete();
+                for dto in answer.items() {
+                    let item = CompletionItem::from_dto(dto, answer.provider, answer.supports_resolve, incomplete, position, &answer.result["a"], |value| range_from_lsp(lines, value));
+                    if kind_filter.contains(&item.kind) || (!show_deprecated && item.deprecated) {
+                        continue;
+                    }
+                    items.push(item);
+                }
+            }
+        }
+    }
+    let items = ordered_by_provider(items, snippet_sort);
+    let incomplete_providers = incomplete_providers_of(&items);
+    AnswerMerge { items, releases, incomplete_providers }
+}
+
+/// `WordBasedCompletionItemProvider` / `editorWebWorker.ts $textualSuggest`: the words of this model and, as
+/// `editor.wordBasedSuggestions` says, of other models of its language or of all of them. The result is the raw
+/// completion list (`a` default insert/replace ranges, `b` item DTOs), or `null` when off.
+pub fn word_based_completions(current_lines: &[String], language: &str, position: Position, mode_setting: &str, other_documents: &[(String, Vec<String>)]) -> Value {
+    let mode = if word_based_mode(mode_setting) == "kept" { mode_setting } else { "matchingDocuments" };
+    if mode == "off" {
+        return Value::Null;
+    }
+    let classifier = WordClassifier::new(DEFAULT_WORD_SEPARATORS);
+    let text = current_lines.get(position.line).map(String::as_str).unwrap_or("");
+    let word = word_at_position(&classifier, text, position.column);
+    let current: Option<String> = word.as_ref().map(|word| text.chars().skip(word.start).take(word.end - word.start).collect());
+    let mut seen: Vec<String> = Vec::new();
+    let mut known: HashSet<String> = HashSet::new();
+    let mut done = false;
+    collect_words(current_lines, current.as_deref(), &mut seen, &mut known, &mut done);
+    if !done && mode != "currentDocument" {
+        for (other_language, lines) in other_documents {
+            if mode != "allDocuments" && other_language != language {
+                continue;
+            }
+            collect_words(lines, current.as_deref(), &mut seen, &mut known, &mut done);
+            if done {
+                break;
+            }
+        }
+    }
+    let line_number = position.line + 1;
+    let column = |chars: usize| utf16_column(text, chars) + 1;
+    let (start, end) = match &word {
+        Some(word) => (word.start, word.end),
+        None => (position.column, position.column),
+    };
+    let replace = lsp_range(line_number, column(start), column(end));
+    let insert = lsp_range(line_number, column(start), column(position.column));
+    let defaults = object(vec![("insert", insert.clone()), ("replace", replace.clone())]);
+    let suggestions: Vec<Value> = seen.into_iter().map(|word| object(vec![("a", Value::from(word)), ("b", Value::from(KIND_TEXT)), ("j", defaults.clone())])).collect();
+    object(vec![("a", defaults), ("b", Value::Array(suggestions))])
+}
+
+fn lsp_range(line_number: usize, start_column: usize, end_column: usize) -> Value {
+    object(vec![
+        ("startLineNumber", Value::from(line_number)),
+        ("startColumn", Value::from(start_column)),
+        ("endLineNumber", Value::from(line_number)),
+        ("endColumn", Value::from(end_column)),
+    ])
+}
+
+fn collect_words(lines: &[String], current: Option<&str>, seen: &mut Vec<String>, known: &mut HashSet<String>, done: &mut bool) {
+    for line in lines {
+        if *done {
+            break;
+        }
+        for word in word_patterns(line) {
+            let text: String = line.chars().skip(word.start).take(word.end - word.start).collect();
+            if current == Some(text.as_str()) || text.parse::<f64>().is_ok() || !known.insert(text.clone()) {
+                continue;
+            }
+            seen.push(text);
+            if seen.len() > WORD_SUGGESTIONS_LIMIT {
+                *done = true;
+                break;
+            }
+        }
+    }
+}
+
+/// The word provider's ready answer: its provider handle, no resolve, and the raw completion list.
+pub fn word_based_answer(current_lines: &[String], language: &str, position: Position, mode_setting: &str, other_documents: &[(String, Vec<String>)]) -> ProviderAnswer {
+    ProviderAnswer::new(WORD_BASED_PROVIDER, false, word_based_completions(current_lines, language, position, mode_setting, other_documents))
+}
+
+/// Registers the word based provider for every language, as `editorWorkerService.ts` does.
+pub fn register_word_based_provider(features: &mut LanguageFeatures) {
+    features.register("$registerCompletionsProvider", vec![Value::from(WORD_BASED_PROVIDER), Value::from("*"), Value::Array(Vec::new()), Value::Bool(false)]);
+}
+
+/// `editor.suggest.selectionMode`: whether an automatic suggestion starts without a focused item.
+pub fn no_focus_for_selection_mode(auto: bool, mode: &str, trigger_kind: u64, refilter: bool) -> bool {
+    if !auto {
+        return false;
+    }
+    match mode {
+        "never" => true,
+        "whenTriggerCharacter" => trigger_kind != TRIGGER_CHARACTER,
+        "whenQuickSuggestion" => trigger_kind == TRIGGER_CHARACTER && !refilter,
+        _ => false,
+    }
+}
+
+/// A quick-suggest firing's timer state; `due_ms` is in the caller's clock.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct QuickTimer {
+    pub due_ms: u64,
+    pub token_kind: TokenKind,
+}
+
+/// The settings decision of one quick suggest: the delay and whether inline completions are waited for.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct QuickSuggestPlan {
+    pub delay_ms: u64,
+    pub wait_for_inline: bool,
+}
+
+/// `trigger_quick_suggest`'s config read: null/off kinds skip, offWhenInlineCompletions waits for inline answers.
+pub fn quick_suggest_plan(config: &Value, delay: &Value, token_kind: TokenKind, inline_providers: bool, inline_enabled: bool) -> Option<QuickSuggestPlan> {
+    let decision = quick_suggest_decision(config, token_kind.quick_key(), inline_providers, inline_enabled);
+    let delay_ms = delay.as_u64().unwrap_or(QUICK_SUGGEST_DELAY_MS);
+    match decision {
+        QuickDecision::Skip => None,
+        QuickDecision::Wait => Some(QuickSuggestPlan { delay_ms, wait_for_inline: true }),
+        QuickDecision::Trigger => Some(QuickSuggestPlan { delay_ms, wait_for_inline: false }),
+    }
+}
+
+/// What a due quick-suggest timer produces: a trigger, or the inline-completions wait it must keep.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum QuickFire {
+    Trigger(TriggerOptions),
+    WaitForInline(WaitInline),
+}
+
+/// A `suggest_new_context` step that needs providers and therefore goes back to the caller.
+#[derive(Clone, Debug)]
+pub struct Retrigger {
+    pub reason: RetriggerReason,
+    pub options: TriggerOptions,
+    /// `model.providerItems()` minus the providers asked again, as Rust's reuse list.
+    pub reuse: Vec<(u64, Vec<CompletionItem>)>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RetriggerReason {
+    DeletedToTrigger,
+    NewWord,
+    Incomplete,
+    ExtendedWord,
+    TriggerCharacter,
+    Reopen,
+}
+
+/// The result of `suggest_new_context`: stay, close, ask providers again, or focus an item.
+#[derive(Clone, Debug)]
+pub enum ContextOutcome {
+    Stayed,
+    Cancelled,
+    Retrigger(Retrigger),
+    Suggested { frozen: bool, focused: Option<usize> },
+}
+
+/// What `suggest_editor_changed` asks its caller to do, in order. `only_if_session_closed` is the branch where
+/// Rust's refilter may have ended the session before the change went on to quick-suggest or reopen.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ChangeStep {
+    Refilter { content_changed: bool },
+    TriggerQuickSuggest { only_if_session_closed: bool },
+    ReopenAfterDelete { only_if_session_closed: bool },
+}
+
+/// `suggest_editor_changed`'s previous-selection branch.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PreviousStep {
+    Quick,
+    Reopen,
+}
+
+/// The item's command: `{ id, arguments }` as completionItem.command carries it.
+#[derive(Clone, Debug, PartialEq)]
+pub struct SuggestionCommand {
+    pub id: String,
+    pub arguments: Vec<Value>,
+}
+
+impl SuggestionCommand {
+    pub fn triggers_suggest(&self) -> bool {
+        self.id == TRIGGER_SUGGEST_COMMAND
+    }
+}
+
+pub fn suggestion_command(item: &CompletionItem) -> Option<SuggestionCommand> {
+    let command = item.command.as_ref()?;
+    let id = command["id"].as_str().unwrap_or_default().to_owned();
+    let arguments = command["arguments"].as_array().cloned().unwrap_or_default();
+    Some(SuggestionCommand { id, arguments })
+}
+
+/// The active session: its trigger options and context, its model once the answers arrived.
+pub struct ActiveSession {
+    pub model_id: u64,
+    pub options: TriggerOptions,
+    pub context: CaretContext,
+    pub model: Option<CompletionModel>,
+    /// `LineSuffix`: the chars right of the cursor when it triggered.
+    pub line_suffix: usize,
+}
+
+/// `_insertSuggestion` as a plan: what accepting `index` writes and where, before the insert runs.
+#[derive(Clone, Debug, PartialEq)]
+pub struct AcceptPlan {
+    pub index: usize,
+    pub overwrite_before: isize,
+    pub overwrite_after: isize,
+    /// The replacement ranges for each selection, clamped to the lines, before additional edits move them.
+    pub ranges: Vec<(Position, Position)>,
+    /// The insert text, escaped into a snippet when `insert_text_rules` does not include InsertAsSnippet.
+    pub template: String,
+    pub keep_whitespace: bool,
+    /// The synchronous additional edits, already shifted past the cursor's typing since the trigger.
+    pub additional_edits: Vec<(Position, Position, String, bool)>,
+    pub resolve_async: bool,
+    pub version_before_insert: u64,
+    /// `undoStopAfter`: false for an asynchronous resolve, which gets its own undo element.
+    pub undo_stop_after: bool,
+    pub command: Option<SuggestionCommand>,
+}
+
+/// The result of accepting an item: the final ranges after sync edits, the texts written, and follow-ups.
+#[derive(Clone, Debug, PartialEq)]
+pub struct AcceptResult {
+    pub plan: AcceptPlan,
+    pub ranges: Vec<(Position, Position)>,
+    pub inserted: Vec<(Position, Position, String)>,
+    pub version_after: u64,
+    /// The id of the pending additional-edits resolve, when the item was unresolved and unsupported sync.
+    pub pending_id: Option<u64>,
+    pub command: Option<SuggestionCommand>,
+    /// `editor.action.triggerSuggest`: retrigger with `retrigger: true`, automatic.
+    pub retrigger: Option<TriggerOptions>,
+    /// The ids `clear_suggest` releases after acceptance.
+    pub releases: Vec<(u64, u64)>,
+}
+
+/// The bounded text-model edit log Rust reads for the async additional-edits validity check.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct EditHistory {
+    /// `(edit version, end of the changed range)` in model order.
+    entries: Vec<(u64, Position)>,
+}
+
+impl EditHistory {
+    pub fn record(&mut self, version: u64, end: Position) {
+        self.entries.push((version, end));
+        if self.entries.len() > EDIT_HISTORY_LIMIT {
+            let excess = self.entries.len() - EDIT_HISTORY_LIMIT;
+            self.entries.drain(..excess);
+        }
+    }
+
+    /// The log still reaches the accept's version: its first kept edit is old enough.
+    pub fn reaches(&self, version: u64) -> bool {
+        self.entries.first().is_some_and(|(first, _)| *first <= version)
+    }
+
+    /// `onDidChangeContent` keeps the earliest end of a changed range at or after `version`.
+    pub fn earliest_end_since(&self, version: u64) -> Option<Position> {
+        self.entries.iter().filter(|(edit_version, _)| *edit_version >= version).map(|(_, end)| *end).min()
+    }
+}
+
+/// The outcome of a `$resolveCompletionItem` answer for a pending accept.
+#[derive(Clone, Debug, PartialEq)]
+pub enum ResolveOutcome {
+    UnknownPending,
+    WrongModel,
+    NoResult,
+    NoEdits,
+    StaleHistory,
+    Conflict,
+    Applied { edits: Vec<(Position, Position, String)>, version: u64, changed: bool },
+}
+
+/// The controller state `Workbench::suggest` holds, without GPUI widget/tasks/host handles.
+pub struct SuggestController {
+    pub session: Option<ActiveSession>,
+    pub quick_suggest: Option<QuickTimer>,
+    pub wait_for_inline: Option<WaitInline>,
+    pub last_selection: Option<(u64, Selection)>,
+    /// The result ids `$releaseCompletionItems` frees.
+    pub to_release: Vec<(u64, u64)>,
+    /// `CommitCharacterController._active`.
+    pub commit_characters: Vec<char>,
+    /// Widget state: focused item, visibility, and the frozen mode of a manual session.
+    pub focused: Option<usize>,
+    pub visible: bool,
+    pub frozen: bool,
+    /// `suggestMemory.ts` strategy, its in-memory storage, and the clipboard fallback for snippet variables.
+    pub memory: Option<Memory>,
+    pub memory_storage: BTreeMap<String, String>,
+    pub clipboard: Option<String>,
+    /// Accepted unresolved items whose additional edits wait for `$resolveCompletionItem`.
+    pub pending_additional_edits: Vec<PendingEdits>,
+    pending_versions: BTreeMap<u64, u64>,
+    pub next_pending_id: u64,
+    /// `_closedWithoutMatch`: the line and the text before the typing that matched nothing.
+    pub closed_without_match: Option<(usize, String)>,
+    /// `_requestedProviders` (empty for all) and `_showedItems`; only a non-retrigger request resets them.
+    pub requested_providers: Vec<u64>,
+    pub showed_items: bool,
+    pub edit_history: EditHistory,
+}
+
+impl Default for SuggestController {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+/// The controller's settings, providers, bracket ranges and inline-completions state for one event.
+#[derive(Clone, Copy)]
+pub struct ControllerEnv<'a> {
+    pub settings: &'a Value,
+    pub providers: &'a [ProviderTriggers],
+    pub brackets: &'a [(Position, Position)],
+    pub read_only: bool,
+    pub can_show_quick_suggest: bool,
+}
+
+impl SuggestController {
+    pub fn new() -> Self {
+        SuggestController {
+            session: None,
+            quick_suggest: None,
+            wait_for_inline: None,
+            last_selection: None,
+            to_release: Vec::new(),
+            commit_characters: Vec::new(),
+            focused: None,
+            visible: false,
+            frozen: false,
+            memory: None,
+            memory_storage: BTreeMap::new(),
+            clipboard: None,
+            pending_additional_edits: Vec::new(),
+            pending_versions: BTreeMap::new(),
+            next_pending_id: 0,
+            closed_without_match: None,
+            requested_providers: Vec::new(),
+            showed_items: false,
+            edit_history: EditHistory::default(),
+        }
+    }
+
+    /// `cancel_suggest`: clears the timers, ends the session, and hides the widget unless retriggering.
+    pub fn cancel(&mut self, retrigger: bool) -> bool {
+        self.quick_suggest = None;
+        self.closed_without_match = None;
+        self.wait_for_inline = None;
+        if self.session.take().is_some() {
+            self.commit_characters.clear();
+            self.focused = None;
+            self.frozen = false;
+            if !retrigger {
+                self.visible = false;
+            }
+            true
+        } else {
+            false
+        }
+    }
+
+    /// `clear_suggest`: the releases the controller still owes the host; the caller drops them.
+    pub fn clear(&mut self) -> Vec<(u64, u64)> {
+        std::mem::take(&mut self.to_release)
+    }
+
+    /// The `onDidBlurEditorWidget` listener.
+    pub fn editor_blurred(&mut self) -> Vec<(u64, u64)> {
+        self.cancel(false);
+        self.clear()
+    }
+
+    /// `_onNewContext`: the session follows the cursor on its line, retriggers for a new word or incomplete
+    /// results, refilters otherwise, and ends when nothing is left to show.
+    pub fn new_context(&mut self, editor: &Editor, context: CaretContext, content_changed: bool, env: &ControllerEnv) -> ContextOutcome {
+        let settings = SuggestSettings::new(env.settings);
+        let line_text = editor.document().lines().get(context.line).map(String::as_str).unwrap_or("");
+        let should_auto = should_auto_trigger(line_text, context.column);
+        let phase = {
+            let Some(session) = self.session.as_ref() else { return ContextOutcome::Stayed; };
+            let auto = session.options.auto;
+            if context.line != session.context.line || context.leading_whitespace() != session.context.leading_whitespace() {
+                Phase::Cancel
+            } else if context.column < session.context.column {
+                if !context.leading_word.is_empty() {
+                    Phase::Retrigger(Retrigger { reason: RetriggerReason::DeletedToTrigger, options: TriggerOptions { retrigger: true, ..TriggerOptions::new(auto) }, reuse: Vec::new() })
+                } else if !content_changed {
+                    Phase::Cancel
+                } else {
+                    Phase::Reopen
+                }
+            } else if !context.leading_word.is_empty() && context.leading_word_start > session.context.leading_word_start {
+                if should_auto {
+                    let model = session.model.as_ref().expect("a model was checked");
+                    let reuse = model.provider_items();
+                    Phase::Retrigger(Retrigger { reason: RetriggerReason::NewWord, options: TriggerOptions { retrigger: true, ..TriggerOptions::new(auto) }, reuse })
+                } else {
+                    Phase::Stayed
+                }
+            } else {
+                let Some(model) = session.model.as_ref() else { return ContextOutcome::Stayed; };
+                let incomplete = model.incomplete_providers();
+                if context.column > session.context.column && !incomplete.is_empty() && !context.leading_word.is_empty() {
+                    let reuse = model.provider_items().into_iter().filter(|(provider, _)| !incomplete.contains(provider)).collect();
+                    let options = TriggerOptions { trigger_kind: TRIGGER_FOR_INCOMPLETE, retrigger: true, provider_filter: incomplete, ..TriggerOptions::new(auto) };
+                    Phase::Retrigger(Retrigger { reason: RetriggerReason::Incomplete, options, reuse })
+                } else {
+                    Phase::Model
+                }
+            }
+        };
+        match phase {
+            Phase::Stayed => return ContextOutcome::Stayed,
+            Phase::Cancel => {
+                self.cancel(false);
+                return ContextOutcome::Cancelled;
+            }
+            Phase::Retrigger(retrigger) => return ContextOutcome::Retrigger(retrigger),
+            Phase::Reopen => {
+                match self.reopen_on_trigger_character(&context, env, &settings) {
+                    Some(retrigger) => return ContextOutcome::Retrigger(retrigger),
+                    None => {
+                        self.cancel(false);
+                        return ContextOutcome::Cancelled;
+                    }
+                }
+            }
+            Phase::Model => {}
+        }
+        let showed_before = self.showed_items;
+        let after = {
+            let session = self.session.as_mut().expect("a session runs");
+            let auto = session.options.auto;
+            let delta = context.column as isize - session.context.column as isize;
+            let start_before = session.context.leading_word_start;
+            let length_before = session.context.leading_word.chars().count();
+            let model = session.model.as_mut().expect("a model suggested");
+            let old_line_context = model.line_context().clone();
+            model.set_line_context(LineContext { leading_line_content: context.leading_line_content.clone(), character_count_delta: delta });
+            if model.items().is_empty() {
+                if should_auto && start_before + length_before < context.leading_word_start {
+                    AfterModel::Retrigger(Retrigger { reason: RetriggerReason::ExtendedWord, options: TriggerOptions { retrigger: true, ..TriggerOptions::new(auto) }, reuse: Vec::new() })
+                } else if auto {
+                    let record = if showed_before && settings.reopen_on_delete() {
+                        let prefix = context.leading_line_content.trim_end().trim_end_matches(|character: char| !character.is_whitespace()).to_owned();
+                        Some((context.line, prefix))
+                    } else {
+                        None
+                    };
+                    AfterModel::CancelAuto(record)
+                } else {
+                    model.set_line_context(old_line_context);
+                    let now_frozen = !model.items().is_empty();
+                    if now_frozen && context.leading_word.is_empty() {
+                        AfterModel::CancelFrozen
+                    } else {
+                        AfterModel::Suggest { frozen: now_frozen, showed: !model.items().is_empty() }
+                    }
+                }
+            } else {
+                AfterModel::Suggest { frozen: false, showed: true }
+            }
+        };
+        match after {
+            AfterModel::Retrigger(retrigger) => ContextOutcome::Retrigger(retrigger),
+            AfterModel::CancelAuto(record) => {
+                self.cancel(false);
+                if let Some(record) = record {
+                    self.closed_without_match = Some(record);
+                }
+                ContextOutcome::Cancelled
+            }
+            AfterModel::CancelFrozen => {
+                self.cancel(false);
+                ContextOutcome::Cancelled
+            }
+            AfterModel::Suggest { frozen, showed } => {
+                if showed {
+                    self.showed_items = true;
+                }
+                self.did_suggest(editor, frozen, &settings)
+            }
+        }
+    }
+
+    /// `_refilterCompletionItems`: mark the session as refiltered and run `suggest_new_context`.
+    pub fn refilter(&mut self, editor: &Editor, content_changed: bool, env: &ControllerEnv) -> ContextOutcome {
+        if let Some(session) = self.session.as_mut() {
+            session.options.refilter = true;
+        }
+        let context = CaretContext::at(editor.document().lines(), editor.selection().head);
+        self.new_context(editor, context, content_changed, env)
+    }
+
+    /// `_onDidSuggest`: the memory picks the focused item; `selectionMode` can leave none.
+    fn did_suggest(&mut self, editor: &Editor, frozen: bool, settings: &SuggestSettings) -> ContextOutcome {
+        self.load_suggest_memory(settings);
+        let head = editor.selection().head;
+        let (auto, trigger_kind, refilter, items) = match self.session.as_ref() {
+            Some(session) => {
+                let items = match session.model.as_ref() {
+                    Some(model) => model.filtered().to_vec(),
+                    None => return ContextOutcome::Stayed,
+                };
+                (session.options.auto, session.options.trigger_kind, session.options.refilter, items)
+            }
+            None => return ContextOutcome::Stayed,
+        };
+        let lines = editor.document().lines();
+        let Some(line) = lines.get(head.line).map(String::as_str) else { return ContextOutcome::Stayed; };
+        let classifier = WordClassifier::new(DEFAULT_WORD_SEPARATORS);
+        let word = word_at_position(&classifier, line, head.column);
+        let language = editor.document().language_id();
+        let index = match self.memory.as_ref() {
+            Some(memory) => memory.select(language, line, word, head.column, &items),
+            None => 0,
+        };
+        let no_focus = no_focus_for_selection_mode(auto, settings.selection_mode(), trigger_kind, refilter);
+        let focused = if no_focus || items.is_empty() { None } else { Some(index) };
+        self.focused = focused;
+        self.frozen = frozen;
+        self.commit_characters = match focused {
+            Some(index) => items[index].commit_characters.clone(),
+            None => Vec::new(),
+        };
+        ContextOutcome::Suggested { frozen, focused }
+    }
+
+    /// `trigger`: starts a session (after cancelling a previous one unless retriggering) and returns its context.
+    pub fn begin_trigger(&mut self, editor: &Editor, model_id: u64, options: TriggerOptions) -> CaretContext {
+        let lines = editor.document().lines();
+        let context = CaretContext::at(lines, editor.selection().head);
+        let line_chars = lines.get(context.line).map(|line| line.chars().count()).unwrap_or(0);
+        let line_suffix = line_chars.saturating_sub(context.column);
+        let retrigger = options.retrigger;
+        self.cancel(retrigger);
+        if !retrigger {
+            self.requested_providers = options.provider_filter.clone();
+            self.showed_items = false;
+        }
+        self.session = Some(ActiveSession { model_id, options, context: context.clone(), model: None, line_suffix });
+        self.visible = true;
+        context
+    }
+
+    pub fn begin_retrigger(&mut self, editor: &Editor, model_id: u64, retrigger: &Retrigger) -> CaretContext {
+        self.begin_trigger(editor, model_id, retrigger.options.clone())
+    }
+
+    /// `suggest_items_arrived`: the end of `trigger`. The calls were planned already; this stores the merged
+    /// model filtered for the cursor as it is now and runs `suggest_new_context`.
+    pub fn answers_arrived(&mut self, editor: &Editor, model_id: u64, calls: Vec<ProviderCall>, env: &ControllerEnv) -> Option<ContextOutcome> {
+        for call in &calls {
+            if let ProviderCall::Answer(answer) = call {
+                if let Some(id) = answer.cache_id() {
+                    self.to_release.push((answer.provider, id));
+                }
+            }
+        }
+        if self.session.as_ref().is_none_or(|session| session.model_id != model_id) {
+            return None;
+        }
+        let settings = SuggestSettings::new(env.settings);
+        let lines = editor.document().lines();
+        let (position, column, trigger_context) = match self.session.as_ref() {
+            Some(session) => (Position::new(session.context.line, session.context.column), session.context.column, session.context.clone()),
+            None => return None,
+        };
+        let kind_filter = match self.session.as_ref() {
+            Some(session) if session.options.no_kind_filter => Vec::new(),
+            _ => settings.kind_filter(),
+        };
+        let merge = merge_answers(lines, position, calls, &kind_filter, settings.show_deprecated(), settings.snippet_sort());
+        let context = CaretContext::at(lines, editor.selection().head);
+        let line_context = LineContext { leading_line_content: context.leading_line_content.clone(), character_count_delta: context.column as isize - trigger_context.column as isize };
+        let fuzzy_options = settings.fuzzy_options();
+        let word_distance = if settings.locality_bonus() {
+            let ranges = bracket_selection_ranges(lines, env.brackets, position);
+            WordDistance::new(lines, |line| word_patterns(line), position, ranges)
+        } else {
+            None
+        };
+        let model = CompletionModel::new(merge.items, column, line_context, settings.filter_graceful(), settings.snippet_sort(), fuzzy_options, word_distance);
+        match self.session.as_mut() {
+            Some(session) => session.model = Some(model),
+            None => return None,
+        }
+        Some(self.new_context(editor, context, false, env))
+    }
+
+    // ---- quick suggestions -------------------------------------------------------------------------------------
+
+    /// `_doTriggerQuickSuggest`'s timer: with the setting on, cancels and stores the due timer. Returns its plan.
+    pub fn schedule_quick_suggest(&mut self, settings: &SuggestSettings, token_kind: TokenKind, inline_providers: bool, inline_enabled: bool, now_ms: u64) -> Option<QuickSuggestPlan> {
+        if quick_suggestions_all_off(settings.quick_suggestions()) {
+            return None;
+        }
+        let plan = quick_suggest_plan(settings.quick_suggestions(), settings.get("editor.quickSuggestionsDelay"), token_kind, inline_providers, inline_enabled);
+        self.cancel(false);
+        let plan = plan?;
+        self.quick_suggest = Some(QuickTimer { due_ms: now_ms.saturating_add(plan.delay_ms), token_kind });
+        Some(plan)
+    }
+
+    /// After the delay: no session and a word at the cursor trigger, the token kind's setting can stop it, and
+    /// `offWhenInlineCompletions` records the wait; a shown inline suggestion can suppress it.
+    pub fn quick_suggest_due(&mut self, now_ms: u64, editor: &Editor, model_id: u64, env: &ControllerEnv, should_auto_trigger_now: bool, inline_providers: bool, inline_enabled: bool) -> Option<QuickFire> {
+        let (due_ms, token_kind) = match self.quick_suggest.as_ref() {
+            Some(timer) => (timer.due_ms, timer.token_kind),
+            None => return None,
+        };
+        if now_ms < due_ms {
+            return None;
+        }
+        self.quick_suggest = None;
+        if self.session.is_some() || !should_auto_trigger_now {
+            return None;
+        }
+        let settings = SuggestSettings::new(env.settings);
+        let plan = quick_suggest_plan(settings.quick_suggestions(), settings.get("editor.quickSuggestionsDelay"), token_kind, inline_providers, inline_enabled)?;
+        if !env.can_show_quick_suggest {
+            return None;
+        }
+        if plan.wait_for_inline {
+            let wait = WaitInline { model_id, version: editor.version(), head: editor.selection().head, issued_ms: now_ms };
+            self.wait_for_inline = Some(wait.clone());
+            Some(QuickFire::WaitForInline(wait))
+        } else {
+            Some(QuickFire::Trigger(TriggerOptions::new(true)))
+        }
+    }
+
+    /// `quick_suggest_inline_completions_changed`: a ghost text ends the wait without a trigger; the end of a
+    /// request without one triggers it.
+    pub fn inline_completions_changed(&mut self, editor: &Editor, model_id: u64, ghost_shown: bool, request_active: bool) -> Option<TriggerOptions> {
+        if self.wait_for_inline.is_none() {
+            return None;
+        }
+        if !ghost_shown && request_active {
+            return None;
+        }
+        self.end_wait_for_inline(editor, model_id, !ghost_shown)
+    }
+
+    /// `triggerAndCleanUp`: the quick suggest starts only while no session runs and the model, its version and
+    /// the cursor are the ones it waited at.
+    pub fn end_wait_for_inline(&mut self, editor: &Editor, model_id: u64, trigger: bool) -> Option<TriggerOptions> {
+        let wait = self.wait_for_inline.take()?;
+        if !wait_still_valid(&wait, model_id, editor.version(), editor.selection().head, !trigger, self.session.is_some()) {
+            return None;
+        }
+        Some(TriggerOptions::new(true))
+    }
+
+    /// The wait's 750 ms timeout: a read-only editor ends it without a trigger; otherwise it triggers and the
+    /// caller stops the inline completions.
+    pub fn inline_wait_timed_out(&mut self, now_ms: u64, editor: &Editor, model_id: u64, read_only: bool) -> Option<TriggerOptions> {
+        match self.wait_for_inline.as_ref() {
+            Some(wait) if inline_wait_elapsed(now_ms, wait.issued_ms) => {}
+            _ => return None,
+        }
+        if read_only {
+            self.wait_for_inline = None;
+            return None;
+        }
+        self.end_wait_for_inline(editor, model_id, true)
+    }
+
+    // ---- type listeners, trigger characters, reopen on delete -------------------------------------------------
+
+    /// `suggest_typed`'s `onDidType`: a provider's trigger character just typed starts an automatic session.
+    pub fn typed(&mut self, editor: &Editor, env: &ControllerEnv) -> Option<Retrigger> {
+        let settings = SuggestSettings::new(env.settings);
+        let can_show = can_show_trigger_characters(settings.suggest_on_trigger_characters(), env.read_only, env.can_show_quick_suggest);
+        let head = editor.selection().head;
+        let line = editor.document().lines().get(head.line).map(String::as_str).unwrap_or("");
+        if !suggest_typed_uses_trigger(can_show, line, head.column) {
+            return None;
+        }
+        let text: String = line.chars().take(head.column).collect();
+        self.trigger_on_last_character(&text, env.providers)
+    }
+
+    /// `_triggerOnLastCharacter`: the providers of the text's last character trigger as typing it does. Updates
+    /// `requested_providers` and reuses the other providers' already inflated items.
+    pub fn trigger_on_last_character(&mut self, text: &str, providers: &[ProviderTriggers]) -> Option<Retrigger> {
+        let model_present = self.session.as_ref().is_some_and(|session| session.model.is_some());
+        let decision: TriggerDecision = trigger_character_decision(text, providers, model_present, &self.requested_providers)?;
+        let supports = decision.options.provider_filter.clone();
+        let reuse = match self.session.as_ref().and_then(|session| session.model.as_ref()) {
+            Some(model) => model.provider_items().into_iter().filter(|(provider, _)| !supports.contains(provider)).collect(),
+            None => Vec::new(),
+        };
+        if model_present && !self.requested_providers.is_empty() {
+            self.requested_providers = decision.requested.clone();
+        }
+        Some(Retrigger { reason: RetriggerReason::TriggerCharacter, options: decision.options, reuse })
+    }
+
+    fn reopen_on_trigger_character(&mut self, context: &CaretContext, env: &ControllerEnv, settings: &SuggestSettings) -> Option<Retrigger> {
+        if !settings.reopen_on_delete() {
+            return None;
+        }
+        if !can_show_trigger_characters(settings.suggest_on_trigger_characters(), env.read_only, env.can_show_quick_suggest) {
+            return None;
+        }
+        self.trigger_on_last_character(&context.leading_line_content, env.providers)
+    }
+
+    /// `_reopenAfterDelete`: with `editor.suggest.reopenOnDelete`, Backspace inside the text nothing matched asks
+    /// the providers the closed suggestions came from again. Consumes `closed_without_match` either way.
+    pub fn reopen_after_delete(&mut self, editor: &Editor, env: &ControllerEnv) -> Option<Retrigger> {
+        let settings = SuggestSettings::new(env.settings);
+        let (line, prefix) = self.closed_without_match.take()?;
+        if !settings.reopen_on_delete() {
+            return None;
+        }
+        let context = CaretContext::at(editor.document().lines(), editor.selection().head);
+        let model_present = self.session.as_ref().and_then(|session| session.model.as_ref()).is_some();
+        let decision = reopen_after_delete_decision(settings.reopen_on_delete(), context.line, line, &prefix, &context.leading_line_content, context.leading_word.is_empty(), env.can_show_quick_suggest, env.providers, model_present, &self.requested_providers)?;
+        let is_trigger_character = decision.options.trigger_kind == TRIGGER_CHARACTER;
+        if is_trigger_character {
+            if !can_show_trigger_characters(settings.suggest_on_trigger_characters(), env.read_only, env.can_show_quick_suggest) {
+                return None;
+            }
+            let supports = decision.options.provider_filter.clone();
+            let reuse = match self.session.as_ref().and_then(|session| session.model.as_ref()) {
+                Some(model) => model.provider_items().into_iter().filter(|(provider, _)| !supports.contains(provider)).collect(),
+                None => Vec::new(),
+            };
+            if model_present && !self.requested_providers.is_empty() {
+                self.requested_providers = decision.requested.clone();
+            }
+            Some(Retrigger { reason: RetriggerReason::Reopen, options: decision.options, reuse })
+        } else {
+            Some(Retrigger { reason: RetriggerReason::Reopen, options: decision.options, reuse: Vec::new() })
+        }
+    }
+
+    // ---- editor change listener --------------------------------------------------------------------------------
+
+    /// `_onDidChangeModelContent` / `_onDidChangeCursorSelection`: an edit refilters a running session; typing
+    /// forward starts the quick suggest timer; a keyboard move refilters; anything else cancels. The returned
+    /// steps are to be run in order; a conditional one only when no session remains after the refilter.
+    pub fn editor_changed(&mut self, editor: &Editor, model_id: u64, content_changed: bool, source: &str, composing: bool) -> Vec<ChangeStep> {
+        let selection = editor.selection();
+        let previous = self.last_selection.replace((model_id, selection));
+        if self.session.as_ref().is_some_and(|session| session.model_id != model_id) {
+            self.cancel(false);
+        }
+        let mut steps = Vec::new();
+        let had_session = self.session.is_some();
+        if content_changed && !composing && had_session {
+            steps.push(ChangeStep::Refilter { content_changed: true });
+        }
+        if composing {
+            return steps;
+        }
+        if !selection.is_empty() || !(source == "keyboard" || source == "deleteLeft") {
+            self.cancel(false);
+            return Vec::new();
+        }
+        if content_changed {
+            let next = Self::previous_change_step(previous, model_id, selection, source);
+            if let Some(next) = next {
+                let only_if_session_closed = had_session;
+                match next {
+                    PreviousStep::Quick => steps.push(ChangeStep::TriggerQuickSuggest { only_if_session_closed }),
+                    PreviousStep::Reopen => steps.push(ChangeStep::ReopenAfterDelete { only_if_session_closed }),
+                }
+            }
+        } else if self.session.is_some() {
+            steps.push(ChangeStep::Refilter { content_changed: false });
+        } else {
+            self.closed_without_match = None;
+        }
+        steps
+    }
+
+    fn previous_change_step(previous: Option<(u64, Selection)>, model_id: u64, selection: Selection, source: &str) -> Option<PreviousStep> {
+        let (previous_model, previous) = previous?;
+        let contains = previous.start() <= selection.start() && selection.end() <= previous.end();
+        if previous_model == model_id && (contains || previous.end() <= selection.head) {
+            Some(PreviousStep::Quick)
+        } else if source == "deleteLeft" {
+            Some(PreviousStep::Reopen)
+        } else {
+            None
+        }
+    }
+
+    // ---- focus, commit characters and overwrite ----------------------------------------------------------------
+
+    /// `suggest_item_focused`: the commit characters of the focused item.
+    pub fn item_focused(&mut self, item: Option<&CompletionItem>) {
+        self.commit_characters = item.map(|item| item.commit_characters.clone()).unwrap_or_default();
+    }
+
+    /// Moves the widget focus to an item of the current filtered list and updates the commit characters.
+    pub fn focus(&mut self, index: Option<usize>) -> bool {
+        let item = match (index, self.session.as_ref().and_then(|session| session.model.as_ref())) {
+            (Some(index), Some(model)) => model.filtered().get(index).cloned(),
+            _ => None,
+        };
+        match (index, item) {
+            (Some(index), Some(item)) => {
+                self.focused = Some(index);
+                self.item_focused(Some(&item));
+                true
+            }
+            _ => {
+                self.focused = None;
+                self.item_focused(None);
+                false
+            }
+        }
+    }
+
+    /// `suggest_overwrite` / `getOverwriteInfo`: the chars before and after the cursor the item replaces, with
+    /// `editor.suggest.insertMode` or, when `alternative`, the other mode.
+    pub fn overwrite(&self, editor: &Editor, item: &CompletionItem, alternative: bool, settings: &SuggestSettings) -> Option<(isize, isize)> {
+        let session = self.session.as_ref()?;
+        let head = editor.selection().head;
+        let line_chars = editor.document().lines().get(head.line).map(|line| line.chars().count()).unwrap_or(0);
+        Some(overwrite_info(settings.insert_mode_replaces(), alternative, head, line_chars, session.line_suffix, item))
+    }
+
+    /// `suggestMemory.ts` `_withStrategy`: the memory of `editor.suggestSelection`; a changed mode stores the old
+    /// memory and reads the new one. `shareSuggestSelections` picks the profile or workspace storage in Rust; here
+    /// the one map is the caller's storage.
+    fn load_suggest_memory(&mut self, settings: &SuggestSettings) {
+        let mode = settings.suggest_selection();
+        let same = self.memory.as_ref().is_some_and(|memory| memory.name() == mode);
+        if same {
+            return;
+        }
+        self.save_memory();
+        let mut memory = Memory::new(mode);
+        if let Some(raw) = self.memory_storage.get(&memory_key(mode)) {
+            memory.from_json(raw);
+        }
+        self.memory = Some(memory);
+    }
+
+    /// `SuggestMemoryService.memorize` at the cursor (persisted to `memory_storage` by `save_memory`).
+    pub fn memorize(&mut self, editor: &Editor, settings: &SuggestSettings, item: &CompletionItem) {
+        self.load_suggest_memory(settings);
+        let head = editor.selection().head;
+        let language = editor.document().language_id().to_owned();
+        let Some(memory) = self.memory.as_mut() else { return; };
+        let lines = editor.document().lines();
+        let Some(line) = lines.get(head.line).map(String::as_str) else { return; };
+        let classifier = WordClassifier::new(DEFAULT_WORD_SEPARATORS);
+        let word = word_at_position(&classifier, line, head.column);
+        memory.memorize(&language, line, word, head.column, item);
+    }
+
+    /// `_saveState`: writes (or deletes, for `first`) the memory's JSON at `suggest/memories/<mode>`.
+    pub fn save_memory(&mut self) {
+        let Some(name) = self.memory.as_ref().map(|memory| memory.name()) else { return; };
+        let key = memory_key(name);
+        let raw = match self.memory.as_mut() {
+            Some(memory) => memory.to_json(),
+            None => None,
+        };
+        match raw {
+            Some(raw) => {
+                self.memory_storage.insert(key, raw);
+            }
+            None => {
+                self.memory_storage.remove(&key);
+            }
+        }
+    }
+
+    // ---- acceptance ------------------------------------------------------------------------------------------
+
+    /// The filtered item at `index`, cloned for the accept (the model may refilter after it).
+    pub fn item_at(&mut self, index: usize) -> Option<CompletionItem> {
+        self.session.as_mut()?.model.as_mut()?.items().get(index).cloned()
+    }
+
+    /// Plans `_insertSuggestion` for `index`: overwrite flags, replacement ranges, sync additional edits, snippet
+    /// template and escaping, the asynchronous resolve flag and the command.
+    pub fn accept_plan(&mut self, editor: &Editor, index: usize, flags: InsertFlags, settings: &SuggestSettings) -> Option<AcceptPlan> {
+        let item = self.item_at(index)?;
+        let (overwrite_before, overwrite_after) = {
+            let session = self.session.as_ref()?;
+            let head = editor.selection().head;
+            let line_chars = editor.document().lines().get(head.line).map(|line| line.chars().count()).unwrap_or(0);
+            let (before, after) = overwrite_info(settings.insert_mode_replaces(), flags.alternative_overwrite, head, line_chars, session.line_suffix, &item);
+            (before, after)
+        };
+        let lines = editor.document().lines();
+        let head = editor.selection().head;
+        let sync = item.additional_text_edits.as_array().is_some();
+        let resolve_async = !sync && !item.resolved;
+        let additional = if sync { additional_edits(lines, &item, head).unwrap_or_default() } else { Vec::new() };
+        let selections: Vec<(Position, Position)> = editor.selections().iter().map(|selection| (selection.start(), selection.end())).collect();
+        let ranges = replacement_ranges(lines, &selections, overwrite_before, overwrite_after);
+        let template = if item.insert_text_rules & INSERT_AS_SNIPPET != 0 { item.insert_text.clone() } else { escape_snippet(&item.insert_text) };
+        let keep_whitespace = item.insert_text_rules & INSERT_TEXT_RULE_KEEP_WHITESPACE != 0;
+        let undo_stop_after = !flags.no_after_undo_stop && !resolve_async;
+        let command = suggestion_command(&item);
+        Some(AcceptPlan {
+            index,
+            overwrite_before,
+            overwrite_after,
+            ranges,
+            template,
+            keep_whitespace,
+            additional_edits: additional,
+            resolve_async,
+            version_before_insert: editor.version(),
+            undo_stop_after,
+            command,
+        })
+    }
+
+    /// `_insertSuggestion`: sync additional edits, then each cursor's snippet template replaces its overwritten
+    /// range; an unresolved item records a pending additional-edits resolve, and the command is returned.
+    pub fn accept(&mut self, editor: &mut Editor, model_id: u64, index: usize, flags: InsertFlags, settings: &SuggestSettings) -> Option<AcceptResult> {
+        let item = self.item_at(index)?;
+        let plan = self.accept_plan(editor, index, flags, settings)?;
+        self.memorize(editor, settings, &item);
+        let clipboard = self.session.as_ref().and_then(|session| session.options.clipboard.clone()).or_else(|| self.clipboard.clone());
+        if !flags.no_before_undo_stop {
+            editor.push_undo_stop();
+        }
+        if !plan.additional_edits.is_empty() {
+            editor.execute_edits(plan.additional_edits.clone(), None, EditReason::Unknown("suggestController.additionalTextEdits.sync"));
+        }
+        let lines = editor.document().lines().to_vec();
+        let selections: Vec<(Position, Position)> = editor.selections().iter().map(|selection| (selection.start(), selection.end())).collect();
+        let ranges = replacement_ranges(&lines, &selections, plan.overwrite_before, plan.overwrite_after);
+        let inserted = insert_templates(editor, &ranges, &plan.template, plan.keep_whitespace, clipboard.as_deref());
+        self.cancel(false);
+        if plan.undo_stop_after {
+            editor.push_undo_stop();
+        }
+        let mut pending_id = None;
+        if plan.resolve_async {
+            let id = self.next_pending_id;
+            self.next_pending_id += 1;
+            self.pending_additional_edits.push(PendingEdits { id, model_id, did_type: false, undo_stop_after: plan.undo_stop_after });
+            self.pending_versions.insert(id, plan.version_before_insert);
+            pending_id = Some(id);
+        }
+        let version_after = editor.version();
+        if version_after > plan.version_before_insert {
+            for (start, _, text) in &inserted {
+                // The log stores the model version before each edit, as the Rust `replace` captures it.
+                self.edit_history.record(plan.version_before_insert, end_of(*start, text));
+            }
+        }
+        let command = plan.command.clone();
+        let retrigger = match &command {
+            Some(command) if command.triggers_suggest() => Some(TriggerOptions { retrigger: true, ..TriggerOptions::new(true) }),
+            _ => None,
+        };
+        let releases = self.clear();
+        Some(AcceptResult { plan, ranges, inserted, version_after, pending_id, command, retrigger, releases })
+    }
+
+    /// `acceptSelectedSuggestion` / `acceptAlternativeSelectedSuggestion`: the focused, visible item.
+    pub fn accept_selected(&mut self, editor: &mut Editor, model_id: u64, alternative: bool, settings: &SuggestSettings) -> Option<AcceptResult> {
+        if !self.visible {
+            return None;
+        }
+        let index = self.focused?;
+        let flags = InsertFlags { alternative_overwrite: alternative, ..InsertFlags::default() };
+        self.accept(editor, model_id, index, flags, settings)
+    }
+
+    /// The `typeListener` of the async accept: the first typing after it starts a new undo element.
+    pub fn will_type_pending(&mut self, editor: &mut Editor, model_id: u64) {
+        if pending_will_type_marks(&mut self.pending_additional_edits, model_id) {
+            editor.push_undo_stop();
+        }
+    }
+
+    /// `suggest_will_type` / `CommitCharacterController`: first the pending undo handling, then a commit character
+    /// of the focused item accepts it (with `no_after_undo_stop`) when the setting allows and the list is not frozen.
+    pub fn will_type(&mut self, editor: &mut Editor, model_id: u64, text: &str, settings: &SuggestSettings) -> Option<AcceptResult> {
+        self.will_type_pending(editor, model_id);
+        let session_open = self.session.is_some();
+        if !commit_accepts(text, &self.commit_characters, session_open, self.frozen, settings.accept_suggestion_on_commit_character()) {
+            return None;
+        }
+        let index = self.focused?;
+        let flags = InsertFlags { no_after_undo_stop: true, ..InsertFlags::default() };
+        self.accept(editor, model_id, index, flags, settings)
+    }
+
+    /// The async branch of `_insertSuggestion`: an unresolved item's additional edits apply once it resolves,
+    /// unless one starts after the earliest change made since the accept's version (the insert included).
+    pub fn resolve_pending(&mut self, id: u64, model_id: u64, resolved: Option<&Value>, editor: &mut Editor) -> ResolveOutcome {
+        let Some(index) = self.pending_additional_edits.iter().position(|pending| pending.id == id) else { return ResolveOutcome::UnknownPending; };
+        let pending = self.pending_additional_edits.remove(index);
+        let version = self.pending_versions.remove(&id).unwrap_or(0);
+        if pending.model_id != model_id {
+            return ResolveOutcome::WrongModel;
+        }
+        let Some(resolved) = resolved else { return ResolveOutcome::NoResult; };
+        let Some(edits) = resolved["l"].as_array().filter(|edits| !edits.is_empty()) else { return ResolveOutcome::NoEdits; };
+        let lines = editor.document().lines().to_vec();
+        let edits: Vec<(Position, Position, String, bool)> = edits.iter().map(|edit| {
+            let (start, end) = range_from_lsp(&lines, &edit["range"]);
+            (start, end, edit["text"].as_str().unwrap_or_default().to_owned(), true)
+        }).collect();
+        let starts: Vec<(Position, Position)> = edits.iter().map(|(start, end, _, _)| (*start, *end)).collect();
+        let reaches = self.edit_history.reaches(version);
+        if !async_edits_still_apply(reaches, self.edit_history.earliest_end_since(version), &starts) {
+            return if reaches { ResolveOutcome::Conflict } else { ResolveOutcome::StaleHistory };
+        }
+        if pending.did_type {
+            editor.push_undo_stop();
+        }
+        let version_before_edit = editor.version();
+        let change = editor.execute_edits(edits.clone(), None, EditReason::Unknown("suggestController.additionalTextEdits.async"));
+        let version_after = editor.version();
+        for (start, _, text, _) in &edits {
+            self.edit_history.record(version_before_edit, end_of(*start, text));
+        }
+        if pending.did_type || pending.undo_stop_after {
+            editor.push_undo_stop();
+        }
+        let applied: Vec<(Position, Position, String)> = edits.into_iter().map(|(start, end, text, _)| (start, end, text)).collect();
+        ResolveOutcome::Applied { edits: applied, version: version_after, changed: change.is_some() }
+    }
+
+    /// The caller's content-change hook for the edit log (the text model's `edits` list equivalent).
+    pub fn record_edit(&mut self, version: u64, end: Position) {
+        self.edit_history.record(version, end);
+    }
+}
+
+/// The private decision phases of `suggest_new_context`; split out so no session borrow crosses a cancel.
+enum Phase {
+    Stayed,
+    Cancel,
+    Reopen,
+    Retrigger(Retrigger),
+    Model,
+}
+
+enum AfterModel {
+    Retrigger(Retrigger),
+    CancelAuto(Option<(usize, String)>),
+    CancelFrozen,
+    Suggest { frozen: bool, showed: bool },
+}
+
+fn memory_key(mode: &str) -> String {
+    format!("suggest/memories/{mode}")
+}
+
+/// `_executeCompletionItemProvider`: every provider's items at a position of a model, resolved up to
+/// `max_items_to_resolve`, as a `CompletionList`. `extra` holds the snippet provider's DTOs (or any other
+/// provider appended beside the groups); `resolve` answers `(handle, item cache id)` synchronously.
+#[derive(Clone, Debug, PartialEq)]
+pub struct CompletionList {
+    pub incomplete: bool,
+    pub suggestions: Vec<Value>,
+    pub releases: Vec<(u64, u64)>,
+}
+
+pub fn execute_completion_item_provider(lines: &[String], position: Position, groups: Vec<Vec<ProviderAnswer>>, extra: &[ProviderAnswer], max_resolve: usize, mut resolve: impl FnMut(u64, &Value) -> Option<Value>) -> CompletionList {
+    let _ = position;
+    let mut chosen: Vec<ProviderAnswer> = Vec::new();
+    for group in groups {
+        if group.iter().any(|answer| !answer.is_empty()) {
+            chosen = group;
+            break;
+        }
+    }
+    for answer in extra {
+        chosen.push(answer.clone());
+    }
+    let mut incomplete = false;
+    let mut releases = Vec::new();
+    let mut items: Vec<(u64, bool, Value, Value)> = Vec::new();
+    for answer in chosen {
+        incomplete |= answer.is_incomplete();
+        if let Some(id) = answer.cache_id() {
+            releases.push((answer.provider, id));
+        }
+        for dto in answer.items() {
+            items.push((answer.provider, answer.supports_resolve, dto.clone(), answer.result["a"].clone()));
+        }
+    }
+    items.sort_by(|a, b| provided_sort_key(&a.2).cmp(&provided_sort_key(&b.2)));
+    let mut suggestions = Vec::new();
+    for (index, (handle, supports_resolve, mut dto, defaults)) in items.into_iter().enumerate() {
+        if supports_resolve && index < max_resolve {
+            if let Some(resolved) = resolve(handle, &dto["x"]) {
+                merge_dto(&mut dto, &resolved);
+            }
+        }
+        suggestions.push(completion_item_value(&dto, &defaults));
+    }
+    CompletionList { incomplete, suggestions, releases }
+}
+
+/// The snippet insert of an acceptance: `adjustSelection` clamps each replacement, expands the template with the
+/// insert line's indentation and resolves the selection/line variables; selections are the copies' tab stops.
+fn insert_templates(editor: &mut Editor, ranges: &[(Position, Position)], template: &str, keep_whitespace: bool, clipboard: Option<&str>) -> Vec<(Position, Position, String)> {
+    let lines = editor.document().lines().to_vec();
+    let indentation = editor.document().indentation();
+    let classifier = WordClassifier::new(DEFAULT_WORD_SEPARATORS);
+    let mut cursor_edits: Vec<CursorEdit> = Vec::new();
+    let mut before: Vec<Selection> = Vec::new();
+    for &(start, end) in ranges {
+        let line_text = lines.get(start.line).map(String::as_str).unwrap_or("");
+        let line_indent: String = line_text.chars().take(start.column).take_while(|character| *character == ' ' || *character == '\t').collect();
+        let selected = text_between(&lines, start, end);
+        let end_line = lines.get(end.line).cloned().unwrap_or_default();
+        let expanded = expand(template, &line_indent, !keep_whitespace, indentation, |name| match name {
+            "CLIPBOARD" => clipboard.map(str::to_owned),
+            "SELECTION" | "TM_SELECTED_TEXT" => if selected.is_empty() { None } else { Some(selected.clone()) },
+            "TM_CURRENT_LINE" => Some(lines.get(end.line).cloned().unwrap_or_default()),
+            "TM_CURRENT_WORD" => word_at_position(&classifier, &end_line, end.column).map(|word| end_line.chars().skip(word.start).take(word.end - word.start).collect()),
+            "TM_LINE_INDEX" => Some(end.line.to_string()),
+            "TM_LINE_NUMBER" => Some((end.line + 1).to_string()),
+            _ => None,
+        });
+        let prefix = |chars: usize| -> String { expanded.text.chars().take(chars).collect() };
+        let selection = Selection { anchor: end_of(start, &prefix(expanded.selection.start)), head: end_of(start, &prefix(expanded.selection.end)) };
+        cursor_edits.push(CursorEdit::new(vec![Replace::new(start, end, expanded.text.clone())], selection));
+        before.push(Selection { anchor: start, head: end });
+    }
+    let selections = selections_after(&cursor_edits, &before);
+    let edits: Vec<(Position, Position, String, bool)> = cursor_edits.iter().flat_map(|edit| edit.replaces.iter().map(|replace| (replace.start, replace.end, replace.text.clone(), false))).collect();
+    let inserted = edits.iter().map(|(start, end, text, _)| (*start, *end, text.clone())).collect();
+    editor.execute_edits(edits, Some(selections), EditReason::Unknown("suggest"));
+    inserted
+}

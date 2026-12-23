@@ -1,0 +1,1177 @@
+use super::*;
+use crate::document_editor::Editor;
+use crate::editor_coords::{Position, Selection};
+use crate::json_value::Value;
+use crate::language_features::{Candidate, LanguageFeatures};
+use crate::suggest::{CompletionItem, SnippetSort, KIND_PROPERTY, KIND_SNIPPET};
+
+const NO_PROVIDERS: &[ProviderTriggers] = &[];
+const NO_BRACKETS: &[(Position, Position)] = &[];
+
+fn obj(pairs: &[(&str, Value)]) -> Value {
+    Value::Object(pairs.iter().map(|(key, value)| ((*key).to_owned(), value.clone())).collect())
+}
+
+fn settings(pairs: &[(&str, Value)]) -> Value {
+    obj(pairs)
+}
+
+fn range(start_line: usize, start_column: usize, end_line: usize, end_column: usize) -> Value {
+    obj(&[
+        ("startLineNumber", Value::from(start_line)),
+        ("startColumn", Value::from(start_column)),
+        ("endLineNumber", Value::from(end_line)),
+        ("endColumn", Value::from(end_column)),
+    ])
+}
+
+/// The default ranges of a provider: insert and replace both cover the same 1-based columns of line 1.
+fn defaults(start_column: usize, end_column: usize) -> Value {
+    obj(&[("insert", range(1, start_column, 1, end_column)), ("replace", range(1, start_column, 1, end_column))])
+}
+
+fn split_defaults(insert_start: usize, insert_end: usize, replace_start: usize, replace_end: usize) -> Value {
+    obj(&[("insert", range(1, insert_start, 1, insert_end)), ("replace", range(1, replace_start, 1, replace_end))])
+}
+
+fn text_edit(start_line: usize, start_column: usize, end_line: usize, end_column: usize, text: &str) -> Value {
+    obj(&[("range", range(start_line, start_column, end_line, end_column)), ("text", Value::from(text))])
+}
+
+fn dto(label: &str, kind: u64, insert_text: &str) -> Value {
+    obj(&[("a", Value::from(label)), ("b", Value::from(kind)), ("h", Value::from(insert_text))])
+}
+
+fn item_from(dto_value: &Value, provider: u64, supports_resolve: bool) -> CompletionItem {
+    CompletionItem::from_dto(dto_value, provider, supports_resolve, false, Position::new(0, 9), &Value::Null, |value| {
+        let column = |key: &str| value[key].as_u64().unwrap_or(1) as usize - 1;
+        let line = |key: &str| value[key].as_u64().unwrap_or(1) as usize - 1;
+        (Position::new(line("startLineNumber"), column("startColumn")), Position::new(line("endLineNumber"), column("endColumn")))
+    })
+}
+
+fn answer(provider: u64, supports_resolve: bool, items: Vec<Value>, default_ranges: Value, incomplete: bool, cache_id: Option<u64>) -> ProviderAnswer {
+    ProviderAnswer::list(provider, supports_resolve, items, default_ranges, incomplete, cache_id)
+}
+
+fn answer_call(provider: u64, items: Vec<Value>, default_ranges: Value, incomplete: bool) -> ProviderCall {
+    ProviderCall::Answer(answer(provider, false, items, default_ranges, incomplete, None))
+}
+
+fn make_editor(text: &str, selection: Selection) -> Editor {
+    let mut editor = Editor::new(text, "\n", 1_000_000).unwrap();
+    editor.set_selections(vec![selection]);
+    editor
+}
+
+fn caret(line: usize, column: usize) -> Selection {
+    Selection::caret(Position::new(line, column))
+}
+
+fn provider(handle: u64, triggers: &[&str]) -> ProviderTriggers {
+    ProviderTriggers { handle, triggers: triggers.iter().map(|trigger| (*trigger).to_owned()).collect() }
+}
+
+fn env<'a>(settings_value: &'a Value) -> ControllerEnv<'a> {
+    ControllerEnv { settings: settings_value, providers: NO_PROVIDERS, brackets: NO_BRACKETS, read_only: false, can_show_quick_suggest: true }
+}
+
+fn load(controller: &mut SuggestController, editor: &Editor, model_id: u64, auto: bool, calls: Vec<ProviderCall>, settings_value: &Value) -> ContextOutcome {
+    let controller_env = env(settings_value);
+    controller.begin_trigger(editor, model_id, TriggerOptions::new(auto));
+    controller.answers_arrived(editor, model_id, calls, &controller_env).expect("the answers arrive")
+}
+
+fn shown(controller: &SuggestController) -> Vec<String> {
+    match controller.session.as_ref().and_then(|session| session.model.as_ref()) {
+        Some(model) => model.filtered().iter().map(|item| item.label.clone()).collect(),
+        None => Vec::new(),
+    }
+}
+
+fn labels_from_items(items: &[CompletionItem]) -> Vec<String> {
+    items.iter().map(|item| item.label.clone()).collect()
+}
+
+fn labels_of_value(value: &Value) -> Vec<String> {
+    value["b"].as_array().unwrap().iter().map(|item| item["a"].as_str().unwrap().to_owned()).collect()
+}
+
+fn resource_uri() -> Value {
+    obj(&[("scheme", Value::from("file")), ("authority", Value::from("")), ("path", Value::from("/a.txt"))])
+}
+
+/// suggest_controller.rs test `quick_suggestions_read_bools_and_kinds`: booleans are every kind, an object names
+/// each kind, a missing kind takes its default and an invalid string means `offWhenInlineCompletions`.
+fn quick_suggestion_settings_and_plans() {
+    assert!(quick_suggestions_all_off(&Value::from(false)));
+    assert!(quick_suggestions_all_on(&Value::from(true)));
+    let mixed = settings(&[("other", Value::from("on")), ("comments", Value::from("off")), ("strings", Value::from("off"))]);
+    assert!(!quick_suggestions_all_off(&mixed) && !quick_suggestions_all_on(&mixed));
+    assert_eq!(quick_suggestions_value(&mixed, "strings"), "off");
+    assert_eq!(quick_suggestions_value(&Value::from("offWhenInlineCompletions"), "comments"), "offWhenInlineCompletions");
+    assert_eq!(quick_suggestions_value(&settings(&[("comments", Value::from("on"))]), "other"), "offWhenInlineCompletions");
+    assert_eq!(quick_suggestions_value(&settings(&[("comments", Value::from("on"))]), "strings"), "off");
+    assert_eq!(quick_suggestions_value(&Value::from("bogus"), "other"), "offWhenInlineCompletions");
+
+    assert_eq!(TokenKind::Other.quick_key(), "other");
+    assert_eq!(TokenKind::Comment.quick_key(), "comments");
+    assert_eq!(TokenKind::String.quick_key(), "strings");
+
+    let delay = Value::from(25u64);
+    let plan = quick_suggest_plan(&Value::from(true), &delay, TokenKind::Other, false, false).unwrap();
+    assert_eq!((plan.delay_ms, plan.wait_for_inline), (25, false));
+    assert_eq!(quick_suggest_plan(&Value::from(true), &Value::Null, TokenKind::Other, false, false).unwrap().delay_ms, 10);
+    assert!(quick_suggest_plan(&Value::from(false), &delay, TokenKind::Other, false, false).is_none());
+
+    let inline_only = settings(&[("other", Value::from("offWhenInlineCompletions"))]);
+    assert!(quick_suggest_plan(&inline_only, &delay, TokenKind::Other, true, true).unwrap().wait_for_inline);
+    assert!(!quick_suggest_plan(&inline_only, &delay, TokenKind::Other, false, true).unwrap().wait_for_inline);
+    assert!(!quick_suggest_plan(&inline_only, &delay, TokenKind::Other, true, false).unwrap().wait_for_inline);
+    let inline = settings(&[("comments", Value::from("inline"))]);
+    assert!(quick_suggest_plan(&inline, &delay, TokenKind::Comment, false, false).is_none());
+    let strings_only = settings(&[("strings", Value::from("on"))]);
+    assert!(quick_suggest_plan(&strings_only, &delay, TokenKind::Comment, false, false).is_none());
+    assert!(quick_suggest_plan(&strings_only, &delay, TokenKind::String, false, false).is_some());
+}
+
+/// The timer state: `quick_suggestionsDelay` schedules it, `quick_suggest_due` reads the settings again and the
+/// inline-completions wait records the model, version and cursor it waits at.
+fn quick_suggest_timer_and_inline_wait() {
+    let settings_value = settings(&[
+        ("editor.quickSuggestions", Value::from(true)),
+        ("editor.quickSuggestionsDelay", Value::from(25u64)),
+    ]);
+    let mut controller = SuggestController::new();
+    let configuration = SuggestSettings::new(&settings_value);
+    let plan = controller.schedule_quick_suggest(&configuration, TokenKind::Other, false, false, 100).unwrap();
+    assert_eq!((plan.delay_ms, plan.wait_for_inline), (25, false));
+    assert_eq!(controller.quick_suggest.as_ref().unwrap().due_ms, 125);
+
+    let editor = make_editor("abc", caret(0, 3));
+    let controller_env = env(&settings_value);
+    assert!(controller.quick_suggest_due(124, &editor, 1, &controller_env, true, false, false).is_none());
+    assert!(controller.quick_suggest.is_some());
+    match controller.quick_suggest_due(125, &editor, 1, &controller_env, true, false, false).unwrap() {
+        QuickFire::Trigger(options) => {
+            assert!(options.auto && !options.retrigger);
+        }
+        _ => panic!("a shown inline suggestion was not involved"),
+    }
+    assert!(controller.quick_suggest.is_none());
+
+    let wait_settings = settings(&[
+        ("editor.quickSuggestions", settings(&[("other", Value::from("offWhenInlineCompletions"))])),
+        ("editor.quickSuggestionsDelay", Value::from(5u64)),
+    ]);
+    let waiting_settings = SuggestSettings::new(&wait_settings);
+    let waiting_env = env(&wait_settings);
+    assert!(controller.schedule_quick_suggest(&waiting_settings, TokenKind::Other, true, true, 200).is_some());
+    match controller.quick_suggest_due(205, &editor, 7, &waiting_env, true, true, true).unwrap() {
+        QuickFire::WaitForInline(wait) => {
+            assert_eq!((wait.model_id, wait.version, wait.head), (7, editor.version(), Position::new(0, 3)));
+            assert_eq!(wait.issued_ms, 205);
+        }
+        _ => panic!("inline completions were enabled"),
+    }
+    assert!(controller.inline_completions_changed(&editor, 7, false, true).is_none());
+    let options = controller.inline_completions_changed(&editor, 7, false, false).unwrap();
+    assert!(options.auto);
+    assert!(controller.wait_for_inline.is_none());
+
+    assert!(controller.schedule_quick_suggest(&waiting_settings, TokenKind::Other, true, true, 300).is_some());
+    let _ = controller.quick_suggest_due(305, &editor, 7, &waiting_env, true, true, true).unwrap();
+    assert!(controller.inline_completions_changed(&editor, 7, true, true).is_none());
+    assert!(controller.wait_for_inline.is_none());
+
+    assert!(controller.schedule_quick_suggest(&waiting_settings, TokenKind::Other, true, true, 400).is_some());
+    let _ = controller.quick_suggest_due(405, &editor, 7, &waiting_env, true, true, true).unwrap();
+    assert!(controller.inline_wait_timed_out(1154, &editor, 7, false).is_none());
+    let timed_out = controller.inline_wait_timed_out(1155, &editor, 7, false).unwrap();
+    assert!(timed_out.auto);
+
+    assert!(controller.schedule_quick_suggest(&waiting_settings, TokenKind::Other, true, true, 1200).is_some());
+    let _ = controller.quick_suggest_due(1205, &editor, 7, &waiting_env, true, true, true).unwrap();
+    assert!(controller.inline_wait_timed_out(1955, &editor, 7, true).is_none());
+    assert!(controller.wait_for_inline.is_none());
+}
+
+/// `word_based_completions`: the word at the cursor is left out, numbers are left out, other documents follow
+/// `editor.wordBasedSuggestions` and the default range replaces the word from its start.
+fn word_based_provider_lists_words() {
+    let lines = vec!["foo bar 12 baz foo".to_owned()];
+    let result = word_based_completions(&lines, "plaintext", Position::new(0, 0), "currentDocument", &[]);
+    assert_eq!(labels_of_value(&result), ["bar", "baz"]);
+    assert_eq!(result["a"]["replace"]["startColumn"].as_u64(), Some(1));
+    assert_eq!(result["a"]["replace"]["endColumn"].as_u64(), Some(4));
+    assert_eq!(result["a"]["insert"]["startColumn"].as_u64(), Some(1));
+    assert_eq!(result["a"]["insert"]["endColumn"].as_u64(), Some(1));
+    assert_eq!(result["b"][0]["b"].as_u64(), Some(18));
+
+    let others = vec![("plaintext".to_owned(), vec!["qux mystery".to_owned()]), ("rust".to_owned(), vec!["quux".to_owned()])];
+    let matching = word_based_completions(&lines, "plaintext", Position::new(0, 0), "matchingDocuments", &others);
+    assert_eq!(labels_of_value(&matching), ["bar", "baz", "qux", "mystery"]);
+    let all = word_based_completions(&lines, "plaintext", Position::new(0, 0), "allDocuments", &others);
+    assert_eq!(labels_of_value(&all), ["bar", "baz", "qux", "mystery", "quux"]);
+    let current = word_based_completions(&lines, "plaintext", Position::new(0, 0), "currentDocument", &others);
+    assert_eq!(labels_of_value(&current), ["bar", "baz"]);
+    assert!(word_based_completions(&lines, "plaintext", Position::new(0, 0), "off", &others).is_null());
+    let invalid_mode = word_based_completions(&lines, "plaintext", Position::new(0, 0), "bogus", &others);
+    assert_eq!(labels_of_value(&invalid_mode), ["bar", "baz", "qux", "mystery"]);
+
+    let empty = word_based_completions(&[], "plaintext", Position::new(0, 0), "currentDocument", &[]);
+    assert_eq!(labels_of_value(&empty), Vec::<String>::new());
+    let answer = word_based_answer(&lines, "plaintext", Position::new(0, 0), "currentDocument", &[]);
+    assert_eq!(answer.provider, WORD_BASED_PROVIDER);
+    assert!(!answer.supports_resolve);
+}
+
+fn range_helpers_and_word_patterns() {
+    let lines = vec!["a😀b c".to_owned()];
+    let value = range(1, 2, 1, 4);
+    let (start, end) = range_from_lsp(&lines, &value);
+    assert_eq!((start, end), (Position::new(0, 1), Position::new(0, 2)));
+    let reversed = range(1, 4, 1, 2);
+    let (start, end) = range_from_lsp(&lines, &reversed);
+    assert!(start <= end);
+    assert_eq!(start, Position::new(0, 1));
+    let out_of_range = range(9, 99, 9, 99);
+    let (start, end) = range_from_lsp(&lines, &out_of_range);
+    assert_eq!(start, Position::new(0, 5));
+    assert_eq!(end, Position::new(0, 5));
+
+    assert_eq!(word_patterns("foo.bar(12)"), vec![0..3, 4..7, 8..10]);
+    assert_eq!(word_patterns("  "), Vec::<Range<usize>>::new());
+    assert_eq!(word_patterns("😀a"), vec![0..2]);
+}
+
+/// Answers from the first group with items are merged: reused items are kept, hidden kinds and deprecated items
+/// skipped, releases collected, incomplete providers reported and the entries ordered as `compare_provided` says.
+fn provider_answers_merge_filter_and_order() {
+    let lines = vec!["hello wor".to_owned()];
+    let default_ranges = defaults(7, 10);
+    let mut deprecated = dto("dep", KIND_PROPERTY, "dep");
+    deprecated.set("e", Value::from("1"));
+    deprecated.set("m", Value::Array(vec![Value::from(1u64)]));
+    let mut snippet = dto("snip", KIND_SNIPPET, "snip");
+    snippet.set("e", Value::from("0"));
+    let mut slow = dto("slow", KIND_PROPERTY, "slow");
+    slow.set("e", Value::from("2"));
+    let mut fast = dto("fast", KIND_PROPERTY, "fast");
+    fast.set("e", Value::from("1"));
+    let mut file = dto("file", 20, "file");
+    file.set("e", Value::from("0"));
+    let provider_five = answer(5, false, vec![slow, deprecated, snippet, fast, file], default_ranges.clone(), true, Some(11));
+    let provider_six = answer(6, false, vec![dto("z", KIND_PROPERTY, "z")], default_ranges, false, Some(22));
+    let reuse_dto = dto("reuse", KIND_PROPERTY, "reuse");
+    let mut reused = item_from(&reuse_dto, 1, false);
+    reused.position = Position::new(0, 9);
+    reused.edit_start = Position::new(0, 6);
+    reused.edit_insert_end = Position::new(0, 9);
+    reused.edit_replace_end = Position::new(0, 9);
+    reused.sort_text = "9".to_owned();
+
+    let calls = vec![ProviderCall::Answer(provider_five.clone()), ProviderCall::Answer(provider_six.clone()), ProviderCall::Reuse(vec![reused.clone()])];
+    let merged = merge_answers(&lines, Position::new(0, 9), calls.clone(), &[], true, SnippetSort::Bottom);
+    assert_eq!(labels_from_items(&merged.items), ["file", "dep", "fast", "slow", "reuse", "z", "snip"]);
+    assert_eq!(merged.releases, vec![(5, 11), (6, 22)]);
+    assert_eq!(merged.incomplete_providers, vec![5]);
+
+    let filtered = merge_answers(&lines, Position::new(0, 9), calls.clone(), &[20], false, SnippetSort::Bottom);
+    assert_eq!(labels_from_items(&filtered.items), ["fast", "slow", "reuse", "z", "snip"]);
+    assert_eq!(filtered.releases, vec![(5, 11), (6, 22)]);
+    assert_eq!(filtered.incomplete_providers, vec![5]);
+
+    let hidden_snippets = merge_answers(&lines, Position::new(0, 9), calls, &[KIND_SNIPPET], true, SnippetSort::Top);
+    assert_eq!(labels_from_items(&hidden_snippets.items), ["file", "dep", "fast", "slow", "reuse", "z"]);
+
+    let top = merge_answers(&lines, Position::new(0, 9), vec![ProviderCall::Answer(provider_five)], &[], true, SnippetSort::Top);
+    assert_eq!(labels_from_items(&top.items)[0], "snip");
+    let bottom = merge_answers(&lines, Position::new(0, 9), vec![ProviderCall::Answer(provider_six)], &[], true, SnippetSort::Bottom);
+    assert_eq!(labels_from_items(&bottom.items), ["z"]);
+}
+
+/// `answer_calls`: an empty group is passed over, the first nonempty group answers, and the snippet call is
+/// appended even when no provider group had an item.
+fn answer_groups_stop_at_the_first_with_items() {
+    let empty = answer_call(1, Vec::new(), defaults(1, 1), false);
+    let mut first = dto("first", KIND_PROPERTY, "first");
+    first.set("e", Value::from("1"));
+    let mut second = dto("second", KIND_PROPERTY, "second");
+    second.set("e", Value::from("2"));
+    let snippet = dto("snippet", KIND_SNIPPET, "snippet");
+    let group_one = vec![ProviderCall::Answer(answer(2, false, vec![first], defaults(1, 1), false, None))];
+    let group_two = vec![ProviderCall::Answer(answer(3, false, vec![second], defaults(1, 1), false, None))];
+    let calls = answer_calls(vec![vec![empty], group_one, group_two], Some(ProviderCall::Answer(answer(9, false, vec![snippet], Value::Null, false, None))));
+    assert_eq!(calls.len(), 2);
+    match &calls[0] {
+        ProviderCall::Answer(answer) => assert_eq!(answer.provider, 2),
+        _ => panic!("the first answering group"),
+    }
+    match &calls[1] {
+        ProviderCall::Answer(answer) => assert_eq!(answer.provider, 9),
+        _ => panic!("the snippet answer follows the group"),
+    }
+    let none = answer_calls(vec![vec![answer_call(4, Vec::new(), defaults(1, 1), false)]], Some(ProviderCall::Reuse(Vec::new())));
+    assert_eq!(none.len(), 1);
+    assert!(answer_calls(Vec::new(), None).is_empty());
+}
+
+/// `ordered_groups` decides the groups; reuse wins over a filter, an absent answer is skipped, and the snippet
+/// answer fills the gap.
+fn provider_groups_are_planned_from_registrations() {
+    let mut features = LanguageFeatures::default();
+    let selector = Value::from("*");
+    features.register("$registerCompletionsProvider", vec![Value::from(7u64), selector.clone(), Value::Array(Vec::new()), Value::Bool(true)]);
+    features.register("$registerCompletionsProvider", vec![Value::from(8u64), selector, Value::Array(Vec::new()), Value::Bool(false)]);
+    let uri = resource_uri();
+    let candidate = Candidate { uri: &uri, language: "plaintext" };
+    let reuse_dto = dto("reuse", KIND_PROPERTY, "reuse");
+    let reused = item_from(&reuse_dto, 7, true);
+    let available = vec![(8u64, answer(8, false, vec![dto("eight", KIND_PROPERTY, "eight")], defaults(1, 1), false, Some(4)))];
+    let groups = plan_provider_calls(&features, &candidate, &[], &[(7u64, vec![reused.clone()])], &available);
+    assert_eq!(groups.len(), 1);
+    assert_eq!(groups[0].len(), 2);
+    match &groups[0][0] {
+        ProviderCall::Answer(answer) => assert_eq!(answer.provider, 8),
+        _ => panic!("newest registration first"),
+    }
+    match &groups[0][1] {
+        ProviderCall::Reuse(items) => assert_eq!(items[0].label, "reuse"),
+        _ => panic!("the reused provider"),
+    }
+
+    let filtered = plan_provider_calls(&features, &candidate, &[7u64], &[], &available);
+    assert!(filtered.is_empty());
+    let only_eight = plan_provider_calls(&features, &candidate, &[8u64], &[], &available);
+    assert_eq!(only_eight.len(), 1);
+    let missing = plan_provider_calls(&features, &candidate, &[8u64], &[], &[]);
+    assert!(missing.is_empty());
+    let reuse_even_filtered = plan_provider_calls(&features, &candidate, &[8u64], &[(7u64, vec![reused])], &[]);
+    assert_eq!(reuse_even_filtered.len(), 1);
+    assert_eq!(reuse_even_filtered[0].len(), 1);
+
+    let mut registered = LanguageFeatures::default();
+    register_word_based_provider(&mut registered);
+    assert_eq!(registered.ordered("$registerCompletionsProvider", &candidate)[0].handle, WORD_BASED_PROVIDER);
+}
+
+fn selection_mode_decides_no_focus() {
+    assert!(no_focus_for_selection_mode(true, "never", INVOKE, false));
+    assert!(!no_focus_for_selection_mode(false, "never", INVOKE, false));
+    assert!(no_focus_for_selection_mode(true, "whenTriggerCharacter", INVOKE, false));
+    assert!(!no_focus_for_selection_mode(true, "whenTriggerCharacter", TRIGGER_CHARACTER, false));
+    assert!(no_focus_for_selection_mode(true, "whenQuickSuggestion", TRIGGER_CHARACTER, false));
+    assert!(!no_focus_for_selection_mode(true, "whenQuickSuggestion", TRIGGER_CHARACTER, true));
+    assert!(!no_focus_for_selection_mode(true, "whenQuickSuggestion", TRIGGER_CHARACTER, true));
+    assert!(!no_focus_for_selection_mode(true, "always", INVOKE, false));
+}
+
+/// A manual trigger builds the model, sorts it with `compare_provided`, releases the cache id, focuses the first
+/// item with its commit characters and refilters while typing.
+fn trigger_merges_answers_and_refilters() {
+    let settings_value = settings(&[]);
+    let controller_env = env(&settings_value);
+    let editor = make_editor("hello wor", caret(0, 9));
+    let mut controller = SuggestController::new();
+    let context = controller.begin_trigger(&editor, 1, TriggerOptions::new(false));
+    assert_eq!(context.leading_word, "wor");
+    assert_eq!(context.leading_word_start, 6);
+    assert_eq!(context.leading_line_content, "hello wor");
+    assert_eq!(controller.session.as_ref().unwrap().line_suffix, 0);
+    let mut word = dto("word", KIND_PROPERTY, "word");
+    word.set("e", Value::from("1"));
+    word.set("k", Value::from(".;"));
+    let mut world = dto("world", KIND_PROPERTY, "world");
+    world.set("e", Value::from("2"));
+    let calls = vec![ProviderCall::Answer(answer(5, false, vec![world, word], defaults(7, 10), false, Some(42)))];
+    let outcome = controller.answers_arrived(&editor, 1, calls, &controller_env).unwrap();
+    match outcome {
+        ContextOutcome::Suggested { frozen, focused } => {
+            assert!(!frozen);
+            assert_eq!(focused, Some(0));
+        }
+        _ => panic!("the answers should suggest"),
+    }
+    assert_eq!(shown(&controller), ["word", "world"]);
+    assert_eq!(controller.commit_characters, vec!['.', ';']);
+    assert_eq!(controller.to_release, vec![(5, 42)]);
+    assert!(controller.visible);
+    assert!(controller.showed_items);
+
+    let mut editor = editor;
+    editor.type_text("l");
+    let outcome = controller.refilter(&editor, true, &controller_env);
+    match outcome {
+        ContextOutcome::Suggested { focused, .. } => assert_eq!(focused, Some(0)),
+        _ => panic!("refiltering as the user types"),
+    }
+    assert_eq!(shown(&controller), ["world"]);
+    assert!(controller.session.as_ref().unwrap().options.refilter);
+
+    let releases = controller.clear();
+    assert_eq!(releases, vec![(5, 42)]);
+    assert!(controller.to_release.is_empty());
+}
+
+/// An incomplete provider on a longer word asks only that provider again, reusing every other provider's items.
+fn incomplete_provider_is_asked_again() {
+    let settings_value = settings(&[]);
+    let controller_env = env(&settings_value);
+    let editor = make_editor("al", caret(0, 2));
+    let mut controller = SuggestController::new();
+    let calls = vec![answer_call(5, vec![dto("alpha", KIND_PROPERTY, "alpha")], defaults(1, 3), true)];
+    let outcome = load(&mut controller, &editor, 1, true, calls, &settings_value);
+    assert!(matches!(outcome, ContextOutcome::Suggested { .. }));
+    assert_eq!(shown(&controller), ["alpha"]);
+
+    let mut editor = editor;
+    editor.type_text("p");
+    let outcome = controller.refilter(&editor, true, &controller_env);
+    match outcome {
+        ContextOutcome::Retrigger(retrigger) => {
+            assert_eq!(retrigger.reason, RetriggerReason::Incomplete);
+            assert_eq!(retrigger.options.trigger_kind, TRIGGER_FOR_INCOMPLETE);
+            assert!(retrigger.options.retrigger && retrigger.options.auto);
+            assert_eq!(retrigger.options.provider_filter, vec![5]);
+            assert!(retrigger.reuse.is_empty());
+        }
+        _ => panic!("an incomplete provider retriggers"),
+    }
+    assert!(controller.session.is_some());
+
+    let mut provider_five = dto("alpha", KIND_PROPERTY, "alpha");
+    provider_five.set("e", Value::from("1"));
+    let mut other = dto("other", KIND_PROPERTY, "other");
+    other.set("e", Value::from("2"));
+    let calls = vec![
+        answer_call(5, vec![provider_five], defaults(1, 4), true),
+        answer_call(6, vec![other], defaults(1, 4), false),
+    ];
+    let mut controller = SuggestController::new();
+    let editor = make_editor("alp", caret(0, 3));
+    let outcome = load(&mut controller, &editor, 1, true, calls, &settings_value);
+    assert!(matches!(outcome, ContextOutcome::Suggested { .. }));
+    let mut editor = editor;
+    editor.type_text("h");
+    match controller.refilter(&editor, true, &controller_env) {
+        ContextOutcome::Retrigger(retrigger) => {
+            assert_eq!(retrigger.options.provider_filter, vec![5]);
+            assert_eq!(retrigger.reuse.len(), 1);
+            assert_eq!(retrigger.reuse[0].0, 6);
+            assert_eq!(labels_from_items(&retrigger.reuse[0].1), ["other"]);
+        }
+        _ => panic!("only the incomplete provider retriggers"),
+    }
+}
+
+/// A new word under an automatic session retriggers and reuses the provider items; deleting back into a word
+/// retriggers too, while a keyboard move to an empty word either reopens the trigger character or closes.
+fn context_changes_retrigger_and_reopen() {
+    let settings_value = settings(&[("editor.suggest.reopenOnDelete", Value::from(true))]);
+    let controller_env = env(&settings_value);
+    let mut editor = make_editor("foo b", caret(0, 1));
+    let mut controller = SuggestController::new();
+    let calls = vec![answer_call(5, vec![dto("foo", KIND_PROPERTY, "foo")], defaults(1, 2), false)];
+    let _ = load(&mut controller, &editor, 1, true, calls, &settings_value);
+    editor.set_selections(vec![caret(0, 5)]);
+    match controller.refilter(&editor, false, &controller_env) {
+        ContextOutcome::Retrigger(retrigger) => {
+            assert_eq!(retrigger.reason, RetriggerReason::NewWord);
+            assert!(retrigger.options.retrigger);
+            assert_eq!(retrigger.reuse.len(), 1);
+            assert_eq!(retrigger.reuse[0].0, 5);
+            assert_eq!(labels_from_items(&retrigger.reuse[0].1), ["foo"]);
+        }
+        _ => panic!("a new word retriggers"),
+    }
+
+    let mut editor = make_editor("foo.x", caret(0, 5));
+    let mut controller = SuggestController::new();
+    let calls = vec![answer_call(5, vec![dto("x", KIND_PROPERTY, "x")], defaults(5, 6), false)];
+    let _ = load(&mut controller, &editor, 1, true, calls, &settings_value);
+    editor.set_selections(vec![caret(0, 3)]);
+    match controller.refilter(&editor, true, &controller_env) {
+        ContextOutcome::Retrigger(retrigger) => {
+            assert_eq!(retrigger.reason, RetriggerReason::DeletedToTrigger);
+            assert!(retrigger.options.retrigger && retrigger.options.auto);
+            assert_eq!(retrigger.options.trigger_kind, INVOKE);
+        }
+        _ => panic!("deleting back into a word retriggers"),
+    }
+
+    let providers = [provider(9, &["."])];
+    let with_trigger = ControllerEnv { settings: &settings_value, providers: &providers, brackets: NO_BRACKETS, read_only: false, can_show_quick_suggest: true };
+    let mut editor = make_editor("foo.x", caret(0, 5));
+    let mut controller = SuggestController::new();
+    let calls = vec![answer_call(5, vec![dto("x", KIND_PROPERTY, "x")], defaults(5, 6), false)];
+    let _ = load(&mut controller, &editor, 1, true, calls, &settings_value);
+    editor.set_selections(vec![caret(0, 4)]);
+    match controller.refilter(&editor, true, &with_trigger) {
+        ContextOutcome::Retrigger(retrigger) => {
+            assert_eq!(retrigger.reason, RetriggerReason::TriggerCharacter);
+            assert_eq!(retrigger.options.trigger_kind, TRIGGER_CHARACTER);
+            assert_eq!(retrigger.options.trigger_character.as_deref(), Some("."));
+            assert_eq!(retrigger.options.provider_filter, vec![9]);
+        }
+        _ => panic!("deleting to the trigger character reopens"),
+    }
+
+    let disabled = settings(&[("editor.suggest.reopenOnDelete", Value::from(false))]);
+    let disabled_env = env(&disabled);
+    let mut editor = make_editor("foo.x", caret(0, 5));
+    let mut controller = SuggestController::new();
+    let calls = vec![answer_call(5, vec![dto("x", KIND_PROPERTY, "x")], defaults(5, 6), false)];
+    let _ = load(&mut controller, &editor, 1, true, calls, &disabled);
+    editor.set_selections(vec![caret(0, 4)]);
+    match controller.refilter(&editor, true, &disabled_env) {
+        ContextOutcome::Cancelled => assert!(controller.session.is_none()),
+        _ => panic!("turning reopenOnDelete off closes"),
+    }
+}
+
+fn reopen_after_delete_uses_the_closed_prefix_and_requested_providers() {
+    let settings_value = settings(&[("editor.suggest.reopenOnDelete", Value::from(true))]);
+    let controller_env = env(&settings_value);
+    let editor = make_editor("foo", caret(0, 3));
+    let mut controller = SuggestController::new();
+    controller.requested_providers = vec![5, 6];
+    controller.closed_without_match = Some((0, String::new()));
+    let retrigger = controller.reopen_after_delete(&editor, &controller_env).unwrap();
+    assert_eq!(retrigger.reason, RetriggerReason::Reopen);
+    assert!(retrigger.options.retrigger && retrigger.options.auto);
+    assert_eq!(retrigger.options.provider_filter, vec![5, 6]);
+    assert_eq!(retrigger.options.trigger_kind, INVOKE);
+    assert!(controller.closed_without_match.is_none());
+
+    let providers = [provider(9, &["."])];
+    let trigger_env = ControllerEnv { settings: &settings_value, providers: &providers, brackets: NO_BRACKETS, read_only: false, can_show_quick_suggest: true };
+    let editor = make_editor(".", caret(0, 1));
+    controller.closed_without_match = Some((0, String::new()));
+    let retrigger = controller.reopen_after_delete(&editor, &trigger_env).unwrap();
+    assert_eq!(retrigger.options.trigger_kind, TRIGGER_CHARACTER);
+    assert_eq!(retrigger.options.trigger_character.as_deref(), Some("."));
+    assert_eq!(retrigger.options.provider_filter, vec![9]);
+
+    let mut controller = SuggestController::new();
+    controller.closed_without_match = Some((0, "foo ".to_owned()));
+    let editor = make_editor("foo", caret(0, 3));
+    assert!(controller.reopen_after_delete(&editor, &controller_env).is_none());
+    assert!(controller.closed_without_match.is_none());
+
+    controller.closed_without_match = Some((1, String::new()));
+    assert!(controller.reopen_after_delete(&editor, &controller_env).is_none());
+
+    controller.closed_without_match = Some((0, String::new()));
+    let disabled = settings(&[("editor.suggest.reopenOnDelete", Value::from(false))]);
+    assert!(controller.reopen_after_delete(&editor, &env(&disabled)).is_none());
+    assert!(controller.closed_without_match.is_none());
+}
+
+/// `suggest_typed` takes over only when the typed trigger character is a provider's trigger and the cursor is
+/// not at an auto-triggered word. It also keeps the requested providers and reuses the rest.
+fn typed_trigger_characters_and_requested_providers() {
+    let settings_value = settings(&[]);
+    let providers = [provider(7, &["."])];
+    let provider_env = ControllerEnv { settings: &settings_value, providers: &providers, brackets: NO_BRACKETS, read_only: false, can_show_quick_suggest: true };
+    let editor = make_editor("foo.", caret(0, 4));
+    let mut controller = SuggestController::new();
+    let retrigger = controller.typed(&editor, &provider_env).unwrap();
+    assert_eq!(retrigger.options.trigger_kind, TRIGGER_CHARACTER);
+    assert_eq!(retrigger.options.trigger_character.as_deref(), Some("."));
+    assert_eq!(retrigger.options.provider_filter, vec![7]);
+    assert!(!retrigger.options.retrigger);
+    assert!(retrigger.reuse.is_empty());
+
+    let word_editor = make_editor("foo", caret(0, 3));
+    assert!(controller.typed(&word_editor, &provider_env).is_none());
+    let other_character = make_editor("foo,", caret(0, 4));
+    assert!(controller.typed(&other_character, &provider_env).is_none());
+    let read_only_env = ControllerEnv { settings: &settings_value, providers: &providers, brackets: NO_BRACKETS, read_only: true, can_show_quick_suggest: true };
+    assert!(controller.typed(&editor, &read_only_env).is_none());
+    let suppressed_env = ControllerEnv { settings: &settings_value, providers: &providers, brackets: NO_BRACKETS, read_only: false, can_show_quick_suggest: false };
+    assert!(controller.typed(&editor, &suppressed_env).is_none());
+    let disabled = settings(&[("editor.suggestOnTriggerCharacters", Value::from(false))]);
+    let disabled_env = ControllerEnv { settings: &disabled, providers: &providers, brackets: NO_BRACKETS, read_only: false, can_show_quick_suggest: true };
+    assert!(controller.typed(&editor, &disabled_env).is_none());
+
+    let editor = make_editor("foo.x", caret(0, 5));
+    let mut controller = SuggestController::new();
+    let calls = vec![answer_call(3, vec![dto("x", KIND_PROPERTY, "x")], defaults(5, 6), false)];
+    let _ = load(&mut controller, &editor, 1, false, calls, &settings_value);
+    controller.requested_providers = vec![3];
+    let retrigger = controller.trigger_on_last_character("foo.", &providers).unwrap();
+    assert!(retrigger.options.retrigger);
+    assert_eq!(retrigger.options.provider_filter, vec![7]);
+    assert_eq!(controller.requested_providers, vec![3, 7]);
+    assert_eq!(retrigger.reuse.len(), 1);
+    assert_eq!(retrigger.reuse[0].0, 3);
+}
+
+/// `suggest_editor_changed`: typing forward asks for the quick suggest, a running session is refiltered, a
+/// nonempty selection, another source or a composing event follows the Rust branches, and a model change cancels.
+fn editor_change_listener_plans_steps() {
+    let editor = make_editor("abc", caret(0, 3));
+    let mut controller = SuggestController::new();
+    // The controller starts with `_currentSelection` from the editor's opened selection.
+    assert!(controller.editor_changed(&editor, 1, false, "keyboard", false).is_empty());
+    let steps = controller.editor_changed(&editor, 1, true, "keyboard", false);
+    assert_eq!(steps, vec![ChangeStep::TriggerQuickSuggest { only_if_session_closed: false }]);
+    assert_eq!(controller.last_selection, Some((1, caret(0, 3))));
+
+    let settings_value = settings(&[]);
+    let calls = vec![answer_call(5, vec![dto("abc", KIND_PROPERTY, "abc")], defaults(1, 4), false)];
+    let _ = load(&mut controller, &editor, 1, false, calls, &settings_value);
+    let steps = controller.editor_changed(&editor, 1, true, "keyboard", false);
+    assert_eq!(steps, vec![
+        ChangeStep::Refilter { content_changed: true },
+        ChangeStep::TriggerQuickSuggest { only_if_session_closed: true },
+    ]);
+    let steps = controller.editor_changed(&editor, 1, false, "keyboard", false);
+    assert_eq!(steps, vec![ChangeStep::Refilter { content_changed: false }]);
+
+    let steps = controller.editor_changed(&editor, 1, true, "keyboard", true);
+    assert!(steps.is_empty());
+    assert!(controller.session.is_some());
+
+    let mut editor = editor;
+    editor.set_selections(vec![Selection { anchor: Position::new(0, 0), head: Position::new(0, 3) }]);
+    let steps = controller.editor_changed(&editor, 1, false, "keyboard", false);
+    assert!(steps.is_empty());
+    assert!(controller.session.is_none());
+    assert!(!controller.visible);
+
+    let editor = make_editor("abc", caret(0, 3));
+    let _ = load(&mut controller, &editor, 1, false, vec![answer_call(5, vec![dto("abc", KIND_PROPERTY, "abc")], defaults(1, 4), false)], &settings_value);
+    let steps = controller.editor_changed(&editor, 2, false, "keyboard", false);
+    assert!(steps.is_empty());
+    assert!(controller.session.is_none());
+
+    let _ = load(&mut controller, &editor, 1, false, vec![answer_call(5, vec![dto("abc", KIND_PROPERTY, "abc")], defaults(1, 4), false)], &settings_value);
+    let steps = controller.editor_changed(&editor, 1, false, "mouse", false);
+    assert!(steps.is_empty());
+    assert!(controller.session.is_none());
+
+    let steps = controller.editor_changed(&editor, 1, false, "keyboard", false);
+    assert!(steps.is_empty());
+}
+
+/// `suggest_new_context` closes a session whose line or leading indentation changed, and an auto session with
+/// nothing to show remembers the prefix before the typed text for reopenOnDelete.
+fn line_change_cancels_and_no_match_is_remembered() {
+    let settings_value = settings(&[("editor.suggest.reopenOnDelete", Value::from(true))]);
+    let controller_env = env(&settings_value);
+    let mut editor = make_editor("a\nb", caret(1, 0));
+    let mut controller = SuggestController::new();
+    let _ = load(&mut controller, &editor, 1, false, vec![answer_call(5, vec![dto("b", KIND_PROPERTY, "b")], defaults(1, 2), false)], &settings_value);
+    editor.set_selections(vec![caret(0, 0)]);
+    match controller.refilter(&editor, false, &controller_env) {
+        ContextOutcome::Cancelled => assert!(controller.session.is_none()),
+        _ => panic!("a move off the line cancels"),
+    }
+
+    let mut editor = make_editor("i", caret(0, 1));
+    let mut controller = SuggestController::new();
+    let calls = vec![answer_call(5, vec![dto("index", KIND_PROPERTY, "index")], defaults(1, 2), false)];
+    let outcome = load(&mut controller, &editor, 1, true, calls, &settings_value);
+    assert!(matches!(outcome, ContextOutcome::Suggested { .. }));
+    assert_eq!(shown(&controller), ["index"]);
+    editor.type_text("q");
+    match controller.refilter(&editor, true, &controller_env) {
+        ContextOutcome::Cancelled => {}
+        _ => panic!("nothing matches the longer word"),
+    }
+    assert!(controller.session.is_none());
+    assert_eq!(controller.closed_without_match, Some((0, String::new())));
+    assert!(!controller.visible);
+
+    let _ = editor.delete(true).unwrap();
+    assert_eq!(editor.document().text(), "i");
+    let retrigger = controller.reopen_after_delete(&editor, &controller_env).unwrap();
+    assert!(retrigger.options.retrigger && retrigger.options.auto);
+    assert_eq!(retrigger.reason, RetriggerReason::Reopen);
+    assert_eq!(retrigger.options.provider_filter, Vec::<u64>::new());
+    assert!(controller.closed_without_match.is_none());
+}
+
+/// Focus, commit characters and the insert/replace overwrite flags: `editor.suggest.insertMode` decides the
+/// normal mode, `alternative_overwrite` flips it, and overwrite ranges clamp to the line.
+fn overwrite_flags_alternative_and_commit_characters() {
+    let split = split_defaults(7, 9, 7, 10);
+    let mut item_document = dto("world", KIND_PROPERTY, "item");
+    item_document.set("k", Value::from(".;"));
+    let editor = make_editor("hello wor", caret(0, 9));
+    let replace_settings = settings(&[("editor.suggest.insertMode", Value::from("replace"))]);
+    let mut controller = SuggestController::new();
+    let _ = load(&mut controller, &editor, 1, false, vec![answer_call(5, vec![item_document.clone()], split.clone(), false)], &replace_settings);
+    let configuration = SuggestSettings::new(&replace_settings);
+    let item = controller.item_at(0).unwrap();
+    assert_eq!(controller.overwrite(&editor, &item, false, &configuration), Some((3, 0)));
+    assert_eq!(controller.overwrite(&editor, &item, true, &configuration), Some((3, -1)));
+    let plan = controller.accept_plan(&editor, 0, InsertFlags::default(), &configuration).unwrap();
+    assert_eq!((plan.overwrite_before, plan.overwrite_after), (3, 0));
+    assert_eq!(plan.ranges, vec![(Position::new(0, 6), Position::new(0, 9))]);
+    let alternative = InsertFlags { alternative_overwrite: true, ..InsertFlags::default() };
+    let plan = controller.accept_plan(&editor, 0, alternative, &configuration).unwrap();
+    assert_eq!((plan.overwrite_before, plan.overwrite_after), (3, -1));
+    assert_eq!(plan.ranges, vec![(Position::new(0, 6), Position::new(0, 8))]);
+    assert_eq!(controller.commit_characters, vec!['.', ';']);
+
+    let insert_settings = settings(&[]);
+    let mut controller = SuggestController::new();
+    let _ = load(&mut controller, &editor, 1, false, vec![answer_call(5, vec![item_document], split, false)], &insert_settings);
+    let configuration = SuggestSettings::new(&insert_settings);
+    let plan = controller.accept_plan(&editor, 0, InsertFlags::default(), &configuration).unwrap();
+    assert_eq!((plan.overwrite_before, plan.overwrite_after), (3, -1));
+    assert_eq!(plan.ranges, vec![(Position::new(0, 6), Position::new(0, 8))]);
+    let plan = controller.accept_plan(&editor, 0, InsertFlags { alternative_overwrite: true, ..InsertFlags::default() }, &configuration).unwrap();
+    assert_eq!((plan.overwrite_before, plan.overwrite_after), (3, 0));
+    assert_eq!(plan.ranges, vec![(Position::new(0, 6), Position::new(0, 9))]);
+}
+
+/// A commit character accepts the focused item before it is typed, with `no_after_undo_stop`; with the setting off
+/// or the list frozen nothing is accepted.
+fn commit_character_accepts_the_focused_item() {
+    let settings_value = settings(&[]);
+    let configuration = SuggestSettings::new(&settings_value);
+    let mut item_document = dto("world", KIND_PROPERTY, "world");
+    item_document.set("k", Value::from(".,;"));
+    let defaults_value = defaults(7, 10);
+
+    let mut editor = make_editor("hello wor", caret(0, 9));
+    let mut controller = SuggestController::new();
+    let _ = load(&mut controller, &editor, 1, false, vec![answer_call(5, vec![item_document.clone()], defaults_value.clone(), false)], &settings_value);
+    assert_eq!(controller.commit_characters, vec!['.', ',', ';']);
+    assert!(controller.will_type(&mut editor, 1, "x", &configuration).is_none());
+    assert_eq!(editor.document().text(), "hello wor");
+    let result = controller.will_type(&mut editor, 1, ".", &configuration).unwrap();
+    assert!(result.plan.undo_stop_after == false);
+    assert_eq!(editor.document().text(), "hello world");
+    assert!(controller.session.is_none());
+    assert!(controller.commit_characters.is_empty());
+
+    let mut editor = make_editor("hello wor", caret(0, 9));
+    let mut controller = SuggestController::new();
+    let _ = load(&mut controller, &editor, 1, false, vec![answer_call(5, vec![item_document.clone()], defaults_value.clone(), false)], &settings_value);
+    controller.frozen = true;
+    assert!(controller.will_type(&mut editor, 1, ".", &configuration).is_none());
+    assert_eq!(editor.document().text(), "hello wor");
+    assert!(controller.session.is_some());
+
+    let disabled = settings(&[("editor.acceptSuggestionOnCommitCharacter", Value::from(false))]);
+    let disabled_configuration = SuggestSettings::new(&disabled);
+    let mut editor = make_editor("hello wor", caret(0, 9));
+    let mut controller = SuggestController::new();
+    let _ = load(&mut controller, &editor, 1, false, vec![answer_call(5, vec![item_document], defaults_value, false)], &disabled);
+    assert!(controller.will_type(&mut editor, 1, ".", &disabled_configuration).is_none());
+    assert_eq!(editor.document().text(), "hello wor");
+}
+
+/// `accept_selected` requires a visible widget and the focused item; the full accept replaces the typed prefix,
+/// writes the template, cancels the session, pushes `undoStopAfter` and clears the releases.
+fn accept_selected_replaces_the_word_and_keeps_the_result() {
+    let settings_value = settings(&[]);
+    let configuration = SuggestSettings::new(&settings_value);
+    let mut editor = make_editor("hello wor", caret(0, 9));
+    let mut controller = SuggestController::new();
+    let calls = vec![answer_call(5, vec![dto("world", KIND_PROPERTY, "world")], defaults(7, 10), false)];
+    let _ = load(&mut controller, &editor, 1, false, calls, &settings_value);
+    assert_eq!(shown(&controller), ["world"]);
+    let plan = controller.accept_plan(&editor, 0, InsertFlags::default(), &configuration).unwrap();
+    assert_eq!(plan.template, "world");
+    assert_eq!(plan.ranges, vec![(Position::new(0, 6), Position::new(0, 9))]);
+    assert!(!plan.resolve_async);
+    assert!(plan.undo_stop_after);
+    let result = controller.accept_selected(&mut editor, 1, false, &configuration).unwrap();
+    assert_eq!(editor.document().text(), "hello world");
+    assert_eq!(editor.selection().head, Position::new(0, 11));
+    assert_eq!(result.inserted, vec![(Position::new(0, 6), Position::new(0, 9), "world".to_owned())]);
+    assert!(controller.session.is_none());
+    assert!(!controller.visible);
+    assert!(controller.focused.is_none());
+    assert!(controller.commit_characters.is_empty());
+    assert!(controller.accept_plan(&editor, 0, InsertFlags::default(), &configuration).is_none());
+    assert!(controller.accept_selected(&mut editor, 1, false, &configuration).is_none());
+}
+
+/// Snippets: InsertAsSnippet templates expand and select the first placeholder, plain insert text is escaped so
+/// its `$`, `}` and `\` stay literal, `KEEP_WHITESPACE` controls indentation and clipboard variables resolve.
+fn snippet_templates_escaping_and_variables() {
+    let settings_value = settings(&[]);
+    let configuration = SuggestSettings::new(&settings_value);
+
+    let mut snippet = dto("greet", KIND_PROPERTY, "hello ${1:name}");
+    snippet.set("i", Value::from(4u64));
+    let mut editor = make_editor("", caret(0, 0));
+    let mut controller = SuggestController::new();
+    let _ = load(&mut controller, &editor, 1, false, vec![answer_call(5, vec![snippet], defaults(1, 1), false)], &settings_value);
+    let result = controller.accept_selected(&mut editor, 1, false, &configuration).unwrap();
+    assert_eq!(editor.document().text(), "hello name");
+    assert_eq!(editor.selection().anchor, Position::new(0, 6));
+    assert_eq!(editor.selection().head, Position::new(0, 10));
+    assert_eq!(result.plan.template, "hello ${1:name}");
+    assert_eq!(result.inserted[0].2, "hello name");
+
+    let mut literal = dto("lit", KIND_PROPERTY, "$foo}\\bar");
+    literal.set("a", Value::from("lit"));
+    let mut editor = make_editor("", caret(0, 0));
+    let mut controller = SuggestController::new();
+    let _ = load(&mut controller, &editor, 1, false, vec![answer_call(5, vec![literal], defaults(1, 1), false)], &settings_value);
+    let plan = controller.accept_plan(&editor, 0, InsertFlags::default(), &configuration).unwrap();
+    assert_eq!(plan.template, "\\$foo\\}\\\\bar");
+    let _ = controller.accept_selected(&mut editor, 1, false, &configuration).unwrap();
+    assert_eq!(editor.document().text(), "$foo}\\bar");
+
+    let mut clipboard = dto("clip", KIND_PROPERTY, "[$CLIPBOARD]");
+    clipboard.set("i", Value::from(4u64));
+    let mut editor = make_editor("", caret(0, 0));
+    let mut controller = SuggestController::new();
+    controller.clipboard = Some("from clipboard".to_owned());
+    let _ = load(&mut controller, &editor, 1, false, vec![answer_call(5, vec![clipboard], defaults(1, 1), false)], &settings_value);
+    let _ = controller.accept_selected(&mut editor, 1, false, &configuration).unwrap();
+    assert_eq!(editor.document().text(), "[from clipboard]");
+
+    let mut kept = dto("kept", KIND_PROPERTY, "one\n  two");
+    kept.set("i", Value::from(5u64));
+    let mut editor = make_editor("  ", caret(0, 2));
+    let mut controller = SuggestController::new();
+    let _ = load(&mut controller, &editor, 1, false, vec![answer_call(5, vec![kept], defaults(3, 3), false)], &settings_value);
+    let plan = controller.accept_plan(&editor, 0, InsertFlags::default(), &configuration).unwrap();
+    assert!(plan.keep_whitespace);
+    let _ = controller.accept_selected(&mut editor, 1, false, &configuration).unwrap();
+    assert_eq!(editor.document().text(), "  one\n  two");
+
+    let mut adjusted = dto("adjusted", KIND_PROPERTY, "one\n  two");
+    adjusted.set("i", Value::from(4u64));
+    let mut editor = make_editor("  ", caret(0, 2));
+    let mut controller = SuggestController::new();
+    let _ = load(&mut controller, &editor, 1, false, vec![answer_call(5, vec![adjusted], defaults(3, 3), false)], &settings_value);
+    let _ = controller.accept_selected(&mut editor, 1, false, &configuration).unwrap();
+    assert_eq!(editor.document().text(), "  one\n    two");
+}
+
+/// Synchronous additional edits apply before the insert at their shifted ranges, and after the item's position
+/// they follow the column delta of typing since the trigger.
+fn additional_edits_sync_and_typing_shift() {
+    let settings_value = settings(&[]);
+    let configuration = SuggestSettings::new(&settings_value);
+    let mut item_document = dto("world", KIND_PROPERTY, "world");
+    item_document.set("l", Value::Array(vec![text_edit(1, 2, 1, 3, "Z")]));
+    let mut editor = make_editor("hello wor", caret(0, 9));
+    let mut controller = SuggestController::new();
+    let _ = load(&mut controller, &editor, 1, false, vec![answer_call(5, vec![item_document], defaults(7, 10), false)], &settings_value);
+    let plan = controller.accept_plan(&editor, 0, InsertFlags::default(), &configuration).unwrap();
+    assert_eq!(plan.additional_edits.len(), 1);
+    assert_eq!(plan.additional_edits[0].0, Position::new(0, 1));
+    assert_eq!(plan.additional_edits[0].1, Position::new(0, 2));
+    assert_eq!(plan.additional_edits[0].2, "Z");
+    assert!(!plan.resolve_async);
+    let _ = controller.accept_selected(&mut editor, 1, false, &configuration).unwrap();
+    assert_eq!(editor.document().text(), "hZllo world");
+
+    let mut shifted = dto("world", KIND_PROPERTY, "world");
+    shifted.set("l", Value::Array(vec![text_edit(1, 11, 1, 12, "Q")]));
+    let settings_value = settings(&[]);
+    let editor = make_editor("hello wor", caret(0, 9));
+    let mut controller = SuggestController::new();
+    let outcome = load(&mut controller, &editor, 1, false, vec![answer_call(5, vec![shifted], defaults(7, 10), false)], &settings_value);
+    assert!(matches!(outcome, ContextOutcome::Suggested { .. }));
+    let mut editor = editor;
+    editor.type_text("l");
+    let plan = controller.accept_plan(&editor, 0, InsertFlags::default(), &configuration).unwrap();
+    assert_eq!(plan.additional_edits[0].0, Position::new(0, 11));
+}
+
+/// `suggestion_command`: the accept returns a triggerSuggest command as a retrigger, any other command as its id
+/// and arguments for the caller to execute.
+fn accept_returns_commands() {
+    let settings_value = settings(&[]);
+    let configuration = SuggestSettings::new(&settings_value);
+    let mut trigger_item = dto("world", KIND_PROPERTY, "world");
+    trigger_item.set("o", Value::from("editor.action.triggerSuggest"));
+    trigger_item.set("p", Value::Array(vec![Value::from("later")]));
+    let mut editor = make_editor("hello wor", caret(0, 9));
+    let mut controller = SuggestController::new();
+    let _ = load(&mut controller, &editor, 1, false, vec![answer_call(5, vec![trigger_item], defaults(7, 10), false)], &settings_value);
+    let plan = controller.accept_plan(&editor, 0, InsertFlags::default(), &configuration).unwrap();
+    let command = plan.command.clone().unwrap();
+    assert_eq!(command.id, "editor.action.triggerSuggest");
+    assert!(command.triggers_suggest());
+    assert_eq!(command.arguments, vec![Value::from("later")]);
+    let result = controller.accept_selected(&mut editor, 1, false, &configuration).unwrap();
+    assert!(result.retrigger.as_ref().is_some_and(|options| options.retrigger && options.auto));
+    assert_eq!(editor.document().text(), "hello world");
+
+    let mut other_item = dto("world", KIND_PROPERTY, "world");
+    other_item.set("o", Value::from("my.command"));
+    other_item.set("p", Value::Array(vec![Value::from(7u64), Value::from("x")]));
+    let mut editor = make_editor("hello wor", caret(0, 9));
+    let mut controller = SuggestController::new();
+    let _ = load(&mut controller, &editor, 1, false, vec![answer_call(5, vec![other_item], defaults(7, 10), false)], &settings_value);
+    let result = controller.accept_selected(&mut editor, 1, false, &configuration).unwrap();
+    assert!(result.retrigger.is_none());
+    let command = result.command.unwrap();
+    assert_eq!(command.id, "my.command");
+    assert_eq!(command.arguments, vec![Value::from(7u64), Value::from("x")]);
+}
+
+/// `updateEdit` of an unresolved item: no synchronous edits, an asynchronous resolve is recorded, its version is
+/// the one before the insert and its `undoStopAfter` is transferred to the pending resolve.
+fn unresolved_item_records_a_pending_resolve() {
+    let settings_value = settings(&[]);
+    let configuration = SuggestSettings::new(&settings_value);
+    let mut editor = make_editor("x", caret(0, 1));
+    let mut controller = SuggestController::new();
+    let calls = vec![ProviderCall::Answer(answer(5, true, vec![dto("let", KIND_PROPERTY, "hello")], defaults(2, 2), false, Some(1)))];
+    let _ = load(&mut controller, &editor, 1, false, calls, &settings_value);
+    let plan = controller.accept_plan(&editor, 0, InsertFlags::default(), &configuration).unwrap();
+    assert!(plan.resolve_async);
+    assert!(!plan.undo_stop_after);
+    assert!(plan.additional_edits.is_empty());
+    let result = controller.accept_selected(&mut editor, 1, false, &configuration).unwrap();
+    assert_eq!(editor.document().text(), "xhello");
+    assert_eq!(result.pending_id, Some(0));
+    assert_eq!(controller.pending_additional_edits.len(), 1);
+    assert_eq!(controller.pending_additional_edits[0].model_id, 1);
+    assert!(!controller.pending_additional_edits[0].did_type);
+    assert!(!controller.pending_additional_edits[0].undo_stop_after);
+    assert_eq!(controller.next_pending_id, 1);
+    assert!(!controller.edit_history.reaches(0));
+    assert!(controller.edit_history.reaches(plan.version_before_insert));
+
+    let mut editor = editor;
+    editor.type_text("T");
+    controller.record_edit(editor.version() - 1, Position::new(0, 7));
+    controller.will_type_pending(&mut editor, 1);
+    assert!(controller.pending_additional_edits[0].did_type);
+    controller.will_type_pending(&mut editor, 2);
+    assert_eq!(controller.pending_additional_edits.len(), 1);
+}
+
+/// The async branch: a resolved additional edit applies unless it starts after the earliest change since the
+/// accept's version; typing sets `did_type`, a stale history and a conflicting edit drop the edit.
+fn async_resolve_validity_and_conflicts() {
+    let settings_value = settings(&[]);
+    let configuration = SuggestSettings::new(&settings_value);
+
+    let mut editor = make_editor("x", caret(0, 1));
+    let mut controller = SuggestController::new();
+    let calls = vec![ProviderCall::Answer(answer(5, true, vec![dto("let", KIND_PROPERTY, "hello")], defaults(2, 2), false, None))];
+    let _ = load(&mut controller, &editor, 1, false, calls, &settings_value);
+    let result = controller.accept_selected(&mut editor, 1, false, &configuration).unwrap();
+    let pending = result.pending_id.unwrap();
+    assert_eq!(editor.document().text(), "xhello");
+    let mut editor = editor;
+    editor.type_text("TYPING");
+    controller.record_edit(1, Position::new(0, 13));
+    controller.will_type_pending(&mut editor, 1);
+    let resolved = obj(&[("l", Value::Array(vec![text_edit(1, 1, 1, 1, "I came late")]))]);
+    match controller.resolve_pending(pending, 1, Some(&resolved), &mut editor) {
+        ResolveOutcome::Applied { edits, .. } => assert_eq!(edits[0].2, "I came late"),
+        _ => panic!("the late edit starts before every change since the accept"),
+    }
+    assert_eq!(editor.document().text(), "I came latexhelloTYPING");
+    assert!(controller.pending_additional_edits.is_empty());
+
+    let make_conflict = || {
+        let mut editor = make_editor("x\n", caret(0, 1));
+        let mut controller = SuggestController::new();
+        let calls = vec![ProviderCall::Answer(answer(5, true, vec![dto("let", KIND_PROPERTY, "hello")], defaults(2, 2), false, None))];
+        let _ = load(&mut controller, &editor, 1, false, calls, &settings_value);
+        let result = controller.accept_selected(&mut editor, 1, false, &configuration).unwrap();
+        (controller, editor, result.pending_id.unwrap())
+    };
+    let (mut controller, mut editor, pending) = make_conflict();
+    let conflict = obj(&[("l", Value::Array(vec![text_edit(2, 1, 2, 1, "late")]))]);
+    assert_eq!(controller.resolve_pending(pending, 1, Some(&conflict), &mut editor), ResolveOutcome::Conflict);
+    assert_eq!(editor.document().text(), "xhello\n");
+
+    let (mut controller, mut editor, pending) = make_conflict();
+    controller.edit_history = EditHistory::default();
+    assert_eq!(controller.resolve_pending(pending, 1, Some(&resolved), &mut editor), ResolveOutcome::StaleHistory);
+    assert_eq!(editor.document().text(), "xhello\n");
+
+    let (mut controller, mut editor, pending) = make_conflict();
+    assert_eq!(controller.resolve_pending(pending, 2, Some(&resolved), &mut editor), ResolveOutcome::WrongModel);
+    assert_eq!(controller.resolve_pending(99, 1, Some(&resolved), &mut editor), ResolveOutcome::UnknownPending);
+
+    let (mut controller, mut editor, pending) = make_conflict();
+    assert_eq!(controller.resolve_pending(pending, 1, None, &mut editor), ResolveOutcome::NoResult);
+    let (mut controller, mut editor, pending) = make_conflict();
+    let empty = obj(&[("l", Value::Array(Vec::new()))]);
+    assert_eq!(controller.resolve_pending(pending, 1, Some(&empty), &mut editor), ResolveOutcome::NoEdits);
+
+    let history = EditHistory::default();
+    assert!(!history.reaches(1));
+    assert!(history.earliest_end_since(1).is_none());
+}
+
+/// `execute_completion_item_provider`: the first answering group plus the extra snippet answer, sorted by
+/// `provided_sort_key`, resolved up to `max_resolve` with the supplied answer, and released.
+fn execute_provider_resolves_sorted_items() {
+    let lines = vec!["hello wor".to_owned()];
+    let default_ranges = defaults(7, 10);
+    let mut b = dto("b", KIND_PROPERTY, "b");
+    b.set("x", Value::from(1u64));
+    let mut a = dto("a", KIND_PROPERTY, "a");
+    a.set("x", Value::from(2u64));
+    let mut snippet = dto("s", KIND_SNIPPET, "s");
+    snippet.set("j", default_ranges.clone());
+    let provider_five = answer(5, true, vec![b, a], default_ranges.clone(), true, Some(11));
+    let provider_six = answer(6, false, vec![dto("c", KIND_PROPERTY, "c")], default_ranges.clone(), false, None);
+    let extra = vec![answer(9, false, vec![snippet], Value::Null, false, Some(33))];
+    let mut resolved = Vec::new();
+    let list = execute_completion_item_provider(&lines, Position::new(0, 9), vec![vec![provider_five], vec![provider_six]], &extra, 1, |handle, id| {
+        resolved.push((handle, id.clone()));
+        Some(obj(&[("h", Value::from("RESOLVED")), ("o", Value::from("my.command"))]))
+    });
+    assert!(list.incomplete);
+    assert_eq!(list.releases, vec![(5, 11), (9, 33)]);
+    let labels: Vec<&str> = list.suggestions.iter().map(|item| item["label"].as_str().unwrap()).collect();
+    assert_eq!(labels, ["a", "b", "s"]);
+    assert_eq!(resolved.len(), 1);
+    assert_eq!(resolved[0].0, 5);
+    assert_eq!(list.suggestions[0]["insertText"].as_str(), Some("RESOLVED"));
+    assert_eq!(list.suggestions[0]["command"]["id"].as_str(), Some("my.command"));
+    assert_eq!(list.suggestions[1]["insertText"].as_str(), Some("b"));
+    assert_eq!(list.suggestions[2]["insertText"].as_str(), Some("s"));
+    assert!(list.suggestions[2]["range"].is_object());
+
+    let unresolved = execute_completion_item_provider(&lines, Position::new(0, 9), Vec::new(), &[], 5, |_, _| None);
+    assert!(!unresolved.incomplete);
+    assert!(unresolved.suggestions.is_empty());
+}
+
+/// The memory strategy: with `recentlyUsed`, accepting remembers the item and `save_memory` writes the strategy
+/// JSON at `suggest/memories/recentlyUsed`; `first` has nothing to store and removes the key.
+fn memory_selection_and_persistence() {
+    let settings_value = settings(&[("editor.suggestSelection", Value::from("recentlyUsed"))]);
+    let mut editor = make_editor("hello wor", caret(0, 9));
+    let mut controller = SuggestController::new();
+    let calls = vec![answer_call(5, vec![dto("world", KIND_PROPERTY, "world")], defaults(7, 10), false)];
+    let _ = load(&mut controller, &editor, 1, false, calls, &settings_value);
+    let configuration = SuggestSettings::new(&settings_value);
+    let _ = controller.accept_selected(&mut editor, 1, false, &configuration).unwrap();
+    assert!(controller.memory.is_some());
+    controller.save_memory();
+    let stored = controller.memory_storage.get("suggest/memories/recentlyUsed").unwrap();
+    assert!(stored.contains("plaintext/world"));
+
+    let first_settings = settings(&[]);
+    let mut editor = make_editor("hello wor", caret(0, 9));
+    let mut controller = SuggestController::new();
+    let calls = vec![answer_call(5, vec![dto("world", KIND_PROPERTY, "world")], defaults(7, 10), false)];
+    let _ = load(&mut controller, &editor, 1, false, calls, &first_settings);
+    let configuration = SuggestSettings::new(&first_settings);
+    let _ = controller.accept_selected(&mut editor, 1, false, &configuration).unwrap();
+    controller.save_memory();
+    assert!(controller.memory_storage.is_empty());
+    assert_eq!(controller.memory.as_ref().unwrap().name(), "first");
+
+    let shared = settings(&[("editor.suggest.shareSuggestSelections", Value::from(true))]);
+    assert!(SuggestSettings::new(&shared).share_suggest_selections());
+    assert!(!SuggestSettings::new(&first_settings).share_suggest_selections());
+}
+
+/// Settings helpers cover the show* kind filter, snippet sort, fuzzy options, fragile flags, defaults and
+/// `suggestSelection`/`quickSuggestions` accessors.
+fn settings_cover_kind_filters_and_defaults() {
+    let default_settings = settings(&[]);
+    let configuration = SuggestSettings::new(&default_settings);
+    assert!(configuration.kind_filter().is_empty());
+    assert_eq!(configuration.snippet_sort(), SnippetSort::Inline);
+    assert!(configuration.show_deprecated());
+    assert!(configuration.filter_graceful());
+    assert!(!configuration.locality_bonus());
+    assert!(!configuration.insert_mode_replaces());
+    assert_eq!(configuration.selection_mode(), "always");
+    assert_eq!(configuration.suggest_selection(), "first");
+    assert_eq!(configuration.quick_suggestions_delay(), QUICK_SUGGEST_DELAY_MS);
+    assert!(configuration.accept_suggestion_on_commit_character());
+    assert!(!configuration.reopen_on_delete());
+    assert!(configuration.suggest_on_trigger_characters());
+    assert!(!configuration.fuzzy_options().first_match_can_be_weak);
+
+    let mut pairs: Vec<(&str, Value)> = vec![
+        ("editor.suggest.showMethods", Value::from(false)),
+        ("editor.suggest.showColors", Value::from(false)),
+        ("editor.suggest.showSnippets", Value::from(false)),
+        ("editor.suggest.showIssues", Value::from(false)),
+        ("editor.snippetSuggestions", Value::from("none")),
+        ("editor.suggest.showDeprecated", Value::from(false)),
+        ("editor.suggest.filterGraceful", Value::from(false)),
+        ("editor.suggest.localityBonus", Value::from(true)),
+        ("editor.suggest.insertMode", Value::from("replace")),
+        ("editor.suggest.selectionMode", Value::from("whenQuickSuggestion")),
+        ("editor.suggestSelection", Value::from("recentlyUsedByPrefix")),
+        ("editor.suggest.matchOnWordStartOnly", Value::from(false)),
+        ("editor.quickSuggestionsDelay", Value::from(0u64)),
+    ];
+    pairs.push(("editor.suggest.showConstants", Value::from(false)));
+    let configured = settings(&pairs);
+    let configuration = SuggestSettings::new(&configured);
+    let hidden = configuration.kind_filter();
+    for kind in [0u64, 14, 19, 22, 26, 28] {
+        assert!(hidden.contains(&kind));
+    }
+    assert_eq!(configuration.snippet_sort(), SnippetSort::Inline);
+    assert!(!configuration.show_deprecated());
+    assert!(!configuration.filter_graceful());
+    assert!(configuration.locality_bonus());
+    assert!(configuration.insert_mode_replaces());
+    assert_eq!(configuration.selection_mode(), "whenQuickSuggestion");
+    assert_eq!(configuration.suggest_selection(), "recentlyUsedByPrefix");
+    assert!(configuration.fuzzy_options().first_match_can_be_weak);
+    assert_eq!(configuration.quick_suggestions_delay(), 0);
+
+    let top = settings(&[("editor.snippetSuggestions", Value::from("top"))]);
+    assert_eq!(SuggestSettings::new(&top).snippet_sort(), SnippetSort::Top);
+    let bottom = settings(&[("editor.snippetSuggestions", Value::from("bottom"))]);
+    assert_eq!(SuggestSettings::new(&bottom).snippet_sort(), SnippetSort::Bottom);
+
+    let editor = make_editor("abc", caret(0, 3));
+    let mut controller = SuggestController::new();
+    let calls = vec![answer_call(5, vec![dto("abc", KIND_PROPERTY, "abc")], defaults(1, 4), false)];
+    let _ = load(&mut controller, &editor, 1, false, calls, &default_settings);
+    let blur_releases = controller.editor_blurred();
+    assert!(blur_releases.is_empty());
+    assert!(controller.session.is_none());
+    assert!(!controller.visible);
+}
+
+fn suggest_settings_snippet_none_hides_snippets_independently() {
+    let configured = settings(&[("editor.snippetSuggestions", Value::from("none"))]);
+    let configuration = SuggestSettings::new(&configured);
+    assert_eq!(configuration.kind_filter(), vec![KIND_SNIPPET]);
+    assert_eq!(configuration.snippet_sort(), SnippetSort::Inline);
+}
+
+pub fn run() {
+    quick_suggestion_settings_and_plans();
+    quick_suggest_timer_and_inline_wait();
+    word_based_provider_lists_words();
+    range_helpers_and_word_patterns();
+    provider_answers_merge_filter_and_order();
+    answer_groups_stop_at_the_first_with_items();
+    provider_groups_are_planned_from_registrations();
+    selection_mode_decides_no_focus();
+    trigger_merges_answers_and_refilters();
+    incomplete_provider_is_asked_again();
+    context_changes_retrigger_and_reopen();
+    reopen_after_delete_uses_the_closed_prefix_and_requested_providers();
+    typed_trigger_characters_and_requested_providers();
+    editor_change_listener_plans_steps();
+    line_change_cancels_and_no_match_is_remembered();
+    overwrite_flags_alternative_and_commit_characters();
+    commit_character_accepts_the_focused_item();
+    accept_selected_replaces_the_word_and_keeps_the_result();
+    snippet_templates_escaping_and_variables();
+    additional_edits_sync_and_typing_shift();
+    accept_returns_commands();
+    unresolved_item_records_a_pending_resolve();
+    async_resolve_validity_and_conflicts();
+    execute_provider_resolves_sorted_items();
+    memory_selection_and_persistence();
+    settings_cover_kind_filters_and_defaults();
+    suggest_settings_snippet_none_hides_snippets_independently();
+}

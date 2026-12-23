@@ -8,9 +8,11 @@ Rattle Code es un editor nativo en etapa inicial, escrito en Rattle. El reposito
 
 ## Estado actual
 
-La interfaz para Linux x86-64 y X11 abre una ventana redimensionable con la marca Rattle Code, iconos de actividad, navegación del espacio de trabajo, búsqueda aproximada por nombre y una vista previa de código de solo lectura. Los módulos migrados y sus pruebas cubren más funciones del editor y del workbench que las conectadas en la ventana actual.
+La interfaz para Linux x86-64 y X11 abre un workbench redimensionable con la marca Rattle Code, iconos de actividad, navegación del espacio de trabajo, búsqueda aproximada por nombre y un editor interactivo. Un archivo abierto se puede editar, mover con teclado o ratón, deshacer/rehacer, buscar y reemplazar en el documento, abrir como documento sin título, guardar con comprobación de conflictos y ejecutar comandos frecuentes desde la paleta F1/Ctrl+Shift+P. La pestaña modificada muestra `*`, y el cursor, el desplazamiento y la barra de estado siguen la sesión de edición.
 
-La ventana todavía no edita ni guarda archivos. Tampoco están conectados el resaltado de sintaxis, los diálogos nativos, el portapapeles, el host de extensiones ni el renderizado por GPU. Es un prototipo activo, no un IDE completo.
+Los módulos migrados y sus pruebas cubren más comportamiento del editor y del workbench que el expuesto por la ventana. Hay un solo documento activo; las pestañas, el resaltado de sintaxis, los diálogos nativos, el portapapeles del sistema, el host de extensiones y el renderizado por GPU todavía no están conectados. Es un prototipo activo, no un IDE completo.
+
+RC-16 añade 15.690 líneas de implementación y 9.823 líneas de pruebas. Consulta [el informe RC-16](docs/RC-16-editor-interaction.md) para el mapa de módulos, los comandos verificados y los límites pendientes.
 
 ## Compilar y ejecutar
 
@@ -35,13 +37,13 @@ Para compilar sin abrir la ventana:
 sh tools/build-workbench.sh
 ~~~
 
-La suite completa de módulos migrados se ejecuta con:
+La suite completa de módulos migrados, incluidos los módulos de RC-16, se ejecuta con:
 
 ~~~sh
 sh tools/run-all.sh
 ~~~
 
-La suite y la ventana necesitan el compilador fijado mediante RATTLE_BIN y RATTLE_LIBRARY. Guarda los archivos del compilador fuera del repositorio.
+La suite y la ventana necesitan el compilador fijado mediante RATTLE_BIN y RATTLE_LIBRARY. Guarda los archivos del compilador fuera del repositorio. Los scripts del workbench ensamblan el grafo completo de módulos; la comprobación focalizada reutiliza el harness completo con RATTLE_TEST_FILTER=workbench_window.
 
 ## Licencia y atribuciones
 

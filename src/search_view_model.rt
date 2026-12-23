@@ -1,0 +1,1705 @@
+//! Search view-model (RC-16): the renderer-independent state and decisions of the Search sidebar.
+//!
+//! Adapted from RSCode `native/crates/app/src/workbench/search_view.rs`: `SearchView`, `SearchField`
+//! and `SEARCH_FIELDS`, `SearchUiState`, `MessagePart`, `RowKey`/`ResultRow`/`RowKind`, the results
+//! tree (`rows`, `folder_rows`, `compressed`, `is_collapsed`), `SearchOption`, `RowAction`, the
+//! title actions, the file description and `keep_before_ellipsis`. The interaction rules come from
+//! `native/crates/app/src/workbench/search_actions.rs` (focus cycling, option toggles, row clicks,
+//! keyboard navigation, replace previews, result messages) and the multi-selection list commands
+//! from `native/crates/app/src/workbench/search_list.rs`. `Match::replace_string` and
+//! `ReplacePattern` follow `native/crates/app/src/search_model.rs`, which `src/search_model.rt`
+//! does not carry.
+//!
+//! Adaptations and limits:
+//! - GPUI elements, focus handles, tasks, scroll handles and async timers are not ported. Methods
+//!   return the focus target, row activation or search effect the renderer applies; the owner runs
+//!   searches, cancellation and history saving itself.
+//! - Multi-root folder paths, the collapse setting and the home directory are passed in (upstream
+//!   reads them from the Workbench), so this model performs no I/O and reads no global state.
+//! - Regex validation and the matchiness count of `search_on_type_delay` use the port's
+//!   `editor_search::SearchParams` engine. Its syntax is narrower than upstream's oniguruma and its
+//!   error detail is not exposed: an invalid regex becomes `Invalid regular expression: /<query>/`
+//!   without the `: <error>` suffix.
+//! - `ReplacePattern` is the search model's replace pattern (rematch, lookahead retry, `$n` and case
+//!   operations), not the find widget's template. It reuses `replace_with_case_preserved`.
+//! - The message-link side effects and JSON command arguments belong to search_actions.rs and are
+//!   not repeated here; `SearchView::message` holds the links for the renderer to show.
+//! - Search history and preview timers are the renderer's: `input_changed` returns what changed so
+//!   the owner can schedule the 300 ms search or the 500 ms replace-history save.
+
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+
+use crate::editor_coords::Position;
+use crate::editor_search::{self, SearchParams};
+use crate::history::HistoryNavigator;
+use crate::input_box::InputBox;
+use crate::list_tree;
+use crate::quick_input::Modifiers;
+use crate::replace_pattern::replace_with_case_preserved;
+use crate::search_editor::SearchConfiguration;
+use crate::search_model::{
+    MessageLink, SearchResult, after_replace_all_message, compare_paths, no_results_message, replace_all_confirmation_message,
+    result_count_message, utf16_len, FileMatch, Match,
+};
+use crate::search_query::PatternInfo;
+
+/// The search view's inputs, in their tab order (`searchView.ts`).
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Hash)]
+pub enum SearchField {
+    Query,
+    Replace,
+    Include,
+    Exclude,
+    /// The search editor's context lines input (`contextLinesInput`).
+    ContextLines,
+}
+
+pub const SEARCH_FIELDS: [SearchField; 4] = [SearchField::Query, SearchField::Replace, SearchField::Include, SearchField::Exclude];
+
+/// `find_widget::HISTORY_LIMIT`: the search inputs' history length.
+pub const HISTORY_LIMIT: usize = 100;
+
+/// The row height the result list uses (`searchview.css`), for `page_size`.
+pub const SEARCH_ROW_HEIGHT: f32 = 22.0;
+
+const MATCHINESS_TEXT: &str = "\n\t\t\t\t\t\t\t\t~!@#$%^&*()_+\n\t\t\t\t\t\t\t\t`1234567890-=\n\t\t\t\t\t\t\t\tqwertyuiop[]\\\n\t\t\t\t\t\t\t\tQWERTYUIOP{}|\n\t\t\t\t\t\t\t\tasdfghjkl;'\n\t\t\t\t\t\t\t\tASDFGHJKL:\"\n\t\t\t\t\t\t\t\tzxcvbnm,./\n\t\t\t\t\t\t\t\tZXCVBNM<>? ";
+
+impl SearchField {
+    /// The placeholder `search_view.rs` passes to `search_input_box`, localized with the same keys.
+    pub fn placeholder(self) -> String {
+        match self {
+            SearchField::Query => crate::nls::localize_key(Some("vs/workbench/contrib/search/browser/searchWidget#search.placeHolder"), "Search").into_owned(),
+            SearchField::Replace => crate::nls::localize_key(Some("vs/workbench/contrib/search/browser/searchWidget#search.replace.placeHolder"), "Replace").into_owned(),
+            SearchField::Include => crate::nls::localize_key(Some("vs/workbench/contrib/search/browser/searchView#placeholder.includes"), "e.g. *.ts, src/**/include").into_owned(),
+            SearchField::Exclude => crate::nls::localize_key(Some("vs/workbench/contrib/search/browser/searchView#placeholder.excludes"), "e.g. *.ts, src/**/exclude").into_owned(),
+            SearchField::ContextLines => String::new(),
+        }
+    }
+
+    /// `$patternInputWidget.ts`: the pattern inputs show their placeholder only while focused.
+    pub fn placeholder_only_on_focus(self) -> bool {
+        matches!(self, SearchField::Include | SearchField::Exclude)
+    }
+}
+
+pub struct SearchInput {
+    pub value: InputBox,
+    pub history: HistoryNavigator,
+}
+
+impl SearchInput {
+    pub fn new() -> SearchInput {
+        SearchInput { value: InputBox::default(), history: HistoryNavigator::new(Vec::new(), HISTORY_LIMIT) }
+    }
+}
+
+/// `SearchUIState`.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum SearchUiState {
+    Idle,
+    Searching,
+    SlowSearch,
+}
+
+#[derive(Clone, PartialEq, Debug)]
+pub enum MessagePart {
+    Text(String),
+    Link(MessageLink),
+}
+
+/// A row of the results tree; its key also names its focus and collapse state.
+#[derive(Clone, PartialEq, Eq, Hash, Debug)]
+pub enum RowKey {
+    Folder(PathBuf),
+    File(PathBuf),
+    /// The file and the match's start and end, 0-based lines and UTF-16 columns.
+    Match(PathBuf, [usize; 4]),
+}
+
+#[derive(Clone, Debug)]
+pub struct ResultRow {
+    pub key: RowKey,
+    /// 1 for the top level.
+    pub depth: usize,
+    pub kind: RowKind,
+}
+
+#[derive(Clone, Debug)]
+pub enum RowKind {
+    /// A workspace folder of a multi-root workspace, or a folder of the tree view, with its files' indexes.
+    Folder { label: String, files: Vec<usize>, collapsed: bool },
+    File { file: usize, collapsed: bool },
+    Match { file: usize, index: usize },
+}
+
+/// An inline action of a result row.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum RowAction {
+    Replace,
+    Dismiss,
+}
+
+impl RowAction {
+    /// The codicon the action bar shows (`searchFolderRow`/`searchFileRow`/`searchMatchRow`).
+    pub fn icon(self, row: &RowKind) -> &'static str {
+        match (self, row) {
+            (RowAction::Dismiss, _) => "close",
+            (RowAction::Replace, RowKind::Match { .. }) => "replace",
+            (RowAction::Replace, _) => "replace-all",
+        }
+    }
+}
+
+/// The search view's toggles.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum SearchOption {
+    MatchCase,
+    WholeWord,
+    Regex,
+    PreserveCase,
+    OnlyOpenEditors,
+    UseExcludes,
+}
+
+/// A button of the Search view's title bar, in its menu order.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct TitleAction {
+    pub icon: &'static str,
+    pub command: &'static str,
+    pub enabled: bool,
+}
+
+/// Where `Tab`/`Shift+Tab` at the inputs moves the focus.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum FocusTarget {
+    Field(SearchField),
+    Results,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum InputKey {
+    Enter,
+    Escape,
+    Tab,
+}
+
+/// What an input edit asks the owner to do. Timers and cancellation live in the renderer.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum InputChange {
+    None,
+    /// The query changed: validate, then schedule with `search_on_type_delay`.
+    Query,
+    /// The include/exclude input changed: schedule with the plain debounce period.
+    Details,
+    /// The replace input changed: refresh replace previews and save history after 500 ms.
+    Replace,
+}
+
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub enum InputKeyResult {
+    Ignored,
+    /// Ctrl+Enter inserted a newline; the value changed as `InputChange` says.
+    Edited(InputChange),
+    Search { preserve_focus: bool },
+    CancelSearch { focus_query: bool },
+    /// Tab was consumed; `None` means the focus stays where it is.
+    Focus(Option<FocusTarget>),
+}
+
+/// What the owner does for a row that opens a file or replace preview (`open_search_row`).
+#[derive(Clone, PartialEq, Debug)]
+pub struct OpenTarget {
+    pub path: PathBuf,
+    /// The match's start and end, 0-based lines and UTF-16 columns.
+    pub range: [usize; 4],
+    pub replace_preview: bool,
+    pub preserve_focus: bool,
+    pub pinned: bool,
+}
+
+#[derive(Clone, PartialEq, Debug)]
+pub enum ClickOutcome {
+    None,
+    SelectionChanged,
+    Toggled { key: RowKey, collapsed: bool },
+    Open(OpenTarget),
+}
+
+/// The new focus after a list command; `open` is what the renderer opens in a preview editor.
+#[derive(Clone, PartialEq, Debug)]
+pub struct FocusMove {
+    pub key: RowKey,
+    /// The row's index in the visible tree, when it can be scrolled to.
+    pub visible_index: Option<usize>,
+    pub open: Option<OpenTarget>,
+}
+
+#[derive(Clone, PartialEq, Debug)]
+pub enum ExpandOutcome {
+    None,
+    Toggled { key: RowKey, collapsed: bool },
+    Focused(FocusMove),
+}
+
+/// What a match row renders: the line around the match and its replacement, if any.
+#[derive(Clone, PartialEq, Debug)]
+pub struct MatchPreview {
+    pub before: String,
+    pub inside: String,
+    /// `preview.after` with `keep_before_ellipsis` applied.
+    pub after: String,
+    /// The match's 1-based line number (`search.showLineNumbers`).
+    pub line_number: usize,
+    /// `Some` while replace is active and the replace input is not empty; it may be empty.
+    pub replacement: Option<String>,
+}
+
+impl MatchPreview {
+    /// The replacement drawn after the struck-through match, only when it is not empty.
+    pub fn inserted(&self) -> Option<&str> {
+        self.replacement.as_deref().filter(|replacement| !replacement.is_empty())
+    }
+
+    /// A replacement preview strikes through the original match even when the replacement is empty.
+    pub fn struck_through(&self) -> bool {
+        self.replacement.is_some()
+    }
+}
+
+/// Why a file's replace preview cannot be built. Upstream indexes without checking; the model
+/// validates so a stale result or a corrupt range never panics the sidebar.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum ReplacePreviewError {
+    NoPattern,
+    NoMatches,
+    NoFile,
+    InvalidRange,
+}
+
+/// `SearchView` and the answer to the search the inputs ask for (`searchEditorInput`).
+pub struct SearchView {
+    pub inputs: [SearchInput; 5],
+    /// The replace toggle is a button: a click focuses it and leaves the inputs.
+    pub replace_active: bool,
+    pub details_visible: bool,
+    pub match_case: bool,
+    pub whole_word: bool,
+    pub regex: bool,
+    pub preserve_case: bool,
+    pub only_open_editors: bool,
+    pub use_excludes_and_ignore_files: bool,
+    /// The search editor's context lines toggle (`showContextToggle`).
+    pub show_context: bool,
+    /// `search.defaultViewMode` until a view action changes it: the tree view groups files by folder.
+    pub tree_view: bool,
+    pub result: SearchResult,
+    /// The content pattern of the shown results, with smart case applied; models that change are searched with it.
+    pub pattern: Option<PatternInfo>,
+    /// The collapse state a row was given by the user or by a collapse or expand action.
+    pub collapsed: HashMap<RowKey, bool>,
+    pub focused: Option<RowKey>,
+    /// Follows the focus (`selectionNavigation`) except on a right click, which moves only the focus.
+    pub selected: Vec<RowKey>,
+    /// Where a Shift range starts (listWidget.ts `anchor`).
+    pub anchor: Option<RowKey>,
+    /// The row under the mouse: it shows its actions in place of its count badge.
+    pub hovered: Option<RowKey>,
+    pub state: SearchUiState,
+    /// The search input's error: an invalid regex, a search path that does not exist.
+    pub validation: Option<String>,
+    /// The message line; `None` hides it.
+    pub message: Option<Vec<MessagePart>>,
+    /// The completed search's warnings, below the message line.
+    pub warnings: Vec<String>,
+}
+
+impl Default for SearchView {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl SearchView {
+    pub fn new() -> SearchView {
+        SearchView {
+            inputs: [SearchInput::new(), SearchInput::new(), SearchInput::new(), SearchInput::new(), SearchInput::new()],
+            replace_active: true,
+            details_visible: false,
+            match_case: false,
+            whole_word: false,
+            regex: false,
+            preserve_case: false,
+            only_open_editors: false,
+            use_excludes_and_ignore_files: true,
+            show_context: false,
+            tree_view: false,
+            result: SearchResult::default(),
+            pattern: None,
+            collapsed: HashMap::new(),
+            focused: None,
+            selected: Vec::new(),
+            anchor: None,
+            hovered: None,
+            state: SearchUiState::Idle,
+            validation: None,
+            message: None,
+            warnings: Vec::new(),
+        }
+    }
+
+    pub fn focus_and_select(&mut self, key: Option<RowKey>) {
+        self.selected = key.iter().cloned().collect();
+        self.anchor = key.clone();
+        self.focused = key;
+    }
+
+    pub fn input(&self, field: SearchField) -> &SearchInput {
+        &self.inputs[field as usize]
+    }
+
+    pub fn input_mut(&mut self, field: SearchField) -> &mut SearchInput {
+        &mut self.inputs[field as usize]
+    }
+
+    pub fn value(&self, field: SearchField) -> &str {
+        &self.input(field).value.value
+    }
+
+    /// The search the inputs and toggles ask for, as `searchEditorInput`'s configuration holds it.
+    pub fn configuration(&self) -> SearchConfiguration {
+        SearchConfiguration {
+            query: self.value(SearchField::Query).to_string(),
+            files_to_include: self.value(SearchField::Include).to_string(),
+            files_to_exclude: self.value(SearchField::Exclude).to_string(),
+            is_regexp: self.regex,
+            is_case_sensitive: self.match_case,
+            use_exclude_settings_and_ignore_files: self.use_excludes_and_ignore_files,
+            match_whole_word: self.whole_word,
+            // `getContextLines`: `+value` of the input while the toggle is checked.
+            context_lines: if self.show_context { self.value(SearchField::ContextLines).trim().parse().unwrap_or(0) } else { 0 },
+            show_includes_excludes: self.details_visible,
+            only_open_editors: self.only_open_editors,
+        }
+    }
+
+    /// `validateSearchInput`: a regex must compile. The query's smart case does not affect syntax.
+    pub fn query_validation(&self) -> Option<String> {
+        let value = self.value(SearchField::Query);
+        if value.is_empty() || !self.regex {
+            return None;
+        }
+        let params = SearchParams { search_string: value, is_regex: true, match_case: self.match_case, word_separators: None };
+        params.parse_search_request().is_none().then(|| format!("Invalid regular expression: /{value}/"))
+    }
+
+    /// `Self::validate_search_input` assigned to `view.validation`.
+    pub fn validate(&mut self) -> Option<String> {
+        self.validation = self.query_validation();
+        self.validation.clone()
+    }
+
+    /// What the view's change handler does for `field`, without running or scheduling a search.
+    pub fn input_changed(&mut self, field: SearchField) -> InputChange {
+        match field {
+            SearchField::Query => {
+                self.validation = self.query_validation();
+                InputChange::Query
+            }
+            SearchField::Replace => InputChange::Replace,
+            SearchField::Include | SearchField::Exclude => InputChange::Details,
+            SearchField::ContextLines => InputChange::None,
+        }
+    }
+
+    /// `edit_search_input`: assign a value and, when it differs, report the reaction.
+    pub fn set_value(&mut self, field: SearchField, value: &str) -> InputChange {
+        if self.value(field) == value {
+            return InputChange::None;
+        }
+        self.input_mut(field).value.set_value(value.to_string());
+        self.input_changed(field)
+    }
+
+    /// `onSearchInputChanged`: the debounce period, scaled by how much a regex matches.
+    pub fn search_on_type_delay(&self, base_ms: u64) -> Option<u64> {
+        if !self.regex {
+            return Some(base_ms);
+        }
+        Some(base_ms * self.matchiness_multiplier()?)
+    }
+
+    /// The regex's match count on `MATCHINESS_TEXT`: 1, 5 or 10 times the debounce period.
+    fn matchiness_multiplier(&self) -> Option<u64> {
+        let value = self.value(SearchField::Query);
+        if value.is_empty() {
+            return Some(10);
+        }
+        let params = SearchParams { search_string: value, is_regex: true, match_case: true, word_separators: None };
+        let lines: Vec<String> = MATCHINESS_TEXT.split('\n').map(|line| line.to_string()).collect();
+        let last = lines.len() - 1;
+        let end = Position::new(last, lines[last].chars().count());
+        let matches = editor_search::find_matches(&lines, &params, Position::new(0, 0)..end, false, 100).ok()?;
+        Some(match matches.len() {
+            0..=49 => 1,
+            50..=99 => 5,
+            _ => 10,
+        })
+    }
+
+    /// The option's current checked state.
+    pub fn option(&self, option: SearchOption) -> bool {
+        match option {
+            SearchOption::MatchCase => self.match_case,
+            SearchOption::WholeWord => self.whole_word,
+            SearchOption::Regex => self.regex,
+            SearchOption::PreserveCase => self.preserve_case,
+            SearchOption::OnlyOpenEditors => self.only_open_editors,
+            SearchOption::UseExcludes => self.use_excludes_and_ignore_files,
+        }
+    }
+
+    /// `toggle_search_option`: toggles and validates; returns whether the owner must search again.
+    pub fn toggle_option(&mut self, option: SearchOption) -> bool {
+        match option {
+            SearchOption::MatchCase => self.match_case = !self.match_case,
+            SearchOption::WholeWord => self.whole_word = !self.whole_word,
+            SearchOption::Regex => self.regex = !self.regex,
+            SearchOption::PreserveCase => self.preserve_case = !self.preserve_case,
+            SearchOption::OnlyOpenEditors => self.only_open_editors = !self.only_open_editors,
+            SearchOption::UseExcludes => self.use_excludes_and_ignore_files = !self.use_excludes_and_ignore_files,
+        }
+        if option == SearchOption::PreserveCase {
+            return false;
+        }
+        self.validation = self.query_validation();
+        true
+    }
+
+    /// `focus_search_widget`: the field the widget focuses, Replace only while it is shown.
+    pub fn widget_focus_field(&self, focus_replace: bool) -> SearchField {
+        if focus_replace && self.replace_active {
+            SearchField::Replace
+        } else {
+            SearchField::Query
+        }
+    }
+
+    /// `focusNextInputBox` and `focusPreviousInputBox`: the visible inputs in order, the results after the last.
+    pub fn visible_fields(&self) -> Vec<SearchField> {
+        SEARCH_FIELDS
+            .iter()
+            .copied()
+            .filter(|field| match field {
+                SearchField::Query => true,
+                SearchField::Replace => self.replace_active,
+                SearchField::Include | SearchField::Exclude => self.details_visible,
+                SearchField::ContextLines => false,
+            })
+            .collect()
+    }
+
+    pub fn next_focus(&self, current: Option<SearchField>, forward: bool) -> Option<FocusTarget> {
+        let visible = self.visible_fields();
+        let index = current.and_then(|field| visible.iter().position(|known| *known == field));
+        let next = match (index, forward) {
+            (Some(index), true) => visible.get(index + 1).copied(),
+            (Some(0), false) => None,
+            (Some(index), false) => Some(visible[index - 1]),
+            (None, false) => visible.last().copied(),
+            (None, true) => None,
+        };
+        match next {
+            Some(field) => Some(FocusTarget::Field(field)),
+            None if forward && !self.result.is_empty() => Some(FocusTarget::Results),
+            None => None,
+        }
+    }
+
+    /// `focus_search_list`: focusing the results selects the first row when nothing is focused yet.
+    pub fn focus_results(&mut self, folders: &[PathBuf], collapse_results: Option<&str>) {
+        if self.focused.is_none() {
+            if let Some(first) = self.rows(folders, collapse_results).first() {
+                self.focus_and_select(Some(first.key.clone()));
+            }
+        }
+    }
+
+    /// `toggle_replace`: `None` flips it; returns the new visibility.
+    pub fn toggle_replace(&mut self, show: Option<bool>) -> bool {
+        let show = show.unwrap_or(!self.replace_active);
+        self.replace_active = show;
+        show
+    }
+
+    /// `toggleQueryDetails`: shown details take the focus into the include input; hidden details to the query.
+    pub fn toggle_query_details(&mut self, show: Option<bool>, move_focus: bool) -> Option<SearchField> {
+        let show = show.unwrap_or(!self.details_visible);
+        self.details_visible = show;
+        if !move_focus {
+            return None;
+        }
+        Some(match show {
+            true => SearchField::Include,
+            false => self.widget_focus_field(false),
+        })
+    }
+
+    /// The keys of the search inputs (`onSearchInputKeyDown`, `onReplaceInputKeyDown`, patternInputWidget.ts).
+    pub fn input_key(&mut self, field: SearchField, key: InputKey, modifiers: Modifiers) -> InputKeyResult {
+        let (control, shift, alt, platform) = (modifiers.control, modifiers.shift, modifiers.alt, modifiers.platform);
+        let plain = !control && !platform && !alt && !shift;
+        match key {
+            InputKey::Enter if control && !platform && !alt && !shift && matches!(field, SearchField::Query | SearchField::Replace) => {
+                self.input_mut(field).value.insert(None, "\n");
+                InputKeyResult::Edited(self.input_changed(field))
+            }
+            InputKey::Enter if plain => InputKeyResult::Search { preserve_focus: true },
+            InputKey::Escape if plain && matches!(field, SearchField::Include | SearchField::Exclude) => {
+                match self.state == SearchUiState::Idle {
+                    true => InputKeyResult::Ignored,
+                    false => InputKeyResult::CancelSearch { focus_query: false },
+                }
+            }
+            InputKey::Escape if plain && field == SearchField::Query => match self.state == SearchUiState::Idle {
+                true => InputKeyResult::Ignored,
+                false => InputKeyResult::CancelSearch { focus_query: true },
+            },
+            InputKey::Tab if !control && !platform && !alt => InputKeyResult::Focus(self.next_focus(Some(field), !shift)),
+            _ => InputKeyResult::Ignored,
+        }
+    }
+}
+
+impl SearchView {
+    /// The rows of the results tree as it is expanded now, in tree order; `None` for every row expanded.
+    /// `folders` are the workspace folders: in a multi-root workspace each heads its files; files outside
+    /// them come last.
+    pub fn rows(&self, folders: &[PathBuf], collapse_results: Option<&str>) -> Vec<ResultRow> {
+        let mut rows = Vec::new();
+        let single_file = self.result.file_count() == 1;
+        for folder_index in 0..=folders.len() {
+            let files: Vec<usize> = (0..self.result.files.len()).filter(|&file| self.result.files[file].folder == folder_index).collect();
+            if files.is_empty() {
+                continue;
+            }
+            let outside = folder_index == folders.len();
+            let mut depth = 1;
+            if folders.len() > 1 && !outside {
+                let folder = &folders[folder_index];
+                let label = folder.file_name().map(|name| name.to_string_lossy().into_owned()).unwrap_or_default();
+                let key = RowKey::Folder(folder.clone());
+                let collapsed = self.is_collapsed(&key, self.count(&files), single_file, collapse_results);
+                rows.push(ResultRow { key, depth: 1, kind: RowKind::Folder { label, files: files.clone(), collapsed } });
+                if collapsed {
+                    continue;
+                }
+                depth = 2;
+            }
+            match self.tree_view && !outside {
+                true => self.folder_rows(&folders[folder_index], &files, depth, single_file, collapse_results, &mut rows),
+                false => {
+                    for file in files {
+                        self.file_rows(file, depth, single_file, collapse_results, &mut rows);
+                    }
+                }
+            }
+        }
+        rows
+    }
+
+    /// The tree view below `folder`: its subfolders first, a chain of folders with nothing else in them
+    /// compressed into one `a/b` row (`isIncompressible`), then its files.
+    fn folder_rows(&self, folder: &Path, files: &[usize], depth: usize, single_file: bool, collapse_results: Option<&str>, rows: &mut Vec<ResultRow>) {
+        let mut children: Vec<(PathBuf, Vec<usize>)> = Vec::new();
+        let mut own_files: Vec<usize> = Vec::new();
+        for &file in files {
+            let Some(child) = child_folder(folder, &self.result.files[file].path) else {
+                own_files.push(file);
+                continue;
+            };
+            match children.iter_mut().find(|(known, _)| *known == child) {
+                Some((_, child_files)) => child_files.push(file),
+                None => children.push((child, vec![file])),
+            }
+        }
+        children.sort_by(|(one, _), (other, _)| compare_paths(&one.to_string_lossy(), &other.to_string_lossy()));
+        for (child, child_files) in children {
+            let child = self.compressed(child, &child_files);
+            let label = match child.strip_prefix(folder) {
+                Ok(rest) => rest.to_string_lossy().into_owned(),
+                Err(_) => child.to_string_lossy().into_owned(),
+            };
+            let key = RowKey::Folder(child.clone());
+            let collapsed = self.is_collapsed(&key, self.count(&child_files), single_file, collapse_results);
+            rows.push(ResultRow { key, depth, kind: RowKind::Folder { label, files: child_files.clone(), collapsed } });
+            if !collapsed {
+                self.folder_rows(&child, &child_files, depth + 1, single_file, collapse_results, rows);
+            }
+        }
+        for file in own_files {
+            self.file_rows(file, depth, single_file, collapse_results, rows);
+        }
+    }
+
+    /// The deepest folder below which all of `files` are, with no file of their own on the way down.
+    fn compressed(&self, mut folder: PathBuf, files: &[usize]) -> PathBuf {
+        loop {
+            let mut next: Option<PathBuf> = None;
+            for &file in files {
+                match (child_folder(&folder, &self.result.files[file].path), &next) {
+                    (None, _) => return folder,
+                    (Some(child), Some(known)) if child != *known => return folder,
+                    (Some(child), _) => next = Some(child),
+                }
+            }
+            folder = next.expect("files is not empty");
+        }
+    }
+
+    fn file_rows(&self, file: usize, depth: usize, single_file: bool, collapse_results: Option<&str>, rows: &mut Vec<ResultRow>) {
+        let file_match = &self.result.files[file];
+        let key = RowKey::File(file_match.path.clone());
+        let collapsed = self.is_collapsed(&key, file_match.matches.len(), single_file, collapse_results);
+        rows.push(ResultRow { key, depth, kind: RowKind::File { file, collapsed } });
+        if collapsed {
+            return;
+        }
+        for (index, found) in file_match.matches.iter().enumerate() {
+            let range = &found.range;
+            let key = RowKey::Match(file_match.path.clone(), [range.start_line, range.start_column, range.end_line, range.end_column]);
+            rows.push(ResultRow { key, depth: depth + 1, kind: RowKind::Match { file, index } });
+        }
+    }
+
+    fn count(&self, files: &[usize]) -> usize {
+        files.iter().map(|&file| self.result.files[file].matches.len()).sum()
+    }
+
+    /// `shouldCollapseAccordingToConfig` unless the row was toggled; a single file opens with fewer than 50
+    /// matches (`expandIfSingularResult`). Without `search.collapseResults` every row is expanded.
+    fn is_collapsed(&self, key: &RowKey, count: usize, single_file: bool, collapse_results: Option<&str>) -> bool {
+        let Some(collapse_results) = collapse_results else { return false };
+        if let Some(collapsed) = self.collapsed.get(key) {
+            return *collapsed;
+        }
+        if single_file && collapse_results != "alwaysCollapse" {
+            return matches!(key, RowKey::File(_)) && count >= 50;
+        }
+        collapse_results == "alwaysCollapse" || (count > 10 && collapse_results != "alwaysExpand")
+    }
+
+    /// `SearchContext.ViewHasSomeCollapsibleKey`: some folder or file row of the results is expanded.
+    pub fn has_expanded_rows(&self, folders: &[PathBuf], collapse_results: Option<&str>) -> bool {
+        let rows = self.rows(folders, collapse_results);
+        rows.iter().any(|row| matches!(row.kind, RowKind::Folder { collapsed: false, .. } | RowKind::File { collapsed: false, .. }))
+    }
+
+    /// The file and match a row opens: a match row its match, a file row its last match, a folder row none.
+    pub fn row_match(&self, key: &RowKey) -> Option<(PathBuf, Match)> {
+        match key {
+            RowKey::Match(path, range) => {
+                let file = self.result.files.iter().find(|file| file.path == *path)?;
+                let found = file.matches.iter().find(|found| {
+                    let found = &found.range;
+                    [found.start_line, found.start_column, found.end_line, found.end_column] == *range
+                })?;
+                Some((path.clone(), found.clone()))
+            }
+            RowKey::File(path) => {
+                let file = self.result.files.iter().find(|file| file.path == *path)?;
+                Some((path.clone(), file.matches.last()?.clone()))
+            }
+            RowKey::Folder(_) => None,
+        }
+    }
+
+    /// The file indexes and match indexes a row stands for.
+    pub fn row_targets(&self, key: &RowKey) -> Vec<(usize, Option<usize>)> {
+        let files = &self.result.files;
+        match key {
+            RowKey::Match(path, range) => {
+                let Some(file) = files.iter().position(|file| file.path == *path) else { return Vec::new() };
+                let index = files[file].matches.iter().position(|found| {
+                    let found = &found.range;
+                    [found.start_line, found.start_column, found.end_line, found.end_column] == *range
+                });
+                index.map(|index| vec![(file, Some(index))]).unwrap_or_default()
+            }
+            RowKey::File(path) => files.iter().position(|file| file.path == *path).map(|file| vec![(file, None)]).unwrap_or_default(),
+            RowKey::Folder(folder) => (0..files.len())
+                .filter(|&file| files[file].path.starts_with(folder))
+                .map(|file| (file, None))
+                .collect(),
+        }
+    }
+
+    /// `searchView.open`: what the row opens, and whether the replace preview takes its place.
+    pub fn activation(&self, key: &RowKey, preserve_focus: bool, pinned: bool) -> Option<OpenTarget> {
+        let (path, found) = self.row_match(key)?;
+        let range = found.range;
+        Some(OpenTarget {
+            path,
+            range: [range.start_line, range.start_column, range.end_line, range.end_column],
+            replace_preview: self.replace_active && !self.value(SearchField::Replace).is_empty(),
+            preserve_focus,
+            pinned,
+        })
+    }
+
+    /// A focused, selected or hovered row shows its actions in place of its count badge.
+    pub fn show_row_actions(&self, key: &RowKey) -> bool {
+        self.focused.as_ref() == Some(key) || self.selected.contains(key) || self.hovered.as_ref() == Some(key)
+    }
+
+    /// The count badge's number, or `None` for a match row or a row that shows its actions instead.
+    pub fn badge_count(&self, row: &ResultRow) -> Option<usize> {
+        if self.show_row_actions(&row.key) {
+            return None;
+        }
+        match &row.kind {
+            RowKind::Folder { files, .. } => Some(files.iter().map(|&file| self.result.files.get(file).map_or(0, |file| file.matches.len())).sum()),
+            RowKind::File { file, .. } => Some(self.result.files.get(*file)?.matches.len()),
+            RowKind::Match { .. } => None,
+        }
+    }
+
+    /// The inline actions every result row offers, in order.
+    pub fn row_actions(&self) -> Vec<RowAction> {
+        let mut actions = Vec::new();
+        if self.replace_active {
+            actions.push(RowAction::Replace);
+        }
+        actions.push(RowAction::Dismiss);
+        actions
+    }
+
+    /// `searchFileDescription`: the folder a file row shows in list view, relative to its workspace folder.
+    pub fn file_description(&self, file: &FileMatch, folders: &[PathBuf], home: Option<&str>) -> Option<String> {
+        let parent = file.path.parent()?;
+        match folders.get(file.folder) {
+            Some(folder) => {
+                let relative = parent.strip_prefix(folder).ok()?.to_string_lossy().into_owned();
+                match folders.len() > 1 {
+                    true => Some(format!(
+                        "{}{}",
+                        folder.file_name()?.to_string_lossy(),
+                        if relative.is_empty() { String::new() } else { format!(" \u{2022} {relative}") }
+                    )),
+                    false => Some(relative).filter(|relative| !relative.is_empty()),
+                }
+            }
+            None => Some(tildify(parent, home)),
+        }
+    }
+
+    /// The match row's text: `Preview` cut by `search_model` plus the replacement preview when replace is active.
+    pub fn match_preview(&self, file: usize, index: usize) -> Option<MatchPreview> {
+        let found = self.result.files.get(file)?.matches.get(index)?;
+        let preview = found.preview();
+        let replacement = match self.replace_active && !self.value(SearchField::Replace).is_empty() {
+            true => self.replace_pattern().map(|pattern| self.replacement_for_match(found, &pattern)),
+            false => None,
+        };
+        Some(MatchPreview {
+            before: preview.before,
+            inside: preview.inside,
+            after: keep_before_ellipsis(&preview.after),
+            line_number: found.range.start_line + 1,
+            replacement,
+        })
+    }
+}
+
+/// The folder below `folder` that `path` is in, `None` for a file of `folder` itself.
+fn child_folder(folder: &Path, path: &Path) -> Option<PathBuf> {
+    let mut components = path.strip_prefix(folder).ok()?.components();
+    let first = components.next()?;
+    components.next()?;
+    Some(folder.join(first))
+}
+
+/// The home folder as `~` (`labelService.tildify`); upstream reads `HOME`, the model takes it as a parameter.
+pub fn tildify(path: &Path, home: Option<&str>) -> String {
+    let text = path.to_string_lossy().into_owned();
+    match home {
+        Some(home) if !home.is_empty() && text.starts_with(home) => format!("~{}", &text[home.len()..]),
+        _ => text,
+    }
+}
+
+/// gpui drops whitespace and ASCII punctuation before a truncation "…", CSS `text-overflow` keeps them
+/// ("the …"); a zero-width space after each one ends that trim.
+pub fn keep_before_ellipsis(text: &str) -> String {
+    let mut kept = String::with_capacity(text.len());
+    for c in text.chars() {
+        kept.push(c);
+        if c.is_whitespace() || c.is_ascii_punctuation() {
+            kept.push('\u{200B}');
+        }
+    }
+    kept
+}
+
+/// searchActionsCopy.ts `matchToString`: `line,column: text` with the full match text.
+pub fn match_copy_text(found: &Match, indent: usize) -> String {
+    let prefix = format!("{},{}", found.range.start_line + 1, found.range.start_column + 1);
+    format!("{}{prefix}: {}", " ".repeat(indent), found.full_match_text(true))
+}
+
+/// searchActionsCopy.ts `extractSearchFilePattern`: `*.` and everything after the name's first dot.
+pub fn extract_search_file_pattern(file_name: &str) -> String {
+    match file_name.split_once('.') {
+        Some((_, extension)) => format!("*.{extension}"),
+        None => file_name.to_string(),
+    }
+}
+
+/// searchActionsFind.ts `mergeSearchPatternIfNotExists`.
+pub fn merge_search_pattern_if_not_exists(current: &str, pattern: &str) -> String {
+    if current.trim().is_empty() {
+        return pattern.to_string();
+    }
+    if current.split(',').map(|existing| existing.trim()).any(|existing| existing == pattern) {
+        return current.to_string();
+    }
+    format!("{current}, {pattern}")
+}
+
+/// searchActionsFind.ts `searchFolderIndex`: the workspace folder that contains `path`, else one past the end.
+pub fn search_folder_index(folders: &[PathBuf], path: &Path) -> usize {
+    folders.iter().position(|folder| path.starts_with(folder)).unwrap_or(folders.len())
+}
+
+impl SearchView {
+    /// searchActionsCopy.ts `fileMatchToString`: the tildified path and its matches, indented by two.
+    pub fn file_copy_text(&self, file: usize, home: Option<&str>) -> String {
+        let file_match = &self.result.files[file];
+        let rows: Vec<String> = file_match.matches.iter().map(|found| match_copy_text(found, 2)).collect();
+        format!("{}\n{}", tildify(&file_match.path, home), rows.join("\n"))
+    }
+
+    /// searchActionsCopy.ts `matchToString`/`fileMatchToString` for a row; folders join their files with a blank line.
+    pub fn row_copy_text(&self, key: &RowKey, home: Option<&str>) -> String {
+        match key {
+            RowKey::Match(..) => self.row_match(key).map(|(_, found)| match_copy_text(&found, 0)).unwrap_or_default(),
+            _ => self.row_targets(key).iter().map(|&(file, _)| self.file_copy_text(file, home)).collect::<Vec<_>>().join("\n\n"),
+        }
+    }
+}
+
+impl SearchView {
+    /// A click with the multi-select modifier toggles the row in the selection; with Shift selects the range
+    /// from the anchor, added to the selection with the modifier. Returns whether it handled the click.
+    pub fn selection_click(
+        &mut self,
+        key: &RowKey,
+        modifiers: Modifiers,
+        alt_multi_select: bool,
+        on_macos: bool,
+        folders: &[PathBuf],
+        collapse_results: Option<&str>,
+    ) -> bool {
+        let multi = if alt_multi_select { modifiers.alt } else if on_macos { modifiers.platform } else { modifiers.control };
+        if !multi && !modifiers.shift {
+            return false;
+        }
+        let rows = self.rows(folders, collapse_results);
+        let clicked = rows.iter().position(|row| row.key == *key);
+        let anchor = self.anchor.as_ref().and_then(|anchor| rows.iter().position(|row| row.key == *anchor));
+        match (modifiers.shift, anchor, clicked) {
+            (true, Some(anchor), Some(clicked)) => {
+                let range: Vec<RowKey> = rows[anchor.min(clicked)..=anchor.max(clicked)].iter().map(|row| row.key.clone()).collect();
+                if multi {
+                    let mut selection = self.selected.clone();
+                    selection.retain(|selected| !range.contains(selected));
+                    selection.extend(range);
+                    self.selected = selection;
+                } else {
+                    self.selected = range;
+                }
+            }
+            _ => {
+                match self.selected.iter().position(|selected| selected == key) {
+                    Some(position) => {
+                        self.selected.remove(position);
+                    }
+                    None => self.selected.push(key.clone()),
+                }
+                self.anchor = Some(key.clone());
+            }
+        }
+        self.focused = Some(key.clone());
+        true
+    }
+
+    /// A click on a result row: a match opens in a preview editor keeping the focus (`onPointer`), or pinned
+    /// and focused on a double click; a file or folder row expands or collapses.
+    pub fn row_clicked(
+        &mut self,
+        key: &RowKey,
+        click_count: usize,
+        modifiers: Modifiers,
+        alt_multi_select: bool,
+        on_macos: bool,
+        folders: &[PathBuf],
+        collapse_results: Option<&str>,
+    ) -> ClickOutcome {
+        if self.selection_click(key, modifiers, alt_multi_select, on_macos, folders, collapse_results) {
+            return ClickOutcome::SelectionChanged;
+        }
+        self.focus_and_select(Some(key.clone()));
+        match key {
+            RowKey::Match(..) if click_count == 1 => match self.activation(key, true, false) {
+                Some(target) => ClickOutcome::Open(target),
+                None => ClickOutcome::SelectionChanged,
+            },
+            RowKey::Match(..) => match self.activation(key, false, true) {
+                Some(target) => ClickOutcome::Open(target),
+                None => ClickOutcome::SelectionChanged,
+            },
+            _ if click_count == 1 => match self.toggle_row(key, folders, collapse_results) {
+                Some(collapsed) => ClickOutcome::Toggled { key: key.clone(), collapsed },
+                None => ClickOutcome::SelectionChanged,
+            },
+            _ => ClickOutcome::SelectionChanged,
+        }
+    }
+
+    /// `toggle_search_row`: a folder or file row's stored collapse state flips.
+    pub fn toggle_row(&mut self, key: &RowKey, folders: &[PathBuf], collapse_results: Option<&str>) -> Option<bool> {
+        let rows = self.rows(folders, collapse_results);
+        let collapsed = rows.iter().find(|row| row.key == *key).and_then(|row| match &row.kind {
+            RowKind::Folder { collapsed, .. } | RowKind::File { collapsed, .. } => Some(*collapsed),
+            RowKind::Match { .. } => None,
+        });
+        let collapsed = collapsed?;
+        let next = !collapsed;
+        self.collapsed.insert(key.clone(), next);
+        Some(next)
+    }
+
+    /// `list.focusDown` and the others: the focus moves by `step` rows without wrapping; a focused match opens
+    /// in a preview editor, keeping the focus (`selectionNavigation`).
+    pub fn move_focus(&mut self, step: isize, folders: &[PathBuf], collapse_results: Option<&str>) -> Option<FocusMove> {
+        let rows = self.rows(folders, collapse_results);
+        if rows.is_empty() {
+            return None;
+        }
+        let current = rows.iter().position(|row| Some(&row.key) == self.focused.as_ref());
+        let last = rows.len() as isize - 1;
+        let next = match (current, step) {
+            (_, isize::MIN) => 0,
+            (_, isize::MAX) => last,
+            (None, _) => 0,
+            (Some(index), step) => (index as isize + step).clamp(0, last),
+        } as usize;
+        let key = rows[next].key.clone();
+        self.focus_and_select(Some(key.clone()));
+        let open = match key {
+            RowKey::Match(..) => self.activation(&key, true, false),
+            _ => None,
+        };
+        Some(FocusMove { key, visible_index: Some(next), open })
+    }
+
+    /// `list.expand` and `list.collapse`: expand a collapsed row, collapse an expanded one, else focus its first
+    /// child or its parent.
+    pub fn expand_focus(&mut self, expand: bool, folders: &[PathBuf], collapse_results: Option<&str>) -> ExpandOutcome {
+        let rows = self.rows(folders, collapse_results);
+        let Some(index) = rows.iter().position(|row| Some(&row.key) == self.focused.as_ref()) else { return ExpandOutcome::None };
+        let row = &rows[index];
+        let collapsed = match &row.kind {
+            RowKind::Folder { collapsed, .. } | RowKind::File { collapsed, .. } => Some(*collapsed),
+            RowKind::Match { .. } => None,
+        };
+        match (expand, collapsed) {
+            (true, Some(true)) | (false, Some(false)) => {
+                let next = !expand;
+                self.collapsed.insert(row.key.clone(), next);
+                ExpandOutcome::Toggled { key: row.key.clone(), collapsed: next }
+            }
+            (true, Some(false)) => match self.move_focus(1, folders, collapse_results) {
+                Some(movement) => ExpandOutcome::Focused(movement),
+                None => ExpandOutcome::None,
+            },
+            (false, _) => match rows[..index].iter().rev().find(|parent| parent.depth < row.depth) {
+                Some(parent) => {
+                    let key = parent.key.clone();
+                    self.focus_and_select(Some(key.clone()));
+                    let visible_index = rows.iter().position(|known| known.key == key);
+                    ExpandOutcome::Focused(FocusMove { key, visible_index, open: None })
+                }
+                None => ExpandOutcome::None,
+            },
+            (true, None) => ExpandOutcome::None,
+        }
+    }
+
+    /// `selectNextMatch` and `selectPreviousMatch`: the next match in tree order, around the end, with its
+    /// ancestors expanded.
+    pub fn select_match(&mut self, forward: bool, folders: &[PathBuf], collapse_results: Option<&str>) -> Option<FocusMove> {
+        let rows = self.rows(folders, None);
+        let matches: Vec<usize> = (0..rows.len()).filter(|&index| matches!(rows[index].key, RowKey::Match(..))).collect();
+        if matches.is_empty() {
+            return None;
+        }
+        let current = rows.iter().position(|row| Some(&row.key) == self.focused.as_ref());
+        let next = match (current, forward) {
+            (None, true) => matches[0],
+            (None, false) => matches[matches.len() - 1],
+            (Some(index), true) => matches.iter().copied().find(|&row| row > index).unwrap_or(matches[0]),
+            (Some(index), false) => matches.iter().rev().copied().find(|&row| row < index).unwrap_or(matches[matches.len() - 1]),
+        };
+        let key = rows[next].key.clone();
+        let match_path = match &key {
+            RowKey::Match(path, _) => Some(path.clone()),
+            _ => None,
+        };
+        if let Some(match_path) = &match_path {
+            for ancestor in rows[..next].iter().filter(|row| !matches!(row.kind, RowKind::Match { .. })) {
+                let path = match &ancestor.key {
+                    RowKey::File(path) | RowKey::Folder(path) => Some(path),
+                    _ => None,
+                };
+                if let Some(path) = path && match_path.starts_with(path) {
+                    self.collapsed.insert(ancestor.key.clone(), false);
+                }
+            }
+        }
+        self.focus_and_select(Some(key.clone()));
+        let visible = self.rows(folders, collapse_results);
+        let visible_index = visible.iter().position(|row| row.key == key);
+        let open = self.activation(&key, true, false);
+        Some(FocusMove { key, visible_index, open })
+    }
+
+    /// `list.collapseAll` / `list.expandAll`: every folder and file row gets the stored state.
+    pub fn set_all_collapsed(&mut self, collapsed: bool, folders: &[PathBuf]) {
+        for row in self.rows(folders, None) {
+            if !matches!(row.kind, RowKind::Match { .. }) {
+                self.collapsed.insert(row.key, collapsed);
+            }
+        }
+    }
+
+    /// `collapseDeepestExpandedLevel`: collapses the expanded rows at the deepest level that has any; returns
+    /// how many rows it collapsed.
+    pub fn collapse_deepest_expanded_level(&mut self, folders: &[PathBuf], collapse_results: Option<&str>) -> usize {
+        let rows = self.rows(folders, collapse_results);
+        let expanded: Vec<&ResultRow> = rows
+            .iter()
+            .filter(|row| matches!(row.kind, RowKind::Folder { collapsed: false, .. } | RowKind::File { collapsed: false, .. }))
+            .collect();
+        let Some(deepest) = expanded.iter().map(|row| row.depth).max() else { return 0 };
+        let deepest_rows: Vec<RowKey> = expanded.iter().filter(|row| row.depth == deepest).map(|row| row.key.clone()).collect();
+        for key in &deepest_rows {
+            self.collapsed.insert(key.clone(), true);
+        }
+        deepest_rows.len()
+    }
+
+    /// `list.selectAll` on a tree: the shown rows under the parent of the focused row (or of the selection's
+    /// first), with the parent itself when they were all selected already.
+    pub fn select_all_rows(&mut self, folders: &[PathBuf], collapse_results: Option<&str>) {
+        let rows = self.rows(folders, collapse_results);
+        let position = |key: &RowKey| rows.iter().position(|row| row.key == *key);
+        let start = match &self.focused {
+            Some(focused) if !self.selected.contains(focused) => position(focused),
+            _ => self.selected.first().and_then(|key| position(key)),
+        };
+        let depths: Vec<usize> = rows.iter().map(|row| row.depth).collect();
+        let scope = start.and_then(|start| list_tree::parent(&depths, start));
+        let (first, depth) = match scope {
+            Some(scope) => (scope + 1, rows[scope].depth),
+            None => (0, 0),
+        };
+        let mut selection: Vec<RowKey> = rows[first..].iter().take_while(|row| row.depth > depth).map(|row| row.key.clone()).collect();
+        if let Some(scope) = scope.filter(|_| self.selected.len() == selection.len()) {
+            selection.insert(0, rows[scope].key.clone());
+        }
+        self.selected = selection;
+    }
+
+    /// `list.toggleSelection`: toggles the focused row in the multi-selection.
+    pub fn toggle_selection(&mut self, folders: &[PathBuf], collapse_results: Option<&str>) -> Option<RowKey> {
+        let rows = self.rows(folders, collapse_results);
+        let key = self.focused.as_ref()?;
+        if !rows.iter().any(|row| row.key == *key) {
+            return None;
+        }
+        let key = key.clone();
+        match self.selected.iter().position(|selected| *selected == key) {
+            Some(position) => {
+                self.selected.remove(position);
+            }
+            None => self.selected.push(key.clone()),
+        }
+        Some(key)
+    }
+
+    /// `list.selectAndPreserveFocus`: a folder or file row toggles and the focus becomes the selection; a match
+    /// opens keeping the focus.
+    pub fn select_and_preserve_focus(&mut self, folders: &[PathBuf], collapse_results: Option<&str>) -> Option<OpenTarget> {
+        let rows = self.rows(folders, collapse_results);
+        let index = rows.iter().position(|row| Some(&row.key) == self.focused.as_ref())?;
+        let key = rows[index].key.clone();
+        match &rows[index].kind {
+            RowKind::Folder { collapsed, .. } | RowKind::File { collapsed, .. } => {
+                let next = !*collapsed;
+                self.collapsed.insert(key.clone(), next);
+            }
+            RowKind::Match { .. } => {}
+        }
+        self.selected = vec![key.clone()];
+        self.anchor = Some(key.clone());
+        match key {
+            RowKey::Match(..) => self.activation(&key, true, false),
+            _ => None,
+        }
+    }
+
+    /// `list.expandSelectionDown`/`Up`: Shift+arrow grows the selection with `list_tree::expand_multi_selection`.
+    pub fn extend_selection_focus(&mut self, down: bool, folders: &[PathBuf], collapse_results: Option<&str>) -> Option<usize> {
+        let rows = self.rows(folders, collapse_results);
+        if rows.is_empty() {
+            return None;
+        }
+        let focus = rows.iter().position(|row| Some(&row.key) == self.focused.as_ref());
+        let last = rows.len() - 1;
+        let next = match (focus, down) {
+            (None, true) => 0,
+            (None, false) => last,
+            (Some(index), true) => (index + 1).min(last),
+            (Some(index), false) => index.saturating_sub(1),
+        };
+        if focus == Some(next) {
+            return None;
+        }
+        let previous = focus.map(|index| rows[index].key.clone());
+        let key = rows[next].key.clone();
+        list_tree::expand_multi_selection(&mut self.selected, previous.as_ref(), &key);
+        self.focused = Some(key);
+        Some(next)
+    }
+
+    /// `list.focusParent`.
+    pub fn focus_parent(&mut self, folders: &[PathBuf], collapse_results: Option<&str>) -> Option<FocusMove> {
+        let rows = self.rows(folders, collapse_results);
+        let focus = rows.iter().position(|row| Some(&row.key) == self.focused.as_ref())?;
+        let depths: Vec<usize> = rows.iter().map(|row| row.depth).collect();
+        let parent = list_tree::parent(&depths, focus)?;
+        let delta = parent as isize - focus as isize;
+        self.move_focus(delta, folders, collapse_results)
+    }
+
+    /// `list.collapseAllToFocus`: the focused row and every folder and file under it.
+    pub fn collapse_all_to_focus(&mut self, folders: &[PathBuf], collapse_results: Option<&str>) -> bool {
+        let rows = self.rows(folders, collapse_results);
+        let Some(index) = rows.iter().position(|row| Some(&row.key) == self.focused.as_ref()) else { return false };
+        let depth = rows[index].depth;
+        let key = rows[index].key.clone();
+        let keys: Vec<RowKey> = rows[index..]
+            .iter()
+            .take_while(|row| row.key == key || row.depth > depth)
+            .filter(|row| !matches!(row.kind, RowKind::Match { .. }))
+            .map(|row| row.key.clone())
+            .collect();
+        for key in &keys {
+            self.collapsed.insert(key.clone(), true);
+        }
+        self.selected = vec![key.clone()];
+        self.anchor = Some(key);
+        !keys.is_empty()
+    }
+
+    /// `search_title_actions`: the Search view's title bar buttons, in their menu order.
+    pub fn title_actions(&self, has_expanded: bool) -> [TitleAction; 5] {
+        let has_pattern = !self.value(SearchField::Query).is_empty();
+        let has_results = !self.result.is_empty();
+        let refresh = match self.state {
+            SearchUiState::SlowSearch => TitleAction { icon: "search-stop", command: "search.action.cancel", enabled: true },
+            _ => TitleAction { icon: "refresh", command: "search.action.refreshSearchResults", enabled: has_pattern },
+        };
+        // ClearSearchResultsAction: enabled with results, a pattern or a message.
+        let can_clear = has_results || has_pattern || self.message.is_some() || !self.value(SearchField::Replace).is_empty();
+        let view_mode = match self.tree_view {
+            // searchIcons.ts: View as List shows `searchShowAsTree` (list-tree), View as Tree `searchShowAsList` (list-flat).
+            true => TitleAction { icon: "list-tree", command: "search.action.viewAsList", enabled: has_results },
+            false => TitleAction { icon: "list-flat", command: "search.action.viewAsTree", enabled: has_results },
+        };
+        let collapse = match has_expanded || !has_results {
+            true => TitleAction { icon: "collapse-all", command: "search.action.collapseSearchResults", enabled: has_results },
+            false => TitleAction { icon: "expand-all", command: "search.action.expandSearchResults", enabled: true },
+        };
+        [
+            refresh,
+            TitleAction { icon: "clear-all", command: "search.action.clearSearchResults", enabled: can_clear },
+            TitleAction { icon: "new-file", command: "search.action.openNewEditorFromView", enabled: true },
+            view_mode,
+            collapse,
+        ]
+    }
+
+    /// `updateSearchResultCount`: the counts line, the disabled-excludes and open-editors notes, and the links.
+    pub fn update_result_count_message(&mut self) {
+        let files = self.result.file_count();
+        let mut parts = vec![MessagePart::Text(result_count_message(self.result.count(), files))];
+        if files > 0 {
+            if !self.use_excludes_and_ignore_files {
+                parts.extend([
+                    MessagePart::Text(format!(
+                        " - {} (",
+                        crate::nls::localize_key(Some("vs/workbench/contrib/search/browser/searchView#useIgnoresAndExcludesDisabled"), "exclude settings and ignore files are disabled")
+                    )),
+                    MessagePart::Link(MessageLink::EnableExcludes),
+                    MessagePart::Text(")".into()),
+                ]);
+            }
+            if self.only_open_editors {
+                parts.extend([
+                    MessagePart::Text(format!(
+                        " - {} (",
+                        crate::nls::localize_key(Some("vs/workbench/contrib/search/browser/searchView#onlyOpenEditors"), "searching only in open files")
+                    )),
+                    MessagePart::Link(MessageLink::DisableOpenEditors),
+                    MessagePart::Text(")".into()),
+                ]);
+            }
+            parts.extend([MessagePart::Text(" - ".into()), MessagePart::Link(MessageLink::OpenInEditor)]);
+        }
+        self.message = Some(parts);
+    }
+
+    /// The state part of `run_search`: a new search starts; `initial` holds the open editors' matches.
+    pub fn begin_search(&mut self, pattern: Option<PatternInfo>, initial: SearchResult) {
+        self.validation = None;
+        self.state = SearchUiState::Searching;
+        self.focus_and_select(None);
+        self.collapsed.clear();
+        self.warnings.clear();
+        self.result = initial;
+        self.pattern = pattern;
+        self.update_result_count_message();
+    }
+
+    /// The timer that puts the state in `SlowSearch` (`SLOW_SEARCH`).
+    pub fn search_slow(&mut self) {
+        self.state = SearchUiState::SlowSearch;
+    }
+
+    /// `onSearchComplete`'s success path: the empty message, the count message, the limit warning and warnings.
+    pub fn finish_search(&mut self, completed: bool, limit_hit: bool, messages: &[String], include: &str, exclude: &str, has_folder: bool) {
+        self.state = SearchUiState::Idle;
+        if self.result.is_empty() {
+            let (message, link) = no_results_message(completed, self.only_open_editors, include, exclude);
+            self.message = Some(vec![MessagePart::Text(message), MessagePart::Link(link)]);
+            if !has_folder {
+                self.message = Some(vec![
+                    MessagePart::Text(
+                        crate::nls::localize_key(
+                            Some("vs/workbench/contrib/search/browser/searchView#searchWithoutFolder"),
+                            "You have not opened or specified a folder. Only open files are currently searched - ",
+                        )
+                        .into_owned(),
+                    ),
+                    MessagePart::Link(MessageLink::OpenFolder),
+                ]);
+            }
+        } else {
+            self.update_result_count_message();
+        }
+        if completed && limit_hit {
+            self.warnings.push(
+                crate::nls::localize_key(
+                    Some("vs/workbench/contrib/search/browser/searchView#searchMaxResultsWarning"),
+                    "The result set only contains a subset of all matches. Be more specific in your search to narrow down the results.",
+                )
+                .into_owned(),
+            );
+        }
+        if completed {
+            self.warnings.extend(messages.iter().cloned());
+        }
+    }
+
+    /// `onQueryValidationError`: the search input shows the error, the results go.
+    pub fn search_failed(&mut self, error: String) {
+        self.state = SearchUiState::Idle;
+        self.validation = Some(error);
+        self.result = SearchResult::default();
+    }
+
+    /// `clearSearchResults`: with `clear_input` the inputs empty too, include/exclude once the others are.
+    pub fn clear_search_results(&mut self, clear_input: bool) {
+        self.result = SearchResult::default();
+        self.focus_and_select(None);
+        self.message = None;
+        self.warnings.clear();
+        self.validation = None;
+        if clear_input {
+            if self.value(SearchField::Query).is_empty() && self.value(SearchField::Replace).is_empty() {
+                self.input_mut(SearchField::Include).value.set_value(String::new());
+                self.input_mut(SearchField::Exclude).value.set_value(String::new());
+            }
+            self.input_mut(SearchField::Query).value.set_value(String::new());
+            self.input_mut(SearchField::Replace).value.set_value(String::new());
+        }
+        self.state = SearchUiState::Idle;
+    }
+
+    /// `replaceAll`: the confirmation prompt, `None` while replace is hidden or there are no results.
+    pub fn replace_all_confirmation(&self) -> Option<String> {
+        if !self.replace_active || self.result.is_empty() {
+            return None;
+        }
+        Some(replace_all_confirmation_message(self.result.count(), self.result.file_count(), self.value(SearchField::Replace)))
+    }
+
+    /// `replaceAll` after its confirmation: the results go and the message tells what was replaced.
+    pub fn finish_replace_all(&mut self, occurrences: usize, files: usize, replace_value: &str) {
+        self.result = SearchResult::default();
+        self.focus_and_select(None);
+        self.message = Some(vec![MessagePart::Text(after_replace_all_message(occurrences, files, replace_value))]);
+    }
+}
+
+/// The rows one page of the results shows (`search_page_size`), at least one.
+pub fn page_size(viewport_height: f32) -> isize {
+    (viewport_height / SEARCH_ROW_HEIGHT).floor().max(1.) as isize
+}
+
+/// replace.ts `ReplacePattern` built from a search pattern (`IPatternInfo`), as `search_model.rs` holds it.
+pub struct ReplacePattern {
+    /// The replace string, `\n` `\t` `\\` and `$0` resolved when the search is a regex.
+    pub pattern: String,
+    has_parameters: bool,
+    search: String,
+    match_case: bool,
+}
+
+/// One match of the search in a text, in chars: its start and its groups, group 0 first, an unmatched one "".
+struct TextMatch {
+    start: usize,
+    groups: Vec<String>,
+}
+
+impl ReplacePattern {
+    /// `ReplacePattern::new`: whole words add `\b` next to a word character at either end; the replacement is
+    /// parsed only for a regex search.
+    pub fn new(replace: &str, info: &PatternInfo) -> ReplacePattern {
+        let mut search = match info.is_reg_exp {
+            true => info.pattern.clone(),
+            false => editor_search::escape_regexp_characters(&info.pattern),
+        };
+        if info.is_word_match {
+            if search.chars().next().is_some_and(is_word_char) {
+                search.insert_str(0, "\\b");
+            }
+            if search.chars().last().is_some_and(is_word_char) {
+                search.push_str("\\b");
+            }
+        }
+        let (pattern, has_parameters) = match info.is_reg_exp {
+            true => parse_replace_string(replace),
+            false => (replace.to_string(), false),
+        };
+        ReplacePattern { pattern, has_parameters, search, match_case: info.is_case_sensitive }
+    }
+
+    /// Whether the replacement reads capture groups or `$` parameters.
+    pub fn has_parameters(&self) -> bool {
+        self.has_parameters
+    }
+
+    /// `getReplaceString`: the replacement for the first match in `text`, `None` without one.
+    pub fn replace_string(&self, text: &str, preserve_case: bool) -> Option<String> {
+        let found = self.first_match(text)?;
+        let replace_string = self.build_replace_string(&found.groups, preserve_case);
+        if !self.has_parameters {
+            return Some(replace_string);
+        }
+        let replaced = replace_with_case_operations(text, &found, &replace_string);
+        let matched = &found.groups[0];
+        if matched == text {
+            return Some(replaced);
+        }
+        // The replacement is what took the match's place in the text.
+        let text_len = text.chars().count();
+        let replaced_len = replaced.chars().count();
+        let len = (matched.chars().count() + replaced_len).saturating_sub(text_len);
+        Some(replaced.chars().skip(found.start).take(len).collect())
+    }
+
+    /// `buildReplaceString`.
+    fn build_replace_string(&self, groups: &[String], preserve_case: bool) -> String {
+        match preserve_case {
+            true => replace_with_case_preserved(Some(groups), &self.pattern),
+            false => self.pattern.clone(),
+        }
+    }
+
+    fn first_match(&self, text: &str) -> Option<TextMatch> {
+        let lines: Vec<String> = text.split('\n').map(|line| line.to_string()).collect();
+        let params = SearchParams { search_string: &self.search, is_regex: true, match_case: self.match_case, word_separators: None };
+        let found = editor_search::find_next_match(&lines, &params, Position::new(0, 0), true).ok()??;
+        // `find_next_match` wraps around; the first match of the text is at or after the start anyway.
+        let start = char_offset(&lines, found.range.start);
+        let groups = found.matches?;
+        Some(TextMatch { start, groups })
+    }
+}
+
+fn char_offset(lines: &[String], position: Position) -> usize {
+    lines[..position.line].iter().map(|line| line.chars().count() + 1).sum::<usize>() + position.column
+}
+
+fn is_word_char(char: char) -> bool {
+    char.is_ascii_alphanumeric() || char == '_'
+}
+
+/// replace.ts `parseReplaceString`: `\\` `\n` `\t` resolved, `$0` as `$&`; whether the string has `$`
+/// parameters. The char after any `\` or `$` is skipped, as upstream's index arithmetic does.
+fn parse_replace_string(replace: &str) -> (String, bool) {
+    let chars: Vec<char> = replace.chars().collect();
+    let len = chars.len();
+    let digit = |index: usize, from: char| (from..='9').contains(&chars[index]);
+    let mut result = String::new();
+    let mut has_parameters = false;
+    let mut substr_from = 0;
+    let mut i = 0;
+    while i < len {
+        let char = chars[i];
+        if char == '\\' {
+            i += 1;
+            if i >= len {
+                break;
+            }
+            let replace_with = match chars[i] {
+                '\\' => Some('\\'),
+                'n' => Some('\n'),
+                't' => Some('\t'),
+                _ => None,
+            };
+            if let Some(replace_with) = replace_with {
+                result.extend(&chars[substr_from..i - 1]);
+                result.push(replace_with);
+                substr_from = i + 1;
+            }
+        }
+        if char == '$' {
+            i += 1;
+            if i >= len {
+                break;
+            }
+            match chars[i] {
+                '0' => {
+                    result.extend(&chars[substr_from..i - 1]);
+                    result.push_str("$&");
+                    substr_from = i + 1;
+                    has_parameters = true;
+                }
+                '`' | '\'' => has_parameters = true,
+                // `$n` and `$nn` are parameters, `$nnn` is not.
+                '1'..='9' => {
+                    if i == len - 1 || !digit(i + 1, '0') {
+                        has_parameters = true;
+                    } else if i + 1 == len - 1 || !digit(i + 2, '0') {
+                        has_parameters = true;
+                        i += 1;
+                    } else {
+                        i += 2;
+                    }
+                }
+                _ => {}
+            }
+        }
+        i += 1;
+    }
+    if substr_from == 0 {
+        return (replace.to_string(), has_parameters);
+    }
+    result.extend(&chars[substr_from..]);
+    (result, has_parameters)
+}
+
+/// `replaceWithCaseOperations`: `\u` `\U` `\l` `\L` before a `$n` change the case of that group, then the text's
+/// first match is replaced as `String.replace` does.
+fn replace_with_case_operations(text: &str, found: &TextMatch, replace_string: &str) -> String {
+    if !has_case_operation(replace_string) {
+        return js_replace(text, found, replace_string);
+    }
+    let chars: Vec<char> = replace_string.chars().collect();
+    let mut result = String::new();
+    let mut index = 0;
+    // `/([\s\S]*?)((?:\\[uUlL])+?|)(\$[0-9]+)([\s\S]*?)/g`: each `$n` with the case operations right before it.
+    while let Some((prefix_end, group_start, group_end)) = next_group_reference(&chars, index) {
+        let prefix: String = chars[index..prefix_end].iter().collect();
+        let case_ops: Vec<char> = chars[prefix_end..group_start].iter().filter(|char| **char != '\\').copied().collect();
+        let reference: String = chars[group_start..group_end].iter().collect();
+        index = group_end;
+        let group = reference[1..].parse::<usize>().ok().and_then(|number| found.groups.get(number)).filter(|group| !group.is_empty());
+        let Some(group) = group.filter(|_| !case_ops.is_empty()) else {
+            result.push_str(&prefix);
+            result.extend(&chars[prefix_end..group_start]);
+            result.push_str(&reference);
+            continue;
+        };
+        result.push_str(&prefix);
+        let group: Vec<char> = group.chars().collect();
+        let mut position = 0;
+        while position < case_ops.len() {
+            match case_ops[position] {
+                'U' => {
+                    result.extend(group.iter().skip(position).flat_map(|char| char.to_uppercase()));
+                    position = group.len();
+                }
+                'L' => {
+                    result.extend(group.iter().skip(position).flat_map(|char| char.to_lowercase()));
+                    position = group.len();
+                }
+                'u' => result.extend(group.get(position).into_iter().flat_map(|char| char.to_uppercase())),
+                _ => result.extend(group.get(position).into_iter().flat_map(|char| char.to_lowercase())),
+            }
+            position += 1;
+        }
+        if position < group.len() {
+            result.extend(&group[position..]);
+        }
+    }
+    result.extend(&chars[index..]);
+    js_replace(text, found, &result)
+}
+
+fn has_case_operation(value: &str) -> bool {
+    value.as_bytes().windows(2).any(|pair| pair[0] == b'\\' && matches!(pair[1], b'u' | b'U' | b'l' | b'L'))
+}
+
+/// The next `$n` at or after `from`: where the case operations right before it start, and the reference's span.
+fn next_group_reference(chars: &[char], from: usize) -> Option<(usize, usize, usize)> {
+    let dollar = (from..chars.len()).find(|&index| chars[index] == '$' && chars.get(index + 1).is_some_and(|char| char.is_ascii_digit()))?;
+    let mut end = dollar + 1;
+    while chars.get(end).is_some_and(|char| char.is_ascii_digit()) {
+        end += 1;
+    }
+    let mut ops_start = dollar;
+    while ops_start >= from + 2 && chars[ops_start - 2] == '\\' && matches!(chars[ops_start - 1], 'u' | 'U' | 'l' | 'L') {
+        ops_start -= 2;
+    }
+    Some((ops_start, dollar, end))
+}
+
+/// `text.replace(regex, replacement)` for the first match: `GetSubstitution` reads `$$`, `$&`, `` $` ``, `$'` and
+/// `$n`/`$nn` for the groups the regex has.
+fn js_replace(text: &str, found: &TextMatch, replacement: &str) -> String {
+    let text: Vec<char> = text.chars().collect();
+    let match_end = found.start + found.groups[0].chars().count();
+    let before: String = text[..found.start].iter().collect();
+    let after: String = text[match_end..].iter().collect();
+    let group_count = found.groups.len() - 1;
+    let chars: Vec<char> = replacement.chars().collect();
+    let mut result = before.clone();
+    let mut index = 0;
+    while index < chars.len() {
+        let char = chars[index];
+        index += 1;
+        if char != '$' || index == chars.len() {
+            result.push(char);
+            continue;
+        }
+        match chars[index] {
+            '$' => result.push('$'),
+            '&' => result.push_str(&found.groups[0]),
+            '`' => result.push_str(&before),
+            '\'' => result.push_str(&after),
+            digit if digit.is_ascii_digit() => {
+                let one = digit.to_digit(10).expect("digit") as usize;
+                let two = chars.get(index + 1).and_then(|next| next.to_digit(10)).map(|next| one * 10 + next as usize);
+                match two.filter(|two| (1..=group_count).contains(two)) {
+                    Some(two) => {
+                        result.push_str(&found.groups[two]);
+                        index += 1;
+                    }
+                    None if (1..=group_count).contains(&one) => result.push_str(&found.groups[one]),
+                    None => {
+                        result.push('$');
+                        continue;
+                    }
+                }
+            }
+            _ => {
+                result.push('$');
+                continue;
+            }
+        }
+        index += 1;
+    }
+    result.push_str(&after);
+    result
+}
+
+/// The char column at a UTF-16 column; one inside a surrogate pair lands after the pair.
+fn char_from_utf16(line: &str, utf16: usize) -> usize {
+    let mut units = 0;
+    for (index, char) in line.chars().enumerate() {
+        if units >= utf16 {
+            return index;
+        }
+        units += char.len_utf16();
+    }
+    line.chars().count()
+}
+
+impl SearchView {
+    /// `SearchModel.replacePattern`: the replace pattern the previews and the replace actions use.
+    pub fn replace_pattern(&self) -> Option<ReplacePattern> {
+        let pattern = self.pattern.as_ref()?;
+        Some(ReplacePattern::new(self.value(SearchField::Replace), pattern))
+    }
+
+    /// `MatchImpl.replaceString`: the replacement, retried without `\r` and then with the surrounding preview for
+    /// a lookahead; the raw replace pattern when nothing matches (a multiline match).
+    pub fn replacement_for_match(&self, found: &Match, pattern: &ReplacePattern) -> String {
+        let full = found.full_match_text(false);
+        let surrounding = found.full_match_text(true);
+        let full_lf = full.replace("\r\n", "\n");
+        let surrounding_lf = surrounding.replace("\r\n", "\n");
+        for text in [&full, &full_lf, &surrounding, &surrounding_lf] {
+            if let Some(replace_string) = pattern.replace_string(text, self.preserve_case) {
+                return replace_string;
+            }
+        }
+        pattern.pattern.clone()
+    }
+
+    /// `ReplaceService.updateReplacePreview`: the file with every match replaced, last match first; `lines` is
+    /// the file's current text. Returns the would-be saved text, or why the preview cannot be built.
+    pub fn replace_preview_text(&self, file_index: usize, lines: &[String]) -> Result<String, ReplacePreviewError> {
+        let pattern = self.replace_pattern().ok_or(ReplacePreviewError::NoPattern)?;
+        let file = self.result.files.get(file_index).ok_or(ReplacePreviewError::NoFile)?;
+        if file.matches.is_empty() {
+            return Err(ReplacePreviewError::NoMatches);
+        }
+        let mut output: Vec<String> = lines.to_vec();
+        for found in file.matches.iter().rev() {
+            let range = found.range;
+            if range.start_line > range.end_line || range.end_line >= output.len() || range.start_line >= output.len() {
+                return Err(ReplacePreviewError::InvalidRange);
+            }
+            let line_start = &output[range.start_line];
+            let line_end = &output[range.end_line];
+            let start_column = char_from_utf16(line_start, range.start_column);
+            let end_column = char_from_utf16(line_end, range.end_column);
+            if range.start_line == range.end_line && start_column > end_column {
+                return Err(ReplacePreviewError::InvalidRange);
+            }
+            let start_byte = line_start.char_indices().nth(start_column).map_or(line_start.len(), |(index, _)| index);
+            let end_byte = line_end.char_indices().nth(end_column).map_or(line_end.len(), |(index, _)| index);
+            let prefix = line_start[..start_byte].to_string();
+            let suffix = line_end[end_byte..].to_string();
+            let replaced = format!("{prefix}{}{suffix}", self.replacement_for_match(found, &pattern));
+            output.splice(range.start_line..=range.end_line, replaced.split('\n').map(|line| line.to_string()));
+        }
+        Ok(output.join("\n"))
+    }
+}

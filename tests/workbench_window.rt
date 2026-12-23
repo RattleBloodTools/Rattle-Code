@@ -209,7 +209,103 @@ fn workspace_search_filters_paths_and_opens_a_file() {
 
     handle_key_press(&mut state, 0xff0d, 0);
     assert_eq!(state.open_file.as_deref(), Some("src/workbench_window.rt"));
-    assert_eq!(state.editor_lines.len(), 3);
+    assert_eq!(state.editor_lines.len(), 4);
+    let _ = std::fs::remove_dir_all(root);
+}
+
+fn temp_workspace(label: &str) -> std::path::PathBuf {
+    let root = std::env::temp_dir().join(format!("rattle-workbench-{label}-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    std::fs::create_dir_all(root.join("src")).expect("workspace");
+    root
+}
+
+fn editor_shortcuts_edit_undo_save_and_reflect_state() {
+    let root = temp_workspace("editing");
+    std::fs::write(root.join("src/edit.rt"), "one\ntwo\n").expect("seed");
+    let mut state = WelcomeState::default_state();
+    state.open_folder(root.to_string_lossy().into_owned());
+    state.open_path("src/edit.rt");
+    assert!(state.session.is_some());
+    assert_eq!(state.session.as_ref().expect("session").cursor(), crate::editor_coords::Position::new(0, 0));
+    handle_key_press(&mut state, b'X' as u32, 0);
+    assert_eq!(state.editor_lines[0], "Xone");
+    assert!(state.status_text.contains("Modified"));
+    handle_key_press(&mut state, b'z' as u32, 0x0004);
+    assert_eq!(state.editor_lines[0], "one");
+    handle_key_press(&mut state, b'y' as u32, 0x0004);
+    assert_eq!(state.editor_lines[0], "Xone");
+    handle_key_press(&mut state, b's' as u32, 0x0004);
+    assert_eq!(std::fs::read_to_string(root.join("src/edit.rt")).expect("saved"), "Xone\ntwo\n");
+    assert!(!state.session.as_ref().expect("session").is_dirty());
+    handle_key_press(&mut state, 0xffc0, 0);
+    let _ = std::fs::remove_dir_all(root);
+}
+
+fn editor_click_places_the_caret_and_find_overlay_edits_the_query() {
+    let root = temp_workspace("find");
+    std::fs::write(root.join("src/find.rt"), "foo bar foo\n").expect("seed");
+    let mut state = WelcomeState::default_state();
+    state.open_folder(root.to_string_lossy().into_owned());
+    state.open_path("src/find.rt");
+    let area = editor_canvas_rect(&state);
+    let click_x = area.x + 84 + 2 * EDITOR_FONT_CELL_WIDTH;
+    let click_y = area.y + 8;
+    assert_eq!(hit_test(&state, click_x, click_y), Some(HitTarget::EditorCanvas));
+    assert!(!handle_click(&mut state, click_x, click_y));
+    assert_eq!(state.session.as_ref().expect("session").cursor(), crate::editor_coords::Position::new(0, 2));
+
+    handle_key_press(&mut state, b'f' as u32, 0x0004);
+    assert_eq!(state.find_field, Some(FindField::Query));
+    assert!(state.session.as_ref().expect("session").find.state.is_revealed);
+    handle_key_press(&mut state, b'a' as u32, 0x0004);
+    for character in "bar".chars() {
+        handle_key_press(&mut state, character as u32, 0);
+    }
+    assert_eq!(state.session.as_ref().expect("session").find.state.search_string, "bar");
+    handle_key_press(&mut state, 0xff0d, 0);
+    assert_eq!(state.session.as_ref().expect("session").selection().start(), crate::editor_coords::Position::new(0, 4));
+    handle_key_press(&mut state, 0xff1b, 0);
+    assert_eq!(state.find_field, None);
+    assert!(!state.session.as_ref().expect("session").find.state.is_revealed);
+    let _ = std::fs::remove_dir_all(root);
+}
+
+fn command_palette_filters_and_runs_commands() {
+    let mut state = WelcomeState::default_state();
+    assert!(command_definitions().len() >= 10);
+    handle_key_press(&mut state, 0xffbe, 0);
+    assert!(state.palette.is_some());
+    for character in "new".chars() {
+        handle_key_press(&mut state, character as u32, 0);
+    }
+    assert_eq!(state.palette.as_ref().expect("palette").quick.input_box.value, "new");
+    assert_eq!(state.palette.as_ref().expect("palette").focused_command(), Some("workbench.action.files.newUntitledFile"));
+    handle_key_press(&mut state, 0xff0d, 0);
+    assert!(state.palette.is_none());
+    assert!(state.session.as_ref().is_some_and(|session| session.is_untitled()));
+    assert_eq!(state.status_text, "Ln 1, Col 1  Untitled  Saved");
+}
+
+fn untitled_save_prompt_creates_a_file() {
+    let root = temp_workspace("save-as");
+    let target = root.join("new-file.rt");
+    let mut state = WelcomeState::default_state();
+    state.open_untitled_document();
+    handle_key_press(&mut state, b'h' as u32, 0);
+    handle_key_press(&mut state, b'i' as u32, 0);
+    handle_key_press(&mut state, b's' as u32, 0x0004 | 0x0001);
+    assert!(state.save_prompt.is_some());
+    state
+        .save_prompt
+        .as_mut()
+        .expect("prompt")
+        .input_box
+        .set_value(target.to_string_lossy().into_owned());
+    handle_key_press(&mut state, 0xff0d, 0);
+    assert!(state.save_prompt.is_none());
+    assert_eq!(std::fs::read_to_string(&target).expect("saved through prompt"), "hi");
+    assert!(!state.session.as_ref().expect("session").is_dirty());
     let _ = std::fs::remove_dir_all(root);
 }
 
@@ -248,6 +344,10 @@ pub fn run() {
     welcome_layout_renders_vscode_dark_modern_regions();
     keyboard_map_reads_shifted_symbols();
     workspace_search_filters_paths_and_opens_a_file();
+    editor_shortcuts_edit_undo_save_and_reflect_state();
+    editor_click_places_the_caret_and_find_overlay_edits_the_query();
+    command_palette_filters_and_runs_commands();
+    untitled_save_prompt_creates_a_file();
     editor_font_keeps_monospace_columns_and_tab_stops();
     editor_font_uses_x11_poly_text();
 }

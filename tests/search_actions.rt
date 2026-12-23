@@ -1,0 +1,1075 @@
+use super::*;
+use crate::search_paths::WorkspaceFolder;
+
+fn object(entries: Vec<(&str, Value)>) -> Value {
+    Value::Object(entries.into_iter().map(|(key, value)| (key.to_string(), value)).collect())
+}
+
+struct TestSettings {
+    entries: Vec<(String, Value)>,
+}
+
+impl TestSettings {
+    fn new(entries: &[(&str, Value)]) -> Self {
+        TestSettings { entries: entries.iter().map(|(key, value)| (key.to_string(), value.clone())).collect() }
+    }
+
+    fn get(&self, key: &str) -> Value {
+        self.entries.iter().find(|(known, _)| known == key).map(|(_, value)| value.clone()).unwrap_or(Value::Null)
+    }
+}
+
+fn folder_settings(_folder: &Path, _key: &str) -> Value {
+    Value::Null
+}
+
+fn exclude_settings(_folder: &Path, key: &str) -> Value {
+    match key {
+        "search.useIgnoreFiles" | "search.useGlobalIgnoreFiles" | "search.useParentIgnoreFiles" => Value::from(true),
+        "search.exclude" => object(vec![("**/vendor/**", Value::from(true))]),
+        _ => Value::Null,
+    }
+}
+
+fn temp_dir(name: &str) -> PathBuf {
+    let dir = std::env::temp_dir().join(format!("rattle-search-actions-{name}-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    dir
+}
+
+fn range(line: usize, start: usize, end: usize) -> SearchRange {
+    SearchRange { start_line: line, start_column: start, end_line: line, end_column: end }
+}
+
+fn value_range(range: SearchRange) -> Value {
+    object(vec![
+        ("startLineNumber", Value::from(range.start_line as u64)),
+        ("startColumn", Value::from(range.start_column as u64)),
+        ("endLineNumber", Value::from(range.end_line as u64)),
+        ("endColumn", Value::from(range.end_column as u64)),
+    ])
+}
+
+/// The `ITextSearchMatch` shape `text_search` reports; preview and source share one-line columns.
+fn search_match_value(preview: &str, range: SearchRange) -> Value {
+    let preview_range = SearchRange { start_line: 0, start_column: range.start_column, end_line: 0, end_column: range.end_column };
+    let location = object(vec![("preview", value_range(preview_range)), ("source", value_range(range))]);
+    object(vec![("previewText", Value::from(preview)), ("rangeLocations", Value::Array(vec![location]))])
+}
+
+fn search_value(text: &str, line: usize, start: usize, end: usize) -> Value {
+    search_match_value(text, SearchRange { start_line: line, start_column: start, end_line: line, end_column: end })
+}
+
+fn pattern_info(pattern: &str, regex: bool) -> PatternInfo {
+    PatternInfo { pattern: pattern.to_string(), is_reg_exp: regex, is_word_match: false, is_case_sensitive: false, is_multiline: false }
+}
+
+fn found_match(text: &str, start: usize, end: usize, line: usize) -> Match {
+    Match::new(vec![text.to_string()], range(0, start, end), range(line, start, end))
+}
+
+/// A result whose matches came from the given document lines (ranges are UTF-16 columns).
+fn result_with(folder: usize, path: &str, lines: &[String], ranges: &[SearchRange]) -> SearchResult {
+    let mut result = SearchResult::default();
+    result.set_model_matches(folder, Path::new(path), lines, ranges);
+    result
+}
+
+fn sample_controller() -> SearchController {
+    let mut search = SearchController::new();
+    let mut result = SearchResult::default();
+    result.set_model_matches(0, Path::new("/w/a.txt"), &["alpha beta".to_string(), "alpha again".to_string()], &[range(0, 0, 5), range(1, 0, 5)]);
+    result.set_model_matches(0, Path::new("/w/sub/b.txt"), &["alpha".to_string()], &[range(0, 0, 5)]);
+    search.result = result;
+    search.pattern = Some(PatternInfo { pattern: "alpha".to_string(), is_reg_exp: false, is_word_match: false, is_case_sensitive: false, is_multiline: false });
+    search.query = "alpha".to_string();
+    search.replace = "omega".to_string();
+    search.update_result_count_message();
+    search
+}
+
+fn validation_and_search_on_type_delays() {
+    let table = TestSettings::new(&[("search.searchOnType", Value::from(true)), ("search.searchOnTypeDebouncePeriod", Value::from(300u64))]);
+    let get = |key: &str| table.get(key);
+    let settings = SearchSettings::new(&get);
+    assert_eq!(SearchController::debounce_period(&settings), 300);
+    assert_eq!(SearchController::validate_search_input("(", true).unwrap(), "Invalid regular expression: /(/: unsupported pattern");
+    assert_eq!(SearchController::validate_search_input("(", false), None);
+    assert_eq!(SearchController::validate_search_input("", true), None);
+
+    let mut search = SearchController::new();
+    assert!(search.replace_active && !search.details_visible && search.use_excludes_and_ignore_files);
+    assert_eq!((search.state, search.replace_active, search.tree_view), (SearchUiState::Idle, true, false));
+    let change = search.edit_search_input(SearchField::Query, "alpha", &settings);
+    assert!(change.changed);
+    assert_eq!(change.trigger, Some(SearchTrigger { preserve_focus: true, delay_ms: Some(300) }));
+    assert_eq!(search.value(SearchField::Query), "alpha");
+    assert_eq!(search.search_on_type_delay(&settings), Some(300));
+    let again = search.edit_search_input(SearchField::Query, "alpha", &settings);
+    assert!(!again.changed && again.trigger.is_none());
+
+    assert_eq!(search.toggle_search_option(SearchOption::Regex, &settings), Some(SearchTrigger { preserve_focus: true, delay_ms: None }));
+    let change = search.edit_search_input(SearchField::Query, "(", &settings);
+    assert!(change.validation_changed);
+    assert_eq!(search.validation.as_deref(), Some("Invalid regular expression: /(/: unsupported pattern"));
+    assert!(change.trigger.is_none());
+    assert_eq!(search.search_on_type_delay(&settings), None);
+
+    let before = search.validation.clone();
+    let change = search.edit_search_input(SearchField::Include, "*.rs", &settings);
+    assert_eq!(change.trigger, Some(SearchTrigger { preserve_focus: true, delay_ms: Some(300) }));
+    assert!(!change.validation_changed);
+    assert_eq!(search.validation, before);
+    assert_eq!(search.edit_search_input(SearchField::Replace, "omega", &settings).history_after_ms, Some(500));
+    assert!(search.edit_search_input(SearchField::Replace, "omega", &settings).history_after_ms.is_none());
+
+    // Regex off, then on: the invalid query is valid again once it is ".".
+    assert_eq!(search.toggle_search_option(SearchOption::Regex, &settings), Some(SearchTrigger { preserve_focus: true, delay_ms: None }));
+    assert_eq!(search.validation, None);
+    search.toggle_search_option(SearchOption::Regex, &settings);
+    assert!(search.validation.is_some());
+    search.edit_search_input(SearchField::Query, ".", &settings);
+    assert_eq!(search.search_on_type_delay(&settings), Some(3000));
+    search.edit_search_input(SearchField::Query, "zzz", &settings);
+    assert_eq!(search.search_on_type_delay(&settings), Some(300));
+
+    let off_table = TestSettings::new(&[("search.searchOnType", Value::from(false))]);
+    let off_get = |key: &str| off_table.get(key);
+    let off = SearchSettings::new(&off_get);
+    let change = search.edit_search_input(SearchField::Query, "alpha", &off);
+    assert!(change.changed && change.trigger.is_none());
+    assert_eq!(search.trigger_search(true, None, &off), Some(SearchTrigger { preserve_focus: true, delay_ms: None }));
+    assert_eq!(search.toggle_search_option(SearchOption::PreserveCase, &settings), None);
+    assert!(search.preserve_case);
+}
+
+fn history_round_trip_and_navigation() {
+    let table = TestSettings::new(&[("search.searchOnType", Value::from(true))]);
+    let get = |key: &str| table.get(key);
+    let settings = SearchSettings::new(&get);
+    let mut search = SearchController::new();
+    search.edit_search_input(SearchField::Query, "alpha", &settings);
+    search.set_value(SearchField::Include, "*.rs");
+    search.record_query_history();
+    assert_eq!(search.history.field(SearchField::Query).unwrap().elements(), &["alpha".to_string()]);
+    assert_eq!(search.history.field(SearchField::Include).unwrap().elements(), &["*.rs".to_string()]);
+    assert!(search.history.field(SearchField::Exclude).unwrap().elements().is_empty());
+    assert_eq!(search.save_search_history().unwrap(), r#"{"search":["alpha"],"include":["*.rs"]}"#);
+
+    search.edit_search_input(SearchField::Query, "beta", &settings);
+    search.set_value(SearchField::Include, "");
+    search.record_query_history();
+    assert_eq!(search.save_search_history().unwrap(), r#"{"search":["alpha","beta"],"include":["*.rs"]}"#);
+
+    let mut restored = SearchController::new();
+    restored.history.add(SearchField::Query, "gamma");
+    restored.restore_search_history(Some(r#"{"search":["alpha","beta"],"replace":["x"],"bogus":3}"#));
+    assert_eq!(restored.history.field(SearchField::Query).unwrap().elements(), &["alpha".to_string(), "beta".to_string(), "gamma".to_string()]);
+    assert_eq!(restored.history.field(SearchField::Replace).unwrap().elements(), &["x".to_string()]);
+    assert!(restored.history.field(SearchField::Include).unwrap().elements().is_empty());
+
+    restored.set_value(SearchField::Query, "gamma");
+    let up = restored.show_search_history_value(SearchField::Query, true, &settings).unwrap();
+    assert!(up.changed);
+    assert_eq!(restored.value(SearchField::Query), "beta");
+    restored.show_search_history_value(SearchField::Query, true, &settings);
+    assert_eq!(restored.value(SearchField::Query), "alpha");
+    restored.show_search_history_value(SearchField::Query, true, &settings);
+    assert_eq!(restored.value(SearchField::Query), "alpha");
+    restored.show_search_history_value(SearchField::Query, false, &settings);
+    assert_eq!(restored.value(SearchField::Query), "beta");
+    restored.show_search_history_value(SearchField::Query, false, &settings);
+    assert_eq!(restored.value(SearchField::Query), "gamma");
+    restored.show_search_history_value(SearchField::Query, false, &settings);
+    assert_eq!(restored.value(SearchField::Query), "");
+    assert_eq!(restored.history.show_previous(SearchField::ContextLines, ""), None);
+
+    restored.clear_history();
+    assert_eq!(restored.save_search_history(), None);
+    restored.restore_search_history(None);
+    assert!(restored.history.field(SearchField::Query).unwrap().elements().is_empty());
+}
+
+fn context_keys_and_command_availability() {
+    let folders = vec![PathBuf::from("/w")];
+    let mut search = sample_controller();
+    let context = search.search_context(true, &folders, None);
+    assert_eq!(context.text("activeViewlet"), Some("workbench.view.search"));
+    assert!(context.is_true("replaceActive") && context.is_true("hasSearchResult"));
+    assert!(!context.is_true("searchViewletFocus"));
+    assert!(context.is_true("viewHasSearchPattern") && context.is_true("viewHasReplacePattern"));
+    assert_eq!(context.number("searchState"), Some(0));
+    assert!(command_available("search.action.replaceAll", &context));
+    assert!(!command_available("toggleSearchCaseSensitive", &context));
+    assert!(command_available("search.action.clearSearchResults", &context));
+    assert!(!command_available("search.action.openInEditor", &context));
+    assert!(!command_available("not.a.search.command", &context));
+
+    let hidden = search.search_context(false, &folders, None);
+    assert_eq!(hidden.keys().count(), 1);
+    assert!(!hidden.is_true("searchViewletVisible"));
+    assert_eq!(hidden.get("hasSearchResult"), None);
+
+    search.focus_search_input(SearchField::Include);
+    let context = search.search_context(true, &folders, None);
+    assert!(context.is_true("inputBoxFocus") && context.is_true("inputFocus"));
+    assert!(context.is_true("patternIncludesInputBoxFocus") && !context.is_true("searchInputBoxFocus"));
+    assert!(context.is_true("historyNavigationWidgetFocus") && context.is_true("historyNavigationForwardsEnabled"));
+    assert!(command_available("toggleSearchRegex", &context));
+    assert!(command_available("search.focus.nextInputBox", &context));
+    assert!(command_available("search.focus.previousInputBox", &context));
+    search.focus_search_input(SearchField::Query);
+    let context = search.search_context(true, &folders, None);
+    assert!(!command_available("search.focus.previousInputBox", &context));
+    assert!(!command_available("closeReplaceInFilesWidget", &context));
+    search.focus_search_input(SearchField::Replace);
+    let context = search.search_context(true, &folders, None);
+    assert!(command_available("closeReplaceInFilesWidget", &context));
+    assert!(context.is_true("replaceInputBoxFocus"));
+
+    search.focus_search_list(&folders, None);
+    let context = search.search_context(true, &folders, None);
+    assert!(context.is_true("listFocus") && context.is_true("searchResultListFocused"));
+    assert!(context.is_true("fileMatchFocus") && !context.is_true("matchFocus"));
+    assert!(context.is_true("firstMatchFocus") && context.is_true("fileMatchOrFolderMatchWithResourceFocus"));
+    assert!(context.is_true("isEditableItem") && context.is_true("treeElementCanCollapse"));
+    assert!(command_available("search.action.replaceAllInFile", &context));
+    assert!(command_available("search.action.excludeFileTypeFromSearch", &context));
+    assert!(command_available("search.action.copyPath", &context));
+    assert!(command_available("search.action.revealInSideBar", &context));
+    assert!(!command_available("search.action.replace", &context));
+    assert!(command_available("search.action.replaceAll", &context));
+
+    let key = search.move_search_focus(1, &folders, None).unwrap();
+    assert!(matches!(key, RowKey::Match(..)));
+    let context = search.search_context(true, &folders, None);
+    assert!(context.is_true("matchFocus") && context.is_true("fileMatchOrMatchFocus"));
+    assert!(command_available("search.action.replace", &context));
+    assert!(command_available("search.action.openResult", &context));
+    assert!(command_available("search.action.copyMatch", &context));
+    assert!(!command_available("search.action.expandRecursively", &context));
+    assert!(command_available("search.action.openInEditor", &context));
+
+    search.tree_view = true;
+    search.focus_and_select(Some(RowKey::Folder(PathBuf::from("/w/sub"))));
+    let context = search.search_context(true, &folders, Some("alwaysExpand"));
+    assert!(context.is_true("inTreeView") && context.is_true("folderMatchFocus"));
+    assert!(context.is_true("folderMatchWithResourceFocus") && context.is_true("fileMatchOrFolderMatchFocus"));
+    assert!(context.is_true("treeElementHasChild") && !context.is_true("treeElementHasParent"));
+    assert!(command_available("search.action.replaceAllInFolder", &context));
+    assert!(command_available("search.action.excludeFromSearch", &context));
+    assert!(command_available("search.action.expandRecursively", &context));
+    assert!(command_available("search.action.copyMatch", &context));
+
+    // searchState: a slow search offers cancel and the title action swaps to the stop button.
+    search.state = SearchUiState::SlowSearch;
+    let context = search.search_context(true, &folders, Some("alwaysExpand"));
+    assert_eq!(context.number("searchState"), Some(2));
+    assert!(command_available("search.action.cancel", &context));
+    let actions = search.title_actions(&folders, Some("alwaysExpand"));
+    assert_eq!(actions.len(), 5);
+    assert_eq!((actions[0].command, actions[0].enabled, actions[0].icon), ("search.action.cancel", true, "search-stop"));
+    assert_eq!(actions[1].command, "search.action.clearSearchResults");
+    assert!(actions[1].enabled);
+    assert_eq!(actions[3].command, "search.action.viewAsList");
+    assert!(actions[3].enabled);
+    assert_eq!(actions[4].command, "search.action.collapseSearchResults");
+    assert!(actions[4].enabled);
+
+    search.state = SearchUiState::Idle;
+    search.query.clear();
+    search.message = None;
+    search.replace.clear();
+    search.result = SearchResult::default();
+    let actions = search.title_actions(&folders, None);
+    assert_eq!(actions[0].command, "search.action.refreshSearchResults");
+    assert!(!actions[0].enabled);
+    assert!(!actions[1].enabled);
+    assert_eq!(actions[4].command, "search.action.collapseSearchResults");
+    assert!(!actions[4].enabled);
+}
+
+fn parameters_options_and_focus() {
+    let mut search = SearchController::new();
+    let args = object(vec![
+        ("query", Value::from("needle")),
+        ("replace", Value::from("thread")),
+        ("filesToInclude", Value::from("src/**")),
+        ("filesToExclude", Value::from("**/vendor/**")),
+        ("isCaseSensitive", Value::from(true)),
+        ("matchWholeWord", Value::from(true)),
+        ("isRegex", Value::from(false)),
+        ("preserveCase", Value::from(true)),
+        ("useExcludeSettingsAndIgnoreFiles", Value::from(false)),
+        ("onlyOpenEditors", Value::from(true)),
+        ("triggerSearch", Value::from(true)),
+    ]);
+    assert_eq!(search.set_search_parameters(&args), Some(SearchTrigger { preserve_focus: true, delay_ms: None }));
+    assert_eq!((search.query.as_str(), search.replace.as_str(), search.include.as_str(), search.exclude.as_str()), ("needle", "thread", "src/**", "**/vendor/**"));
+    assert!(search.match_case && search.whole_word && search.preserve_case && search.only_open_editors);
+    assert!(!search.use_excludes_and_ignore_files);
+    let config = search.configuration();
+    assert_eq!((config.query.as_str(), config.files_to_include.as_str(), config.files_to_exclude.as_str()), ("needle", "src/**", "**/vendor/**"));
+    assert_eq!((config.is_regexp, config.is_case_sensitive, config.match_whole_word), (false, true, true));
+    assert_eq!((config.use_exclude_settings_and_ignore_files, config.only_open_editors, config.context_lines), (false, true, 0));
+    search.show_context = true;
+    search.context_lines = " 3 ".to_string();
+    assert_eq!(search.configuration().context_lines, 3);
+    search.context_lines = "x".to_string();
+    assert_eq!(search.configuration().context_lines, 0);
+    search.show_context = false;
+
+    assert_eq!(search.set_search_parameters(&object(vec![("query", Value::from("x"))])), None);
+    assert_eq!(search.query, "x");
+    assert_eq!(search.replace, "");
+
+    let mut search = SearchController::new();
+    let trigger = search.find_in_files(&object(vec![
+        ("query", Value::from("alpha")),
+        ("replace", Value::from("omega")),
+        ("showIncludesExcludes", Value::from(true)),
+        ("triggerSearch", Value::from(true)),
+    ]));
+    assert_eq!(trigger, Some(SearchTrigger { preserve_focus: true, delay_ms: None }));
+    assert!(search.replace_active && search.details_visible);
+    assert_eq!(search.focus, SearchFocus::Input(SearchField::Query));
+    assert_eq!((search.query.as_str(), search.replace.as_str()), ("alpha", "omega"));
+    search.find_in_files(&object(vec![("query", Value::from("beta"))]));
+    assert!(!search.replace_active);
+    assert_eq!(search.replace, "");
+    assert_eq!(search.toggle_replace(None), true);
+    assert_eq!(search.toggle_replace(None), false);
+
+    assert_eq!(search.toggle_query_details(Some(true), true), Some(SearchFocus::Input(SearchField::Include)));
+    assert!(search.details_visible);
+    assert_eq!(search.toggle_query_details(Some(false), true), Some(SearchFocus::Input(SearchField::Query)));
+    assert!(!search.details_visible);
+    search.toggle_query_details(Some(true), false);
+
+    assert_eq!(search.visible_search_fields(), vec![SearchField::Query, SearchField::Include, SearchField::Exclude]);
+    search.focus_search_input(SearchField::Query);
+    assert_eq!(search.focus_next_search_input(true, &[], None), SearchFocus::Input(SearchField::Include));
+    assert_eq!(search.focus_next_search_input(true, &[], None), SearchFocus::Input(SearchField::Exclude));
+    assert_eq!(search.focus_next_search_input(true, &[], None), SearchFocus::Input(SearchField::Exclude));
+    assert_eq!(search.focus_next_search_input(false, &[], None), SearchFocus::Input(SearchField::Include));
+    search.focus_search_input(SearchField::Query);
+    assert_eq!(search.focus_next_search_input(false, &[], None), SearchFocus::Input(SearchField::Query));
+
+    search.result.set_model_matches(0, Path::new("/w/a.txt"), &["alpha".to_string()], &[range(0, 0, 5)]);
+    search.focus_search_input(SearchField::Exclude);
+    assert_eq!(search.focus_next_search_input(true, &[], None), SearchFocus::Results);
+    assert_eq!(search.focused, Some(RowKey::File(PathBuf::from("/w/a.txt"))));
+
+    let table = TestSettings::new(&[("search.searchOnType", Value::from(true))]);
+    let get = |key: &str| table.get(key);
+    let settings = SearchSettings::new(&get);
+    search.regex = true;
+    assert!(search.update_query_from_selection(None, false, &settings).is_none());
+    let change = search.update_query_from_selection(Some("a+b"), false, &settings).unwrap();
+    assert!(change.changed);
+    assert_eq!(search.query, "a\\+b");
+    assert_eq!(change.trigger, Some(SearchTrigger { preserve_focus: true, delay_ms: Some(300) }));
+    let denied = TestSettings::new(&[("search.seedSearchStringFromSelection", Value::from(false))]);
+    let denied_get = |key: &str| denied.get(key);
+    let denied_settings = SearchSettings::new(&denied_get);
+    assert!(search.update_query_from_selection(Some("needle"), false, &denied_settings).is_none());
+
+    search.regex = false;
+    search.replace_active = false;
+    let change = search.open_replace_in_files(Some("needle"), &settings).unwrap();
+    assert!(change.changed);
+    assert!(search.replace_active);
+    assert_eq!(search.query, "needle");
+    assert_eq!(search.focus, SearchFocus::Input(SearchField::Replace));
+}
+
+fn text_query_builds_and_reports_missing_folders() {
+    let dir = temp_dir("query");
+    std::fs::create_dir_all(dir.join("sub")).unwrap();
+    std::fs::write(dir.join("a.txt"), "alpha\n").unwrap();
+    std::fs::write(dir.join("sub/b.txt"), "alpha\n").unwrap();
+    let folders = [WorkspaceFolder { path: dir.as_path(), name: "root" }];
+    let workspace = Workspace { folders: &folders, single_folder: true, home: None };
+    let table = TestSettings::new(&[]);
+    let get = |key: &str| table.get(key);
+    let settings = SearchSettings::new(&get);
+
+    let mut search = SearchController::new();
+    search.query = "alpha".to_string();
+    let query = search.text_query(&workspace, &folder_settings, &settings, &[], false).unwrap();
+    assert_eq!(query.folder_queries.len(), 1);
+    assert_eq!(query.folder_queries[0].folder, dir);
+    let pattern = query.content_pattern.unwrap();
+    assert_eq!((pattern.pattern.as_str(), pattern.is_reg_exp, pattern.is_case_sensitive), ("alpha", false, false));
+    let preview = query.preview_options.unwrap();
+    assert_eq!((preview.match_lines, preview.chars_per_line), (1, 1000));
+    assert_eq!(query.surrounding_context, 0);
+    assert_eq!(query.max_file_size, None);
+
+    search.regex = true;
+    search.edit_search_input(SearchField::Query, "al.ha", &settings);
+    search.show_context = true;
+    search.context_lines = "2".to_string();
+    let query = search.text_query(&workspace, &folder_settings, &settings, &[], false).unwrap();
+    assert_eq!(query.preview_options.unwrap().chars_per_line, 10000);
+    assert_eq!(query.surrounding_context, 2);
+    assert_eq!(query.content_pattern.as_ref().unwrap().pattern, "al.ha");
+    search.regex = false;
+
+    let smart = TestSettings::new(&[("search.smartCase", Value::from(true)), ("search.maxResults", Value::from(50u64))]);
+    let smart_get = |key: &str| smart.get(key);
+    let smart_settings = SearchSettings::new(&smart_get);
+    let mut search = SearchController::new();
+    search.query = "Alpha".to_string();
+    let query = search.text_query(&workspace, &folder_settings, &smart_settings, &[], false).unwrap();
+    assert!(query.content_pattern.as_ref().unwrap().is_case_sensitive);
+    assert_eq!(query.max_results, Some(50));
+
+    let mut search = SearchController::new();
+    search.query = "alpha".to_string();
+    let query = search.text_query(&workspace, &exclude_settings, &settings, &[], false).unwrap();
+    let folder_query = &query.folder_queries[0];
+    assert!(folder_query.exclude_pattern.is_some());
+    assert!(!folder_query.disregard_ignore_files && !folder_query.disregard_global_ignore_files && !folder_query.disregard_parent_ignore_files);
+    assert!(folder_query.ignore_symlinks);
+    search.use_excludes_and_ignore_files = false;
+    let query = search.text_query(&workspace, &exclude_settings, &settings, &[], false).unwrap();
+    assert!(query.folder_queries[0].exclude_pattern.is_none());
+    assert!(query.folder_queries[0].disregard_ignore_files);
+
+    let mut search = SearchController::new();
+    search.query = "alpha".to_string();
+    search.include = "*.rs".to_string();
+    let query = search.text_query(&workspace, &folder_settings, &settings, &[], false).unwrap();
+    let include = query.include_pattern.clone().unwrap();
+    assert!(include.get("**/*.rs").is_some() && include.get("**/*.rs/**").is_some());
+    assert!(!query.using_search_paths);
+    search.include = "./sub".to_string();
+    let query = search.text_query(&workspace, &folder_settings, &settings, &[], false).unwrap();
+    assert!(query.using_search_paths);
+    assert_eq!(query.folder_queries[0].folder, dir);
+    let include = query.folder_queries[0].include_pattern.clone().unwrap();
+    assert!(include.get("sub").is_some() && include.get("sub/**").is_some());
+
+    search.include.clear();
+    search.only_open_editors = true;
+    let open = vec![dir.join("sub/b.txt"), PathBuf::from("/elsewhere/c.txt")];
+    let query = search.text_query(&workspace, &folder_settings, &settings, &open, false).unwrap();
+    assert_eq!(query.folder_queries.len(), 1);
+    assert_eq!(query.folder_queries[0].folder, dir);
+    let include = query.folder_queries[0].include_pattern.clone().unwrap();
+    assert!(include.get("sub/b.txt").is_some());
+    assert!(query.exclude_pattern.is_none());
+    search.only_open_editors = false;
+
+    let missing = dir.join("absent");
+    let missing_folders = [WorkspaceFolder { path: missing.as_path(), name: "absent" }];
+    let missing_workspace = Workspace { folders: &missing_folders, single_folder: true, home: None };
+    let mut search = SearchController::new();
+    search.query = "alpha".to_string();
+    let error = search.text_query(&missing_workspace, &folder_settings, &settings, &[], false).unwrap_err();
+    assert!(error.starts_with("Search path not found: "));
+    assert!(error.contains("absent"));
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+fn search_session_results_and_messages() {
+    let dir = temp_dir("session");
+    let folders = [WorkspaceFolder { path: dir.as_path(), name: "root" }];
+    let workspace = Workspace { folders: &folders, single_folder: true, home: None };
+    let table = TestSettings::new(&[("search.searchOnType", Value::from(true)), ("search.maxResults", Value::from(20000u64))]);
+    let get = |key: &str| table.get(key);
+    let settings = SearchSettings::new(&get);
+
+    let mut search = SearchController::new();
+    search.query = "alpha".to_string();
+    let start = search.begin_search(&workspace, &folder_settings, &settings, &[], false, "`~!@");
+    let plan = start.plan().expect("the query builds").clone();
+    assert_eq!(plan.include, "");
+    assert_eq!(plan.exclude, "");
+    assert!(plan.skip.is_empty());
+    assert_eq!(plan.query.folder_queries.len(), 1);
+    assert_eq!(search.state, SearchUiState::Searching);
+    assert_eq!(search.pattern.as_ref().map(|pattern| pattern.pattern.as_str()), Some("alpha"));
+    assert_eq!(message_text(search.message.as_ref().unwrap()), "0 results in 0 files");
+    assert_eq!(search.history.field(SearchField::Query).unwrap().elements(), &["alpha".to_string()]);
+    assert!(search.mark_slow_search());
+    assert_eq!(search.state, SearchUiState::SlowSearch);
+    assert!(!search.mark_slow_search());
+
+    let path = dir.join("a.txt");
+    search.add_result(&[dir.clone()], &path, &[search_value("alpha beta", 0, 0, 5), search_value("beta gamma", 0, 0, 4)]);
+    assert_eq!(search.result.count(), 2);
+    assert_eq!(search.result.file_count(), 1);
+    assert_eq!(message_text(search.message.as_ref().unwrap()), "2 results in 1 file - [Open in editor]");
+    search.use_excludes_and_ignore_files = false;
+    search.only_open_editors = true;
+    search.update_result_count_message();
+    assert_eq!(
+        message_text(search.message.as_ref().unwrap()),
+        "2 results in 1 file - exclude settings and ignore files are disabled ([enable]) - searching only in open files ([disable]) - [Open in editor]"
+    );
+    search.use_excludes_and_ignore_files = true;
+    search.only_open_editors = false;
+    search.update_result_count_message();
+
+    search.complete_search(Ok(Complete { limit_hit: true, messages: vec!["provider warning".to_string()] }), false, "", "", true);
+    assert_eq!(search.state, SearchUiState::Idle);
+    assert_eq!(search.warnings.len(), 2);
+    assert!(search.warnings[0].starts_with("The result set only contains a subset of all matches."));
+    assert_eq!(search.warnings[1], "provider warning");
+    assert_eq!(message_text(search.message.as_ref().unwrap()), "2 results in 1 file - [Open in editor]");
+
+    let mut no_results = SearchController::new();
+    no_results.complete_search(Ok(Complete::default()), false, "sub", "", true);
+    assert_eq!(message_text(no_results.message.as_ref().unwrap()), "No results found in 'sub' - [Search again in all files]");
+    assert!(matches!(no_results.message.as_ref().unwrap()[1], MessagePart::Link(MessageLink::SearchAgainInAllFiles)));
+    no_results.complete_search(Ok(Complete::default()), false, "", "", false);
+    assert!(message_text(no_results.message.as_ref().unwrap()).starts_with("You have not opened or specified a folder."));
+    assert!(matches!(no_results.message.as_ref().unwrap()[1], MessagePart::Link(MessageLink::OpenFolder)));
+
+    let mut cancelled = SearchController::new();
+    cancelled.complete_search(Err("never shown".to_string()), true, "", "", true);
+    assert_eq!(cancelled.validation, None);
+    assert!(message_text(cancelled.message.as_ref().unwrap()).starts_with("Search was canceled before any results could be found"));
+    assert!(matches!(cancelled.message.as_ref().unwrap()[1], MessagePart::Link(MessageLink::SearchAgain)));
+
+    let mut failed = SearchController::new();
+    failed.complete_search(Err("boom".to_string()), false, "", "", true);
+    assert_eq!(failed.validation.as_deref(), Some("boom"));
+    assert_eq!(failed.state, SearchUiState::Idle);
+    assert!(failed.result.is_empty());
+
+    let mut clearing = SearchController::new();
+    clearing.query = "alpha".to_string();
+    clearing.replace = "omega".to_string();
+    clearing.include = "src".to_string();
+    clearing.exclude = "vendor".to_string();
+    clearing.clear_search_results(true);
+    assert_eq!((clearing.query.as_str(), clearing.replace.as_str(), clearing.include.as_str(), clearing.exclude.as_str()), ("", "", "src", "vendor"));
+    clearing.clear_search_results(true);
+    assert_eq!((clearing.include.as_str(), clearing.exclude.as_str()), ("", ""));
+    clearing.clear_search_results(false);
+
+    let mut cleared = SearchController::new();
+    cleared.query = "x".to_string();
+    cleared.result.set_model_matches(0, Path::new("/w/a.txt"), &["x".to_string()], &[range(0, 0, 1)]);
+    cleared.message = Some(vec![MessagePart::Text("message".to_string())]);
+    cleared.validation = Some("error".to_string());
+    let start = cleared.begin_search(&workspace, &folder_settings, &settings, &[], false, "`~!@");
+    assert!(matches!(start, SearchStart::NotStarted));
+    cleared.validation = None;
+    cleared.query.clear();
+    let start = cleared.begin_search(&workspace, &folder_settings, &settings, &[], false, "`~!@");
+    assert!(matches!(start, SearchStart::Empty));
+    assert!(cleared.message.is_none() && cleared.result.is_empty());
+    assert!(cleared.validation.is_none());
+    cleared.query = "x".to_string();
+    let _ = cleared.begin_search(&workspace, &folder_settings, &settings, &[], false, "`~!@");
+    cleared.cancel_search();
+    assert!(cleared.cancel_requested);
+    cleared.complete_search(Err("cancelled".to_string()), true, "", "", true);
+    assert_eq!(cleared.state, SearchUiState::Idle);
+    let mut guarded = SearchController::new();
+    guarded.validation = Some("error".to_string());
+    assert!(matches!(guarded.begin_search(&workspace, &folder_settings, &settings, &[], false, "`~!@"), SearchStart::NotStarted));
+
+    let missing = dir.join("absent");
+    let missing_folders = [WorkspaceFolder { path: missing.as_path(), name: "absent" }];
+    let missing_workspace = Workspace { folders: &missing_folders, single_folder: true, home: None };
+    let mut missing_search = SearchController::new();
+    missing_search.query = "alpha".to_string();
+    let start = missing_search.begin_search(&missing_workspace, &folder_settings, &settings, &[], false, "`~!@");
+    match start {
+        SearchStart::Error(message) => assert!(message.starts_with("Search path not found: ")),
+        other => panic!("unexpected start: {other:?}"),
+    }
+    assert!(missing_search.validation.as_deref().is_some_and(|message| message.starts_with("Search path not found: ")));
+    assert!(missing_search.result.is_empty());
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+fn open_editor_matches_and_model_changes() {
+    let dir = temp_dir("open-editors");
+    let folders = [WorkspaceFolder { path: dir.as_path(), name: "root" }];
+    let workspace = Workspace { folders: &folders, single_folder: true, home: None };
+    let table = TestSettings::new(&[]);
+    let get = |key: &str| table.get(key);
+    let settings = SearchSettings::new(&get);
+    let mut search = SearchController::new();
+    search.query = "alpha".to_string();
+    search.show_context = true;
+    search.context_lines = "1".to_string();
+    let path = dir.join("a.txt");
+    let editor = OpenEditor { scheme: "file".to_string(), path: path.clone(), lines: vec!["zero".to_string(), "alpha one".to_string(), "two".to_string(), "three".to_string()] };
+    let start = search.begin_search(&workspace, &folder_settings, &settings, &[editor], false, "`~!@");
+    let plan = start.plan().unwrap();
+    assert_eq!(plan.skip, vec![path.clone()]);
+    assert_eq!(search.result.count(), 1);
+    assert_eq!(search.result.file_count(), 1);
+    let file = &search.result.files[0];
+    assert_eq!(file.path, path);
+    assert_eq!(file.matches[0].range, range(1, 0, 5));
+    assert_eq!(file.context.keys().copied().collect::<Vec<_>>(), vec![1usize, 3usize]);
+    assert_eq!(file.context.get(&1).map(String::as_str), Some("zero"));
+    assert_eq!(file.context.get(&3).map(String::as_str), Some("two"));
+
+    assert!(search.search_model_changed(&path, &["alpha alpha".to_string(), "alpha".to_string()], "`~!@"));
+    assert_eq!(search.result.count(), 3);
+    assert!(search.result.files[0].matches.iter().all(|found| found.preview().inside == "alpha"));
+    assert!(!search.search_model_changed(Path::new("/elsewhere/x.txt"), &["alpha".to_string()], "`~!@"));
+
+    let mut without_matches = SearchController::new();
+    without_matches.query = "alpha".to_string();
+    let other = OpenEditor { scheme: "file".to_string(), path: dir.join("b.txt"), lines: vec!["nothing".to_string()] };
+    let start = without_matches.begin_search(&workspace, &folder_settings, &settings, &[other], false, "`~!@");
+    assert_eq!(start.plan().unwrap().skip, vec![dir.join("b.txt")]);
+    assert!(without_matches.result.is_empty());
+
+    let mut untitled_search = SearchController::new();
+    untitled_search.query = "alpha".to_string();
+    let untitled = OpenEditor { scheme: "untitled".to_string(), path: PathBuf::from("Untitled-1"), lines: vec!["alpha".to_string()] };
+    let other_scheme = OpenEditor { scheme: "git".to_string(), path: dir.join("c.txt"), lines: vec!["alpha".to_string()] };
+    let start = untitled_search.begin_search(&workspace, &folder_settings, &settings, &[untitled, other_scheme], false, "`~!@");
+    assert_eq!(start.plan().unwrap().skip, vec![PathBuf::from("Untitled-1")]);
+    assert_eq!(untitled_search.result.count(), 1);
+    assert_eq!(untitled_search.result.files[0].folder, 1);
+
+    let lines = vec!["😀 alpha".to_string()];
+    let pattern = PatternInfo { pattern: "alpha".to_string(), is_reg_exp: false, is_word_match: false, is_case_sensitive: true, is_multiline: false };
+    assert_eq!(ranges_in_lines(&lines, &pattern, "`~!@"), vec![range(0, 3, 8)]);
+    let word_pattern = PatternInfo { pattern: "alpha".to_string(), is_reg_exp: false, is_word_match: true, is_case_sensitive: true, is_multiline: false };
+    assert_eq!(ranges_in_lines(&["alphabet alpha".to_string()], &word_pattern, " "), vec![range(0, 9, 14)]);
+    assert!(ranges_in_lines(&lines, &pattern_info("(", true), "`~!@").is_empty());
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+fn rows_focus_navigation_and_copy() {
+    let folders = vec![PathBuf::from("/w"), PathBuf::from("/v")];
+    let mut search = SearchController::new();
+    let mut result = SearchResult::default();
+    result.set_model_matches(0, Path::new("/w/a.txt"), &["alpha beta".to_string(), "Alpha gamma".to_string()], &[range(0, 0, 5), range(1, 0, 5)]);
+    result.set_model_matches(0, Path::new("/w/sub/b.txt"), &["alpha".to_string()], &[range(0, 0, 5)]);
+    result.set_model_matches(1, Path::new("/v/c.txt"), &["alpha one two".to_string()], &[range(0, 0, 5), range(0, 6, 9)]);
+    search.result = result;
+    search.pattern = Some(pattern_info("alpha", false));
+    search.replace = "omega".to_string();
+
+    let rows = search.rows(&folders, None);
+    assert_eq!(rows.len(), 10);
+    assert_eq!(rows[0].key, RowKey::Folder(PathBuf::from("/w")));
+    assert_eq!(rows[0].depth, 1);
+    match &rows[0].kind {
+        RowKind::Folder { label, files, collapsed } => {
+            assert_eq!(label, "w");
+            assert_eq!(files, &vec![0usize, 1usize]);
+            assert!(!collapsed);
+        }
+        other => panic!("not a folder row: {other:?}"),
+    }
+    assert_eq!(rows[1].key, RowKey::File(PathBuf::from("/w/a.txt")));
+    assert_eq!(rows[1].depth, 2);
+    assert_eq!(rows[2].key, RowKey::Match(PathBuf::from("/w/a.txt"), [0, 0, 0, 5]));
+    assert_eq!(rows[2].depth, 3);
+    assert_eq!(rows[9].key, RowKey::Match(PathBuf::from("/v/c.txt"), [0, 6, 0, 9]));
+
+    search.tree_view = true;
+    let tree = search.rows(&folders, Some("alwaysExpand"));
+    assert_eq!(tree[0].key, RowKey::Folder(PathBuf::from("/w")));
+    assert_eq!(tree[1].key, RowKey::Folder(PathBuf::from("/w/sub")));
+    assert_eq!(tree[1].depth, 2);
+    assert!(matches!(&tree[1].kind, RowKind::Folder { label, .. } if label == "sub"));
+    assert_eq!(tree[2].key, RowKey::File(PathBuf::from("/w/sub/b.txt")));
+    assert_eq!(tree[2].depth, 3);
+    assert_eq!(tree[3].depth, 4);
+    assert_eq!(tree[4].key, RowKey::File(PathBuf::from("/w/a.txt")));
+    assert_eq!(tree[4].depth, 2);
+    assert!(search.search_has_expanded_rows(&folders, Some("alwaysExpand")));
+    search.tree_view = false;
+
+    assert_eq!(search.move_search_focus(1, &folders, None), Some(RowKey::Folder(PathBuf::from("/w"))));
+    assert_eq!(search.move_search_focus(1, &folders, None), Some(RowKey::File(PathBuf::from("/w/a.txt"))));
+    assert_eq!(search.move_search_focus(-1, &folders, None), Some(RowKey::Folder(PathBuf::from("/w"))));
+    assert_eq!(search.move_search_focus(isize::MIN, &folders, None), Some(RowKey::Folder(PathBuf::from("/w"))));
+    assert_eq!(search.move_search_focus(isize::MAX, &folders, None), Some(RowKey::Match(PathBuf::from("/v/c.txt"), [0, 6, 0, 9])));
+    assert_eq!(search.move_search_focus(5, &folders, None), Some(RowKey::Match(PathBuf::from("/v/c.txt"), [0, 6, 0, 9])));
+    assert_eq!(search.focus, SearchFocus::Results);
+
+    search.focus_and_select(None);
+    assert_eq!(search.select_search_match(true, &folders), Some(RowKey::Match(PathBuf::from("/w/a.txt"), [0, 0, 0, 5])));
+    assert_eq!(search.select_search_match(true, &folders), Some(RowKey::Match(PathBuf::from("/w/a.txt"), [1, 0, 1, 5])));
+    assert_eq!(search.select_search_match(false, &folders), Some(RowKey::Match(PathBuf::from("/w/a.txt"), [0, 0, 0, 5])));
+    search.focus_and_select(Some(RowKey::Match(PathBuf::from("/v/c.txt"), [0, 6, 0, 9])));
+    assert_eq!(search.select_search_match(true, &folders), Some(RowKey::Match(PathBuf::from("/w/a.txt"), [0, 0, 0, 5])));
+    search.focus_and_select(Some(RowKey::Match(PathBuf::from("/w/a.txt"), [0, 0, 0, 5])));
+    assert_eq!(search.select_search_match(false, &folders), Some(RowKey::Match(PathBuf::from("/v/c.txt"), [0, 6, 0, 9])));
+
+    let folder_key = RowKey::Folder(PathBuf::from("/v"));
+    assert!(search.toggle_search_row(&folder_key, &folders, None));
+    let collapsed = search.rows(&folders, Some("alwaysExpand"));
+    let index = collapsed.iter().position(|row| row.key == folder_key).unwrap();
+    assert!(matches!(&collapsed[index].kind, RowKind::Folder { collapsed: true, .. }));
+    assert_eq!(collapsed.len(), 7);
+    assert!(search.toggle_search_row(&folder_key, &folders, Some("alwaysExpand")));
+    assert_eq!(search.rows(&folders, Some("alwaysExpand")).len(), 10);
+    assert!(!search.toggle_search_row(&RowKey::Match(PathBuf::from("/w/a.txt"), [0, 0, 0, 5]), &folders, None));
+
+    assert!(search.collapse_deepest_expanded_level(&folders, Some("alwaysExpand")));
+    let deepest = search.rows(&folders, Some("alwaysExpand"));
+    assert_eq!(deepest.iter().filter(|row| matches!(&row.kind, RowKind::File { collapsed: true, .. })).count(), 3);
+    assert!(matches!(&deepest[0].kind, RowKind::Folder { collapsed: false, .. }));
+    search.set_search_rows_collapsed(true, &folders);
+    assert_eq!(search.rows(&folders, Some("alwaysExpand")).len(), 2);
+    search.set_search_rows_collapsed(false, &folders);
+    assert_eq!(search.rows(&folders, Some("alwaysExpand")).len(), 10);
+
+    search.tree_view = true;
+    search.collapsed.insert(RowKey::Folder(PathBuf::from("/w")), true);
+    search.collapsed.insert(RowKey::Folder(PathBuf::from("/w/sub")), true);
+    search.focus_and_select(Some(RowKey::Folder(PathBuf::from("/w"))));
+    assert!(search.expand_search_row(true, &folders, Some("alwaysExpand")));
+    let expanded = search.rows(&folders, Some("alwaysExpand"));
+    assert!(expanded.iter().any(|row| row.key == RowKey::Folder(PathBuf::from("/w/sub"))));
+    search.expand_search_row_recursively(&RowKey::Folder(PathBuf::from("/w")), &folders, Some("alwaysExpand"));
+    assert_eq!(search.collapsed.get(&RowKey::Folder(PathBuf::from("/w/sub"))), Some(&false));
+    search.tree_view = false;
+    search.collapsed.clear();
+
+    let key = RowKey::Match(PathBuf::from("/w/a.txt"), [0, 0, 0, 5]);
+    assert_eq!(search.search_row_text(&key, None), "1,1: alpha beta");
+    assert_eq!(SearchController::search_match_text(&search.search_row_match(&key).unwrap().1, 2), "  1,1: alpha beta");
+    let file_text = search.search_row_text(&RowKey::File(PathBuf::from("/w/a.txt")), Some("/w"));
+    assert_eq!(file_text, "~/a.txt\n  1,1: alpha beta\n  2,1: Alpha gamma");
+    let all = search.copy_all_text(Some("/w"));
+    assert_eq!(all.matches(": ").count(), 5);
+    assert!(all.starts_with("~/a.txt\n"));
+    assert_eq!(search.copy_path(&RowKey::File(PathBuf::from("/w/a.txt")), Some("/w")), Some("~/a.txt".to_string()));
+    assert_eq!(search.copy_path(&key, Some("/w")), None);
+    assert_eq!(search.copy_match(&key, None), "1,1: alpha beta");
+
+    assert_eq!(search.search_row_targets(&RowKey::File(PathBuf::from("/w/a.txt"))), vec![(0, None)]);
+    assert_eq!(search.search_row_targets(&key), vec![(0, Some(0))]);
+    assert_eq!(search.search_row_targets(&RowKey::Folder(PathBuf::from("/w"))), vec![(0, None), (1, None)]);
+    assert!(search.search_row_targets(&RowKey::Match(PathBuf::from("/w/a.txt"), [9, 0, 9, 1])).is_empty());
+
+    search.replace_active = false;
+    search.replace.clear();
+    let open = search.open_search_row(&RowKey::File(PathBuf::from("/w/a.txt")), true, false).unwrap();
+    assert_eq!(open.path, PathBuf::from("/w/a.txt"));
+    assert_eq!(open.range, range(1, 0, 5));
+    assert!(open.replace_preview.is_none() && open.preserve_focus && !open.pinned);
+    search.replace_active = true;
+    search.replace = "omega".to_string();
+    let open = search.open_search_row(&RowKey::File(PathBuf::from("/w/a.txt")), true, false).unwrap();
+    assert_eq!(open.replace_preview, Some(replace_preview_path(Path::new("/w/a.txt"))));
+    assert_eq!(replace_preview_path(Path::new("/w/a.txt")), PathBuf::from("/w/a.txt?{\"scheme\":\"file\"}"));
+    assert!(search.open_replace_previews.contains_key(Path::new("/w/a.txt")));
+    let lines = ["alpha beta".to_string()];
+    let selection = SearchController::selection_for_range(&range(0, 2, 7), &lines).unwrap();
+    assert_eq!((selection.start_line, selection.start_column, selection.end_line, selection.end_column), (1, 3, 1, 8));
+
+    let request = search.search_row_clicked(&key, 1, &folders, None).unwrap();
+    assert!(request.preserve_focus && !request.pinned);
+    let request = search.search_row_clicked(&key, 2, &folders, None).unwrap();
+    assert!(!request.preserve_focus && request.pinned);
+    assert_eq!(search.focus, SearchFocus::Results);
+}
+
+fn replacements_and_row_actions() {
+    let plain = pattern_info("alpha", false);
+    let found = found_match("alpha beta", 0, 5, 0);
+    assert_eq!(Replacement::new("omega", &plain).replacement_for(&found, false), "omega");
+    assert_eq!(Replacement::new("omega", &plain).replacement_for(&found, true), "omega");
+    let titled = found_match("Alpha beta", 0, 5, 0);
+    assert_eq!(Replacement::new("omega", &plain).replacement_for(&titled, true), "Omega");
+    let shouted = found_match("ALPHA", 0, 5, 0);
+    assert_eq!(Replacement::new("omega", &plain).replacement_for(&shouted, true), "OMEGA");
+    assert_eq!(Replacement::new("$1", &plain).replacement_for(&shouted, false), "$1");
+
+    let regex = PatternInfo { pattern: "(\\w+)-(\\d+)".to_string(), is_reg_exp: true, is_word_match: false, is_case_sensitive: true, is_multiline: false };
+    let paired = found_match("ab-12", 0, 5, 0);
+    assert_eq!(Replacement::new("$2:$1", &regex).replacement_for(&paired, false), "12:ab");
+    assert_eq!(Replacement::new("\\U$1", &regex).replacement_for(&paired, false), "AB");
+    let exact_regex = PatternInfo { pattern: "alpha".to_string(), is_reg_exp: true, is_word_match: false, is_case_sensitive: true, is_multiline: false };
+    let exact = found_match("alpha", 0, 5, 0);
+    assert_eq!(Replacement::new("omega", &exact_regex).replacement_for(&exact, false), "omega");
+    let odd = found_match("not-alpha", 0, 9, 0);
+    assert_eq!(Replacement::new("omega", &exact_regex).replacement_for(&odd, false), "omega");
+
+    let mut search = SearchController::new();
+    let mut result = SearchResult::default();
+    result.set_model_matches(0, Path::new("/w/a.txt"), &["alpha beta".to_string(), "alpha again".to_string()], &[range(0, 0, 5), range(1, 0, 5)]);
+    result.set_model_matches(0, Path::new("/w/b.txt"), &["alpha".to_string()], &[range(0, 0, 5)]);
+    search.result = result;
+    search.pattern = Some(plain);
+    search.replace = "omega".to_string();
+    search.replace_active = true;
+
+    let file_key = RowKey::File(PathBuf::from("/w/a.txt"));
+    let outcome = search.search_row_action(&file_key, RowAction::Replace, &[PathBuf::from("/w")], None);
+    assert_eq!(outcome.edits.len(), 2);
+    assert!(outcome.edits.iter().all(|edit| edit.text == "omega"));
+    assert_eq!(outcome.edits[0].range, range(0, 0, 5));
+    assert_eq!(outcome.edits[1].range, range(1, 0, 5));
+    assert!(outcome.changed);
+    assert!(search.result.files.iter().all(|file| file.path != Path::new("/w/a.txt")));
+    assert_eq!(search.result.file_count(), 1);
+    assert_eq!(message_text(search.message.as_ref().unwrap()), "1 result in 1 file - [Open in editor]");
+    assert_eq!(search.result.files[0].path, PathBuf::from("/w/b.txt"));
+
+    let match_key = RowKey::Match(PathBuf::from("/w/b.txt"), [0, 0, 0, 5]);
+    let outcome = search.search_row_action(&match_key, RowAction::Replace, &[PathBuf::from("/w")], None);
+    assert_eq!(outcome.edits.len(), 1);
+    assert_eq!(outcome.edits[0].path, PathBuf::from("/w/b.txt"));
+    assert!(search.result.files.iter().any(|file| file.path == Path::new("/w/b.txt")));
+    assert_eq!(search.result.count(), 1);
+
+    search.replace_active = false;
+    let outcome = search.search_row_action(&match_key, RowAction::Replace, &[PathBuf::from("/w")], None);
+    assert!(!outcome.changed && outcome.edits.is_empty());
+    assert_eq!(search.result.count(), 1);
+    search.replace_active = true;
+
+    let outcome = search.search_row_action(&RowKey::File(PathBuf::from("/w/b.txt")), RowAction::Dismiss, &[PathBuf::from("/w")], None);
+    assert!(outcome.changed);
+    assert!(search.result.is_empty());
+    assert_eq!(outcome.focus, None);
+    assert_eq!(message_text(search.message.as_ref().unwrap()), "0 results in 0 files");
+
+    let edit = ReplaceEdit { path: PathBuf::from("/w/a.txt"), range: SearchRange { start_line: 1, start_column: 2, end_line: 3, end_column: 7 }, text: "x".to_string() };
+    let args = edit.text_edit_args("file");
+    assert_eq!(args["resource"]["scheme"].as_str(), Some("file"));
+    assert_eq!(args["resource"]["path"].as_str(), Some("/w/a.txt"));
+    assert_eq!(args["textEdit"]["range"]["startLineNumber"].as_u64(), Some(2));
+    assert_eq!(args["textEdit"]["range"]["startColumn"].as_u64(), Some(3));
+    assert_eq!(args["textEdit"]["range"]["endLineNumber"].as_u64(), Some(4));
+    assert_eq!(args["textEdit"]["range"]["endColumn"].as_u64(), Some(8));
+    assert_eq!(args["textEdit"]["text"].as_str(), Some("x"));
+}
+
+fn replace_preview_and_disk_plan_apply() {
+    let dir = temp_dir("replace");
+    let path = dir.join("a.txt");
+    std::fs::write(&path, "alpha beta\nAlpha\n").unwrap();
+    let lines = vec!["alpha beta".to_string(), "Alpha".to_string()];
+    let mut result = SearchResult::default();
+    result.set_model_matches(0, &path, &lines, &[range(0, 0, 5), range(1, 0, 5)]);
+    let pattern = pattern_info("alpha", false);
+    let replacement = Replacement::new("omega", &pattern);
+    assert_eq!(render_replace_preview(&result.files[0], &lines, &replacement, false).unwrap(), "omega beta\nomega");
+    assert_eq!(render_replace_preview(&result.files[0], &lines, &replacement, true).unwrap(), "omega beta\nOmega");
+    let mut bad = result.files[0].clone();
+    bad.matches[0].range = range(9, 0, 5);
+    assert_eq!(render_replace_preview(&bad, &lines, &replacement, false), None);
+
+    let plan = plan_replace_all(&result, &replacement, false);
+    assert_eq!(plan.files.len(), 1);
+    assert!(plan.skipped.is_empty());
+    assert_eq!(plan.occurrences, 2);
+    assert_eq!(plan.files[0].before, "alpha beta\nAlpha\n");
+    assert_eq!(plan.files[0].after, "omega beta\nomega\n");
+    assert_eq!(plan.files[0].replacements, 2);
+    assert!(plan.is_safe_to_apply());
+    let applied = apply_replace_plan(&plan);
+    assert_eq!((applied.applied_files, applied.occurrences), (1, 2));
+    assert!(applied.failures.is_empty());
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), "omega beta\nomega\n");
+    let again = apply_replace_plan(&plan);
+    assert_eq!(again.applied_files, 0);
+    assert_eq!(again.failures.len(), 1);
+    assert_eq!(again.failures[0].reason, "the file changed since the plan was made");
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), "omega beta\nomega\n");
+
+    std::fs::write(&path, "different\n").unwrap();
+    let refused = plan_replace_all(&result, &replacement, false);
+    assert!(refused.files.is_empty());
+    assert_eq!(refused.skipped.len(), 1);
+    assert!(refused.skipped[0].reason.starts_with("the file no longer matches"));
+    assert!(apply_replace_plan(&refused).failures.is_empty());
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), "different\n");
+
+    let missing = dir.join("missing.txt");
+    let mut missing_result = SearchResult::default();
+    missing_result.set_model_matches(0, &missing, &["alpha".to_string()], &[range(0, 0, 5)]);
+    let plan = plan_replace_all(&missing_result, &replacement, false);
+    assert!(plan.files.is_empty() && plan.skipped.len() == 1 && plan.skipped[0].reason.starts_with("cannot read"));
+    assert!(!missing.exists());
+
+    std::fs::write(&path, "alpha\n").unwrap();
+    let mut overlaps = SearchResult::default();
+    overlaps.set_model_matches(0, &path, &["alpha".to_string()], &[range(0, 0, 5), range(0, 2, 5)]);
+    let plan = plan_replace_all(&overlaps, &replacement, false);
+    assert!(plan.files.is_empty());
+    assert!(plan.skipped[0].reason.contains("overlap"));
+    assert!(apply_replace_plan(&plan).failures.is_empty());
+
+    std::fs::write(&path, "alpha beta\nAlpha\n").unwrap();
+    let mut search = SearchController::new();
+    search.result = result;
+    search.pattern = Some(pattern.clone());
+    search.replace = "omega".to_string();
+    let request = search.replace_all_request().unwrap();
+    assert_eq!((request.occurrences, request.files), (2, 1));
+    assert_eq!(search.replace_all_confirmation(&request), "Replace 2 occurrences across 1 file with 'omega'?");
+    std::fs::write(&path, "changed\n").unwrap();
+    let outcome = search.run_replace_all(&request);
+    assert!(!outcome.cleared);
+    assert_eq!(search.result.count(), 2);
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), "changed\n");
+    std::fs::write(&path, "alpha beta\nAlpha\n").unwrap();
+    let outcome = search.run_replace_all(&request);
+    assert!(outcome.cleared);
+    assert_eq!(outcome.message, "Replaced 2 occurrences across 1 file with 'omega'.");
+    assert!(search.result.is_empty());
+    assert_eq!(message_text(search.message.as_ref().unwrap()), "Replaced 2 occurrences across 1 file with 'omega'.");
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), "omega beta\nomega\n");
+    search.replace_active = false;
+    assert!(search.replace_all_request().is_none());
+
+    std::fs::write(&path, "alpha beta\nAlpha\n").unwrap();
+    let mut previews = SearchController::new();
+    let mut preview_result = SearchResult::default();
+    preview_result.set_model_matches(0, &path, &lines, &[range(0, 0, 5), range(1, 0, 5)]);
+    previews.result = preview_result;
+    previews.open_replace_previews.insert(path.clone(), String::new());
+    let updated = previews.update_replace_previews(&replacement, false, &|source: &Path| std::fs::read_to_string(source).ok().map(|text| text.split('\n').map(str::to_string).collect::<Vec<String>>()));
+    assert_eq!(updated, vec![path.clone()]);
+    assert_eq!(previews.open_replace_previews[&path], "omega beta\nomega\n");
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+fn folder_search_patterns_and_file_types() {
+    let root = temp_dir("folders");
+    let app = root.join("app");
+    let sub = app.join("sub");
+    let lib = root.join("lib");
+    let other_app = root.join("other").join("app");
+    std::fs::create_dir_all(&sub).unwrap();
+    std::fs::create_dir_all(&lib).unwrap();
+    std::fs::create_dir_all(&other_app).unwrap();
+    let folders = [WorkspaceFolder { path: app.as_path(), name: "app" }];
+    let workspace = Workspace { folders: &folders, single_folder: true, home: None };
+    let is_dir = |path: &Path| path.is_dir();
+
+    assert_eq!(search_with_folder(&[sub.clone()], true, &workspace, None, &is_dir), FolderSearchAction::SetInput { field: SearchField::Include, value: "./sub".to_string() });
+    assert_eq!(search_with_folder(&[sub.join("x.txt")], false, &workspace, None, &is_dir), FolderSearchAction::SetInput { field: SearchField::Exclude, value: "./sub".to_string() });
+    assert_eq!(search_with_folder(&[app.clone()], true, &workspace, None, &is_dir), FolderSearchAction::ClearInclude);
+    match search_with_folder(&[sub.clone()], true, &workspace, Some("newEditor"), &is_dir) {
+        FolderSearchAction::OpenSearchEditor { arguments, location } => {
+            assert_eq!(location, "new");
+            assert_eq!(arguments["filesToInclude"].as_str(), Some("./sub"));
+            assert_eq!(arguments["showIncludesExcludes"].as_bool(), Some(true));
+            assert_eq!(arguments["location"].as_str(), Some("new"));
+            assert!(arguments["filesToExclude"].is_null());
+        }
+        other => panic!("not a search editor action: {other:?}"),
+    }
+    match search_with_folder(&[sub.clone()], false, &workspace, Some("reuseEditor"), &is_dir) {
+        FolderSearchAction::OpenSearchEditor { arguments, location } => {
+            assert_eq!(location, "reuse");
+            assert_eq!(arguments["filesToExclude"].as_str(), Some("./sub"));
+            assert_eq!(arguments["location"].as_str(), Some("reuse"));
+        }
+        other => panic!("not a search editor action: {other:?}"),
+    }
+
+    let multi_folders = [WorkspaceFolder { path: app.as_path(), name: "app" }, WorkspaceFolder { path: lib.as_path(), name: "lib" }];
+    let multi = Workspace { folders: &multi_folders, single_folder: false, home: None };
+    assert_eq!(search_with_folder(&[sub.clone()], true, &multi, None, &is_dir), FolderSearchAction::SetInput { field: SearchField::Include, value: "./app/sub".to_string() });
+    let duplicate_folders = [WorkspaceFolder { path: app.as_path(), name: "app" }, WorkspaceFolder { path: other_app.as_path(), name: "app" }];
+    let duplicate = Workspace { folders: &duplicate_folders, single_folder: false, home: None };
+    assert_eq!(
+        search_with_folder(&[sub.clone()], true, &duplicate, None, &is_dir),
+        FolderSearchAction::SetInput { field: SearchField::Include, value: sub.to_string_lossy().into_owned() }
+    );
+
+    assert_eq!(extract_search_file_pattern("a.txt"), "*.txt");
+    assert_eq!(extract_search_file_pattern("a.tar.gz"), "*.tar.gz");
+    assert_eq!(extract_search_file_pattern("README"), "README");
+    assert_eq!(merge_search_pattern_if_not_exists("", "*.rs"), "*.rs");
+    assert_eq!(merge_search_pattern_if_not_exists("  ", "*.rs"), "*.rs");
+    assert_eq!(merge_search_pattern_if_not_exists("*.ts, *.rs", "*.rs"), "*.ts, *.rs");
+    assert_eq!(merge_search_pattern_if_not_exists("*.ts", "*.rs"), "*.ts, *.rs");
+
+    let mut search = SearchController::new();
+    assert!(search.modify_search_file_type_pattern(Path::new("/w/a.txt"), true));
+    assert_eq!(search.exclude, "*.txt");
+    assert!(search.details_visible);
+    assert!(!search.modify_search_file_type_pattern(Path::new("/w/b.txt"), true));
+    assert_eq!(search.exclude, "*.txt");
+    assert!(search.modify_search_file_type_pattern(Path::new("/w/b.rs"), false));
+    assert_eq!(search.include, "*.rs");
+    let mut search = SearchController::new();
+    search.include = "*.ts".to_string();
+    assert!(search.modify_search_file_type_pattern(Path::new("/w/c.rs"), false));
+    assert_eq!(search.include, "*.ts, *.rs");
+    std::fs::remove_dir_all(&root).unwrap();
+}
+
+fn input_keys_and_message_links() {
+    let folders: Vec<PathBuf> = Vec::new();
+    let mut search = SearchController::new();
+    search.focus_search_input(SearchField::Query);
+    assert_eq!(search.search_input_key(SearchField::Query, InputKey::plain("enter"), &folders, None), InputKeyResult::Search(SearchTrigger { preserve_focus: true, delay_ms: None }));
+    assert_eq!(search.search_input_key(SearchField::Query, InputKey::ctrl("enter"), &folders, None), InputKeyResult::InsertNewline);
+    assert_eq!(search.search_input_key(SearchField::Replace, InputKey::ctrl("enter"), &folders, None), InputKeyResult::InsertNewline);
+    assert_eq!(search.search_input_key(SearchField::Include, InputKey::ctrl("enter"), &folders, None), InputKeyResult::Unhandled);
+    assert_eq!(search.search_input_key(SearchField::Query, InputKey::plain("x"), &folders, None), InputKeyResult::Unhandled);
+
+    assert_eq!(search.search_input_key(SearchField::Query, InputKey::plain("escape"), &folders, None), InputKeyResult::Cancel { focus: false });
+    assert!(!search.cancel_requested);
+    search.state = SearchUiState::Searching;
+    assert_eq!(search.search_input_key(SearchField::Query, InputKey::plain("escape"), &folders, None), InputKeyResult::Cancel { focus: true });
+    assert!(search.cancel_requested);
+    assert_eq!(search.search_input_key(SearchField::Include, InputKey::plain("escape"), &folders, None), InputKeyResult::Cancel { focus: false });
+    search.state = SearchUiState::Idle;
+    search.cancel_requested = false;
+
+    search.details_visible = true;
+    search.replace_active = true;
+    search.focus_search_input(SearchField::Query);
+    assert_eq!(search.search_input_key(SearchField::Query, InputKey::plain("tab"), &folders, None), InputKeyResult::Focus(SearchFocus::Input(SearchField::Replace)));
+    assert_eq!(search.search_input_key(SearchField::Replace, InputKey::plain("tab"), &folders, None), InputKeyResult::Focus(SearchFocus::Input(SearchField::Include)));
+    assert_eq!(search.search_input_key(SearchField::Include, InputKey::plain("tab"), &folders, None), InputKeyResult::Focus(SearchFocus::Input(SearchField::Exclude)));
+    assert_eq!(search.search_input_key(SearchField::Exclude, InputKey::plain("tab"), &folders, None), InputKeyResult::Focus(SearchFocus::Input(SearchField::Exclude)));
+    search.result.set_model_matches(0, Path::new("/w/a.txt"), &["alpha".to_string()], &[range(0, 0, 5)]);
+    assert_eq!(search.search_input_key(SearchField::Exclude, InputKey::plain("tab"), &folders, None), InputKeyResult::Focus(SearchFocus::Results));
+    let backwards = InputKey { key: "tab", ctrl: false, alt: false, shift: true, platform: false };
+    assert_eq!(search.search_input_key(SearchField::Query, backwards, &folders, None), InputKeyResult::Focus(SearchFocus::Input(SearchField::Exclude)));
+
+    let mut search = SearchController::new();
+    search.include = "src".to_string();
+    search.exclude = "vendor".to_string();
+    search.only_open_editors = true;
+    assert_eq!(search.search_message_link(MessageLink::SearchAgain, true), SearchCommand::TriggerSearch { preserve_focus: false });
+    assert_eq!(search.search_message_link(MessageLink::SearchAgainInAllFiles, true), SearchCommand::TriggerSearch { preserve_focus: false });
+    assert!(search.include.is_empty() && search.exclude.is_empty() && !search.only_open_editors);
+    assert_eq!(search.search_message_link(MessageLink::OpenSettings, true), SearchCommand::OpenSettings { workspace: true, query: SETTINGS_QUERY });
+    assert_eq!(search.search_message_link(MessageLink::OpenSettings, false), SearchCommand::OpenSettings { workspace: false, query: SETTINGS_QUERY });
+    assert_eq!(search.search_message_link(MessageLink::EnableExcludes, true), SearchCommand::TriggerSearch { preserve_focus: true });
+    assert!(search.details_visible && search.use_excludes_and_ignore_files);
+    search.only_open_editors = true;
+    search.details_visible = false;
+    assert_eq!(search.search_message_link(MessageLink::DisableOpenEditors, true), SearchCommand::TriggerSearch { preserve_focus: true });
+    assert!(search.details_visible && !search.only_open_editors);
+    assert_eq!(search.search_message_link(MessageLink::OpenInEditor, true), SearchCommand::OpenSearchEditor);
+    assert_eq!(search.search_message_link(MessageLink::OpenFolder, true), SearchCommand::OpenFolder);
+    assert_eq!(message_text(&[MessagePart::Text("x ".to_string()), MessagePart::Link(MessageLink::SearchAgain)]), "x [Search again]");
+}
+
+pub fn run() {
+    validation_and_search_on_type_delays();
+    history_round_trip_and_navigation();
+    context_keys_and_command_availability();
+    parameters_options_and_focus();
+    text_query_builds_and_reports_missing_folders();
+    search_session_results_and_messages();
+    open_editor_matches_and_model_changes();
+    rows_focus_navigation_and_copy();
+    replacements_and_row_actions();
+    replace_preview_and_disk_plan_apply();
+    folder_search_patterns_and_file_types();
+    input_keys_and_message_links();
+}
