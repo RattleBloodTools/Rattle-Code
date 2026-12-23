@@ -1,0 +1,120 @@
+//! terminalGroup.ts: the panel's set of terminals, active index and split/kill.
+
+use std::path::PathBuf;
+
+use crate::terminal_instance::{TerminalInstance, TerminalStatus};
+
+pub const PANEL_TAB_TERMINAL: usize = 3;
+
+pub struct TerminalGroup {
+    pub instances: Vec<TerminalInstance>,
+    pub active: usize,
+    next_id: u32,
+}
+
+impl Default for TerminalGroup {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl TerminalGroup {
+    pub fn new() -> Self {
+        TerminalGroup {
+            instances: Vec::new(),
+            active: 0,
+            next_id: 1,
+        }
+    }
+
+    pub fn ensure(&mut self, cwd: PathBuf) -> &mut TerminalInstance {
+        if self.instances.is_empty() {
+            self.create(cwd, "bash".into());
+        }
+        self.active_mut()
+    }
+
+    pub fn create(&mut self, cwd: PathBuf, shell: String) -> u32 {
+        let id = self.next_id;
+        self.next_id += 1;
+        let mut instance = TerminalInstance::new(id, cwd, shell);
+        instance.prompt();
+        self.instances.push(instance);
+        self.active = self.instances.len() - 1;
+        id
+    }
+
+    pub fn active(&self) -> Option<&TerminalInstance> {
+        self.instances.get(self.active)
+    }
+
+    pub fn active_mut(&mut self) -> &mut TerminalInstance {
+        if self.instances.is_empty() {
+            self.create(PathBuf::from("."), "bash".into());
+        }
+        let index = self.active.min(self.instances.len() - 1);
+        self.active = index;
+        &mut self.instances[index]
+    }
+
+    pub fn set_active(&mut self, index: usize) {
+        if index < self.instances.len() {
+            self.active = index;
+        }
+    }
+
+    pub fn next(&mut self) {
+        if self.instances.is_empty() {
+            return;
+        }
+        self.active = (self.active + 1) % self.instances.len();
+    }
+
+    pub fn previous(&mut self) {
+        if self.instances.is_empty() {
+            return;
+        }
+        self.active = if self.active == 0 {
+            self.instances.len() - 1
+        } else {
+            self.active - 1
+        };
+    }
+
+    pub fn kill(&mut self, index: usize) -> Option<TerminalInstance> {
+        if index >= self.instances.len() {
+            return None;
+        }
+        let killed = self.instances.remove(index);
+        if self.instances.is_empty() {
+            self.active = 0;
+        } else {
+            self.active = self.active.min(self.instances.len() - 1);
+        }
+        Some(killed)
+    }
+
+    pub fn kill_active(&mut self) -> Option<TerminalInstance> {
+        self.kill(self.active)
+    }
+
+    pub fn type_char(&mut self, ch: char) {
+        self.active_mut().type_char(ch);
+    }
+
+    pub fn titles(&self) -> Vec<(u32, String, bool)> {
+        self.instances
+            .iter()
+            .enumerate()
+            .map(|(index, instance)| (instance.id, instance.title.clone(), index == self.active))
+            .collect()
+    }
+
+    pub fn visible_text(&self) -> Vec<String> {
+        self.active().map(|instance| instance.buffer.visible_text()).unwrap_or_default()
+    }
+
+    pub fn status(&self) -> Option<TerminalStatus> {
+        self.active().map(|instance| instance.status)
+    }
+}

@@ -1,0 +1,78 @@
+use super::*;
+use crate::output::Content;
+
+fn registers_and_activates() {
+    let mut panel = OutputPanel::new();
+    panel.register_channel("rattle", "Rattle Code");
+    panel.register_channel("ext", "Extension Host");
+    panel.set_active("ext");
+    assert_eq!(panel.active_channel().map(|c| c.id.as_str()), Some("ext"));
+    let labels = panel.channel_labels();
+    assert_eq!(labels.len(), 2);
+    assert!(labels.iter().any(|(_, label, active)| label == "Extension Host" && *active));
+}
+
+fn append_and_reset() {
+    let mut panel = OutputPanel::new();
+    panel.append(Content::Append("hello\n".into()));
+    panel.append(Content::Append("world\n".into()));
+    assert_eq!(panel.lines().len(), 3);
+    panel.append(Content::Reset("only\n".into()));
+    assert!(panel.lines()[0].starts_with("only"));
+}
+
+fn filter_text() {
+    let mut panel = OutputPanel::new();
+    panel.append(Content::Append("error boom\ninfo ok\nwarn slow\n".into()));
+    panel.filter.set_value("error".into());
+    let visible = panel.visible_lines();
+    assert_eq!(visible.len(), 1);
+    assert!(visible[0].contains("error"));
+}
+
+fn filter_levels() {
+    let mut panel = OutputPanel::new();
+    panel.append(Content::Append("[error] a\n[warn] b\n[info] c\nplain\n".into()));
+    panel.toggle_level(5);
+    let visible = panel.visible_lines();
+    assert!(!visible.iter().any(|line| line.contains("error")));
+    assert!(visible.iter().any(|line| line.contains("plain")));
+}
+
+fn clear_empties() {
+    let mut panel = OutputPanel::new();
+    panel.append(Content::Append("x\n".into()));
+    panel.clear();
+    assert!(panel.lines().is_empty());
+}
+
+fn scroll_lock() {
+    let mut panel = OutputPanel::new();
+    assert!(!panel.scroll_lock);
+    panel.toggle_scroll_lock();
+    assert!(panel.scroll_lock);
+}
+
+fn duplicate_channel_ignored() {
+    let mut panel = OutputPanel::new();
+    panel.register_channel("rattle", "A");
+    panel.register_channel("rattle", "B");
+    assert_eq!(panel.output.channels.len(), 1);
+}
+
+fn view_id() {
+    assert_eq!(OUTPUT_VIEW_ID, "workbench.panel.output");
+    assert!(POLL_INTERVAL_MS >= 100);
+    assert!(ROW_HEIGHT > 0.0);
+}
+
+pub fn run() {
+    registers_and_activates();
+    append_and_reset();
+    filter_text();
+    filter_levels();
+    clear_empties();
+    scroll_lock();
+    duplicate_channel_ignored();
+    view_id();
+}

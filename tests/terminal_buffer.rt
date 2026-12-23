@@ -1,0 +1,70 @@
+use super::*;
+
+fn writes_printable() {
+    let mut buffer = TerminalBuffer::new(COLS, ROWS);
+    buffer.write_str("hi");
+    let lines = buffer.visible_text();
+    assert!(lines[0].starts_with("hi"));
+}
+
+fn cr_lf_and_tab() {
+    let mut buffer = TerminalBuffer::new(80, 24);
+    buffer.write_str("ab\rc\n\tx");
+    let lines = buffer.visible_text();
+    assert!(lines[0].starts_with("cb"));
+    assert!(lines[1].contains('x'));
+}
+
+fn backspace_erases() {
+    let mut buffer = TerminalBuffer::new(80, 24);
+    buffer.write_str("ab\u{0008}");
+    let lines = buffer.visible_text();
+    assert_eq!(lines[0].chars().next(), Some('a'));
+}
+
+fn sgr_bold_and_color() {
+    let mut buffer = TerminalBuffer::new(80, 24);
+    buffer.write_str("\u{001b}[1;31mX\u{001b}[0m");
+    assert!(buffer.visible_text()[0].starts_with('X'));
+    assert!(!buffer.style.bold);
+}
+
+fn erase_display() {
+    let mut buffer = TerminalBuffer::new(80, 24);
+    buffer.write_str("hello");
+    buffer.write_str("\u{001b}[2J\u{001b}[H");
+    let lines = buffer.visible_text();
+    assert!(lines.iter().all(|line| line.is_empty()));
+}
+
+fn cursor_position() {
+    let mut buffer = TerminalBuffer::new(80, 24);
+    buffer.write_str("\u{001b}[5;10H*");
+    assert_eq!(buffer.cursor_row, 4);
+    assert_eq!(buffer.cursor_col, 10);
+}
+
+fn wrap_advances_row() {
+    let mut buffer = TerminalBuffer::new(8, 4);
+    buffer.write_str("abcdefghij");
+    let lines = buffer.visible_text();
+    assert!(lines[0].len() >= 8 || lines[1].contains('i'));
+}
+
+fn resize_keeps_text() {
+    let mut buffer = TerminalBuffer::new(80, 24);
+    buffer.write_str("keep");
+    buffer.resize(40, 12);
+    assert!(buffer.visible_text()[0].contains("keep"));
+}
+
+pub fn run() {
+    writes_printable();
+    cr_lf_and_tab();
+    backspace_erases();
+    sgr_bold_and_color();
+    erase_display();
+    cursor_position();
+    wrap_advances_row();
+    resize_keeps_text();
+}

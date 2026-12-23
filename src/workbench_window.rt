@@ -15,11 +15,15 @@ use crate::search_view_model::SearchField;
 use crate::theme_kind::ThemeKind;
 use crate::breadcrumbs_bar::BreadcrumbsBar;
 use crate::editor_hover;
+use crate::editor_tabs::{hit_close, hit_tab, tab_layouts, EditorTab, EditorTabBar};
 use crate::explorer_surface::ExplorerSurface;
 use crate::explorer_tree::ExplorerTree;
 use crate::goto_navigation::{GotoKind, GotoSession};
 use crate::hover_widget::HoverWidget;
+use crate::output::Content;
+use crate::output_panel::OutputPanel;
 use crate::suggest_widget::VISIBLE_ITEMS;
+use crate::terminal_group::TerminalGroup;
 use crate::workbench_layout::{Arrangement, Grid, Part, PartSizes, Position};
 use crate::workbench_session::WorkbenchSession;
 
@@ -307,6 +311,10 @@ pub struct WelcomeState {
     pub breadcrumbs: BreadcrumbsBar,
     pub hover: Option<HoverWidget>,
     pub goto: Option<GotoSession>,
+    pub tab_bar: EditorTabBar,
+    pub output_panel: OutputPanel,
+    pub terminals: TerminalGroup,
+    pub terminal_focus: bool,
 }
 
 impl WelcomeState {
@@ -346,6 +354,10 @@ impl WelcomeState {
             breadcrumbs: BreadcrumbsBar::new(),
             hover: None,
             goto: None,
+            tab_bar: EditorTabBar::new(),
+            output_panel: OutputPanel::new(),
+            terminals: TerminalGroup::new(),
+            terminal_focus: false,
         }
     }
 
@@ -353,6 +365,7 @@ impl WelcomeState {
         self.explorer.open_root(std::path::PathBuf::from(&dir));
         self.sync_entries_from_tree();
         self.search_files = read_workspace_files(&dir);
+        let workspace = dir.clone();
         self.workspace_dir = Some(dir);
         self.selected_entry = None;
         self.open_file = None;
@@ -368,6 +381,12 @@ impl WelcomeState {
         self.explorer_expanded = true;
         self.show_sidebar = true;
         self.active_activity = 0;
+        self.tab_bar = EditorTabBar::new();
+        self.output_panel.register_channel("rattle", "Rattle Code");
+        self.output_panel.set_active("rattle");
+        self.output_panel.append(Content::Append(format!("Opened workspace {workspace}\n")));
+        self.terminals = TerminalGroup::new();
+        self.terminals.create(std::path::PathBuf::from(workspace), "bash".into());
         self.status_text = "Workspace opened".to_string();
     }
 
@@ -412,6 +431,10 @@ impl WelcomeState {
                 self.find_field = None;
                 self.search_focused = false;
                 self.hover = None;
+                let mut tab = EditorTab::from_path(&absolute, false);
+                tab.preview = true;
+                self.tab_bar.bar_width = self.width.saturating_sub(80) as f32;
+                self.tab_bar.open(tab);
                 self.refresh_editor_status();
                 self.sync_breadcrumbs();
             }
@@ -424,7 +447,23 @@ impl WelcomeState {
         self.open_file = None;
         self.editor_lines.clear();
         self.find_field = None;
+        self.tab_bar.open(EditorTab::untitled(false));
         self.refresh_editor_status();
+    }
+
+    pub fn activate_tab(&mut self, index: usize) {
+        self.tab_bar.activate(index);
+        let Some(tab) = self.tab_bar.tabs.get(index).cloned() else { return };
+        if tab.uri == "untitled:1" {
+            if self.session.as_ref().is_none_or(|session| !session.is_untitled()) {
+                self.session = Some(EditorSession::new_untitled());
+                self.open_file = None;
+                self.editor_lines.clear();
+            }
+            self.refresh_editor_status();
+            return;
+        }
+        self.open_path(&tab.uri);
     }
 
     pub fn refresh_editor_status(&mut self) {
@@ -555,6 +594,8 @@ pub enum HitTarget {
     Walkthrough(usize),
     StartAction(usize),
     EditorCanvas,
+    EditorTab(usize),
+    EditorTabClose(usize),
     FindField(FindField),
     FindClose,
     PaletteRow(usize),
@@ -748,6 +789,17 @@ pub fn hit_test(state: &WelcomeState, x: u32, y: u32) -> Option<HitTarget> {
         }
     }
 
+    if boxes.editor.contains(x, y) && y < boxes.editor.y + TAB_H {
+        let local_x = (x.saturating_sub(boxes.editor.x)) as f32;
+        let layouts = tab_layouts(&state.tab_bar.tabs, boxes.editor.w as f32, state.tab_bar.sizing, state.tab_bar.scroll);
+        if let Some(index) = hit_close(&layouts, local_x) {
+            return Some(HitTarget::EditorTabClose(index));
+        }
+        if let Some(index) = hit_tab(&layouts, local_x) {
+            return Some(HitTarget::EditorTab(index));
+        }
+    }
+
     // Welcome page inside Editor part
     if boxes.editor.contains(x, y) && y >= boxes.editor.y + TAB_H {
         if state.session.is_some() {
@@ -845,7 +897,22 @@ pub fn handle_click(state: &mut WelcomeState, x: u32, y: u32) -> bool {
             let tabs = ["Problems", "Output", "Debug Console", "Terminal"];
             if idx < tabs.len() {
                 state.show_panel = true;
+                state.terminal_focus = idx == 3;
                 state.status_text = format!("Panel: {}", tabs[idx]);
+            }
+        }
+        Some(HitTarget::EditorTab(index)) => {
+            state.activate_tab(index);
+        }
+        Some(HitTarget::EditorTabClose(index)) => {
+            state.tab_bar.close(index);
+            if let Some(next) = state.tab_bar.active_index() {
+                state.activate_tab(next);
+            } else {
+                state.session = None;
+                state.open_file = None;
+                state.editor_lines.clear();
+                state.status_text = "Closed editor".to_string();
             }
         }
         Some(HitTarget::OpenFolderButton) => {
@@ -1033,7 +1100,14 @@ fn close_active_editor(state: &mut WelcomeState) {
     state.open_file = None;
     state.editor_lines.clear();
     state.find_field = None;
-    state.status_text = "Closed editor".to_string();
+    if let Some(index) = state.tab_bar.active_index() {
+        state.tab_bar.close(index);
+    }
+    if let Some(index) = state.tab_bar.active_index() {
+        state.activate_tab(index);
+    } else {
+        state.status_text = "Closed editor".to_string();
+    }
 }
 
 fn execute_workbench_command(state: &mut WelcomeState, id: &str) {
@@ -1639,6 +1713,35 @@ fn handle_global_shortcut(state: &mut WelcomeState, symbol: u32, modifiers: u16)
         execute_workbench_command(state, "editor.action.startFindReplaceAction");
         return true;
     }
+    if control && (symbol == 0x0060 || key == Some('`')) {
+        state.show_panel = true;
+        state.panel_tab = 3;
+        state.terminal_focus = true;
+        let cwd = state
+            .workspace_dir
+            .as_deref()
+            .map(std::path::PathBuf::from)
+            .unwrap_or_else(|| std::path::PathBuf::from("."));
+        state.terminals.ensure(cwd);
+        state.status_text = "Terminal".to_string();
+        return true;
+    }
+    if control && symbol == 0xff09 {
+        if shift {
+            if let Some(index) = state.tab_bar.active_index() {
+                let len = state.tab_bar.tabs.len();
+                if len > 0 {
+                    state.activate_tab((index + len - 1) % len);
+                }
+            }
+        } else if let Some(index) = state.tab_bar.active_index() {
+            let len = state.tab_bar.tabs.len();
+            if len > 0 {
+                state.activate_tab((index + 1) % len);
+            }
+        }
+        return true;
+    }
     if symbol == 0xffc0 || control && key == Some('g') {
         execute_workbench_command(state, if shift { "editor.action.previousMatchFindAction" } else { "editor.action.nextMatchFindAction" });
         return true;
@@ -1814,6 +1917,39 @@ fn handle_explorer_key(state: &mut WelcomeState, symbol: u32, modifiers: u16) ->
     true
 }
 
+fn handle_terminal_key(state: &mut WelcomeState, symbol: u32, modifiers: u16) -> bool {
+    if !state.terminal_focus || !state.show_panel || state.panel_tab != 3 {
+        return false;
+    }
+    let control = modifiers & 0x0004 != 0;
+    if control && symbol_char(symbol).map(|c| c.to_ascii_lowercase()) == Some('c') {
+        state.terminals.type_char('\u{0003}');
+        return true;
+    }
+    match symbol {
+        0xff1b => {
+            state.terminal_focus = false;
+            return true;
+        }
+        0xff08 | 0xffff => {
+            state.terminals.type_char('\u{0008}');
+            return true;
+        }
+        0xff0d => {
+            state.terminals.type_char('\r');
+            return true;
+        }
+        _ => {}
+    }
+    if let Some(ch) = symbol_char(symbol) {
+        if !control {
+            state.terminals.type_char(ch);
+            return true;
+        }
+    }
+    false
+}
+
 fn handle_key_press(state: &mut WelcomeState, symbol: u32, modifiers: u16) -> bool {
     if state.palette.is_some() {
         return handle_palette_key(state, symbol, modifiers);
@@ -1825,6 +1961,9 @@ fn handle_key_press(state: &mut WelcomeState, symbol: u32, modifiers: u16) -> bo
         return true;
     }
     if handle_global_shortcut(state, symbol, modifiers) {
+        return true;
+    }
+    if handle_terminal_key(state, symbol, modifiers) {
         return true;
     }
     if state.session.is_some() && !state.search_focused {
@@ -2358,31 +2497,37 @@ fn draw_editor_part(
     fill_rgb(frame, fw, fh, rect.x, rect.y, rect.w, TAB_H, pal.shell_bg);
     fill_rgb(frame, fw, fh, rect.x, rect.y + TAB_H - 1, rect.w, 1, pal.border);
 
-    let tab_w = 126u32.min(rect.w);
-    fill_rgb(frame, fw, fh, rect.x, rect.y, tab_w, TAB_H, pal.editor_bg);
-    fill_rgb(frame, fw, fh, rect.x, rect.y, tab_w, 2, pal.accent);
-    fill_rgb(frame, fw, fh, rect.x + tab_w.saturating_sub(1), rect.y, 1, TAB_H, pal.border);
-    if let Some(path) = state.open_file.as_deref() {
-        draw_file_icon(frame, fw, fh, rect.x + 14, rect.y + 11, file_color(path, pal));
-    } else if logo_w > 0 && logo_h > 0 {
-        blit_scaled(frame, fw, fh, logo, logo_w, logo_h, rect.x + 12, rect.y + 10, 14, 14);
-    } else {
-        draw_logo_mark(frame, fw, fh, rect.x + 12, rect.y + 10, 14, pal);
-    }
-    let tab_title = match &state.session {
-        Some(session) => {
-            let mut title = session.title();
-            if session.is_dirty() {
-                title.push('*');
-            }
-            title
+    if state.tab_bar.tabs.is_empty() {
+        let tab_w = 126u32.min(rect.w);
+        fill_rgb(frame, fw, fh, rect.x, rect.y, tab_w, TAB_H, pal.editor_bg);
+        fill_rgb(frame, fw, fh, rect.x, rect.y, tab_w, 2, pal.accent);
+        if logo_w > 0 && logo_h > 0 {
+            blit_scaled(frame, fw, fh, logo, logo_w, logo_h, rect.x + 12, rect.y + 10, 14, 14);
+        } else {
+            draw_logo_mark(frame, fw, fh, rect.x + 12, rect.y + 10, 14, pal);
         }
-        None => state.open_file.as_deref().and_then(|path| path.rsplit('/').next()).unwrap_or("Welcome").to_string(),
-    };
-    text_rgb(frame, fw, fh, &clip_label(&tab_title, tab_w.saturating_sub(42) as usize / 6), rect.x + 34, rect.y + 13, 1, pal.fg_primary);
-    if state.session.is_some() && !state.breadcrumbs.items.is_empty() {
-        let crumb = state.breadcrumbs.trail_label();
-        text_rgb(frame, fw, fh, &clip_label(&crumb, rect.w.saturating_sub(tab_w + 24) as usize / 6), rect.x + tab_w + 10, rect.y + 13, 1, pal.fg_muted);
+        text_rgb(frame, fw, fh, "Welcome", rect.x + 34, rect.y + 13, 1, pal.fg_primary);
+    } else {
+        let layouts = tab_layouts(&state.tab_bar.tabs, rect.w as f32, state.tab_bar.sizing, state.tab_bar.scroll);
+        for (index, layout) in layouts.iter().enumerate() {
+            if layout.x + layout.width <= 0.0 || layout.x >= rect.w as f32 {
+                continue;
+            }
+            let x = rect.x + layout.x.max(0.0) as u32;
+            let w = layout.width.max(1.0) as u32;
+            let tab = &state.tab_bar.tabs[index];
+            let bg = if tab.active { pal.editor_bg } else { pal.shell_bg };
+            fill_rgb(frame, fw, fh, x, rect.y, w.min(rect.w.saturating_sub(x.saturating_sub(rect.x))), TAB_H, bg);
+            if tab.active {
+                fill_rgb(frame, fw, fh, x, rect.y, w.min(rect.w.saturating_sub(x.saturating_sub(rect.x))), 2, pal.accent);
+            }
+            draw_file_icon(frame, fw, fh, x + 8, rect.y + 11, file_color(&tab.uri, pal));
+            let label = clip_label(&tab.label(), w.saturating_sub(36) as usize / 6);
+            text_rgb(frame, fw, fh, &label, x + 26, rect.y + 13, 1, if tab.active { pal.fg_primary } else { pal.fg_muted });
+            if w > 40 {
+                text_rgb(frame, fw, fh, "x", x + w.saturating_sub(14), rect.y + 13, 1, pal.fg_dim);
+            }
+        }
     }
 
     // Editor canvas
@@ -2560,12 +2705,64 @@ fn draw_bottom_panel(frame: &mut [u8], fw: u32, fh: u32, rect: Rect, pal: &Palet
         draw_problems_panel(frame, fw, fh, rect, pal, state);
         return;
     }
-    let message = match state.panel_tab {
-        1 => "Rattle Code output channel ready.",
-        2 => "Debug console is ready.",
-        _ => "Terminal host is not attached yet.",
-    };
-    text_rgb(frame, fw, fh, message, rect.x + 16, rect.y + 44, 1, pal.fg_muted);
+    if state.panel_tab == 1 {
+        draw_output_panel(frame, fw, fh, rect, pal, state);
+        return;
+    }
+    if state.panel_tab == 3 {
+        draw_terminal_panel(frame, fw, fh, rect, pal, state);
+        return;
+    }
+    text_rgb(frame, fw, fh, "Debug console is ready.", rect.x + 16, rect.y + 44, 1, pal.fg_muted);
+}
+
+fn draw_output_panel(frame: &mut [u8], fw: u32, fh: u32, rect: Rect, pal: &Palette, state: &WelcomeState) {
+    let labels = state.output_panel.channel_labels();
+    let mut x = rect.x + 16;
+    for (id, label, active) in labels {
+        let color = if active { pal.fg_primary } else { pal.fg_muted };
+        text_rgb(frame, fw, fh, &label, x, rect.y + 36, 1, color);
+        let _ = id;
+        x += text_width(&label, 1) + 16;
+    }
+    let lines = state.output_panel.visible_lines();
+    if lines.is_empty() {
+        text_rgb(frame, fw, fh, "Rattle Code output channel ready.", rect.x + 16, rect.y + 56, 1, pal.fg_muted);
+        return;
+    }
+    let mut y = rect.y + 54;
+    let max_y = rect.y + rect.h.saturating_sub(8);
+    for line in lines.iter().take(24) {
+        if y + 14 > max_y {
+            break;
+        }
+        text_rgb(frame, fw, fh, &clip_label(line, rect.w.saturating_sub(28) as usize / 6), rect.x + 16, y, 1, pal.fg_text);
+        y += 14;
+    }
+}
+
+fn draw_terminal_panel(frame: &mut [u8], fw: u32, fh: u32, rect: Rect, pal: &Palette, state: &WelcomeState) {
+    let titles = state.terminals.titles();
+    let mut x = rect.x + 16;
+    for (_id, title, active) in titles {
+        let color = if active { pal.fg_primary } else { pal.fg_muted };
+        text_rgb(frame, fw, fh, &title, x, rect.y + 36, 1, color);
+        x += text_width(&title, 1) + 16;
+    }
+    let lines = state.terminals.visible_text();
+    let mut y = rect.y + 54;
+    let max_y = rect.y + rect.h.saturating_sub(8);
+    if lines.is_empty() {
+        text_rgb(frame, fw, fh, "bash", rect.x + 16, y, 1, pal.fg_muted);
+        return;
+    }
+    for line in lines.iter() {
+        if y + 14 > max_y {
+            break;
+        }
+        text_rgb(frame, fw, fh, &clip_label(line, rect.w.saturating_sub(28) as usize / 6), rect.x + 16, y, 1, pal.green);
+        y += 14;
+    }
 }
 
 fn draw_problems_panel(frame: &mut [u8], fw: u32, fh: u32, rect: Rect, pal: &Palette, state: &WelcomeState) {
