@@ -319,3 +319,4 @@ pub mod editor_tabs;
 pub mod output_panel;
 pub mod terminal_buffer;
 pub mod terminal_instance;
+pub mod terminal_group;
