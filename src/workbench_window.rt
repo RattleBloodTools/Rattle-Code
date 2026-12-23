@@ -13,6 +13,13 @@ use crate::input_box::Motion as InputMotion;
 use crate::quick_input::{Entry as QuickEntry, Focus as QuickFocus, Item as QuickItem, Kind as QuickKind, QuickInput};
 use crate::search_view_model::SearchField;
 use crate::theme_kind::ThemeKind;
+use crate::breadcrumbs_bar::BreadcrumbsBar;
+use crate::editor_hover;
+use crate::explorer_surface::ExplorerSurface;
+use crate::explorer_tree::ExplorerTree;
+use crate::goto_navigation::{GotoKind, GotoSession};
+use crate::hover_widget::HoverWidget;
+use crate::suggest_widget::VISIBLE_ITEMS;
 use crate::workbench_layout::{Arrangement, Grid, Part, PartSizes, Position};
 use crate::workbench_session::WorkbenchSession;
 
@@ -296,6 +303,10 @@ pub struct WelcomeState {
     pub save_prompt: Option<QuickInput>,
     pub interactions: WorkbenchSession,
     pub text_search_mode: bool,
+    pub explorer: ExplorerSurface,
+    pub breadcrumbs: BreadcrumbsBar,
+    pub hover: Option<HoverWidget>,
+    pub goto: Option<GotoSession>,
 }
 
 impl WelcomeState {
@@ -331,11 +342,16 @@ impl WelcomeState {
             save_prompt: None,
             interactions: WorkbenchSession::new(),
             text_search_mode: false,
+            explorer: ExplorerSurface::new(),
+            breadcrumbs: BreadcrumbsBar::new(),
+            hover: None,
+            goto: None,
         }
     }
 
     pub fn open_folder(&mut self, dir: String) {
-        self.entries = read_workspace_entries(&dir);
+        self.explorer.open_root(std::path::PathBuf::from(&dir));
+        self.sync_entries_from_tree();
         self.search_files = read_workspace_files(&dir);
         self.workspace_dir = Some(dir);
         self.selected_entry = None;
@@ -345,11 +361,29 @@ impl WelcomeState {
         self.find_field = None;
         self.palette = None;
         self.save_prompt = None;
+        self.hover = None;
+        self.goto = None;
+        self.breadcrumbs = BreadcrumbsBar::new();
         self.refresh_search_results();
         self.explorer_expanded = true;
         self.show_sidebar = true;
         self.active_activity = 0;
         self.status_text = "Workspace opened".to_string();
+    }
+
+    fn sync_entries_from_tree(&mut self) {
+        self.entries = self
+            .explorer
+            .rows()
+            .iter()
+            .map(|row| (row.is_dir, ExplorerTree::row_label(row)))
+            .collect();
+    }
+
+    fn sync_breadcrumbs(&mut self) {
+        let workspace = self.workspace_dir.as_deref().map(std::path::Path::new);
+        let resource = self.session.as_ref().and_then(|session| session.path.as_deref()).map(std::path::Path::new);
+        self.breadcrumbs.set_resource(workspace, resource);
     }
 
     fn refresh_search_results(&mut self) {
@@ -358,16 +392,28 @@ impl WelcomeState {
 
     fn open_path(&mut self, relative: &str) {
         let Some(root) = self.workspace_dir.as_deref() else { return };
-        let path = std::path::Path::new(root).join(relative);
-        let absolute = path.to_string_lossy().into_owned();
-        match EditorSession::open(&absolute) {
+        let path = std::path::Path::new(relative);
+        let absolute = if path.is_absolute() {
+            path.to_path_buf()
+        } else {
+            std::path::Path::new(root).join(relative)
+        };
+        let display = if let Ok(rel) = absolute.strip_prefix(root) {
+            rel.to_string_lossy().replace('\\', "/")
+        } else {
+            relative.to_string()
+        };
+        let absolute_s = absolute.to_string_lossy().into_owned();
+        match EditorSession::open(&absolute_s) {
             Ok(session) => {
-                self.open_file = Some(relative.to_string());
+                self.open_file = Some(display);
                 self.editor_lines = session.lines().to_vec();
                 self.session = Some(session);
                 self.find_field = None;
                 self.search_focused = false;
+                self.hover = None;
                 self.refresh_editor_status();
+                self.sync_breadcrumbs();
             }
             Err(error) => self.status_text = format!("Cannot open {relative}: {error}"),
         }
@@ -668,7 +714,7 @@ pub fn hit_test(state: &WelcomeState, x: u32, y: u32) -> Option<HitTarget> {
                     let list_y = sb.y + 60;
                     if y >= list_y {
                         let idx = ((y - list_y) / 22) as usize;
-                        if idx < state.entries.len() {
+                        if idx < state.explorer.rows().len() {
                             return Some(HitTarget::ExplorerEntry(idx));
                         }
                     }
@@ -814,13 +860,12 @@ pub fn handle_click(state: &mut WelcomeState, x: u32, y: u32) -> bool {
         }
         Some(HitTarget::ExplorerEntry(idx)) => {
             state.selected_entry = Some(idx);
-            if let Some((is_dir, name)) = state.entries.get(idx).map(|(is_dir, name)| (*is_dir, name.clone())) {
-                if is_dir {
-                    state.status_text = format!("Folder: {name}");
-                } else {
-                    state.open_path(&name);
-                }
+            if let Some(path) = state.explorer.click_row(idx) {
+                state.open_path(&path.to_string_lossy());
+            } else if let Some(row) = state.explorer.rows().get(idx) {
+                state.status_text = format!("Folder: {}", ExplorerTree::row_label(row));
             }
+            state.sync_entries_from_tree();
         }
         Some(HitTarget::SearchInput) => {
             state.search_focused = true;
@@ -880,6 +925,15 @@ pub fn handle_click(state: &mut WelcomeState, x: u32, y: u32) -> bool {
         }
         Some(HitTarget::EditorCanvas) => {
             place_editor_cursor(state, x, y);
+            if let Some(session) = &state.session {
+                let resource = session.path.clone();
+                state.hover = editor_hover::hover_for_editor(
+                    session.lines(),
+                    session.cursor(),
+                    resource.as_deref(),
+                    &state.interactions.markers,
+                );
+            }
         }
         Some(HitTarget::FindField(field)) => {
             state.find_field = Some(field);
@@ -1537,6 +1591,24 @@ fn handle_global_shortcut(state: &mut WelcomeState, symbol: u32, modifiers: u16)
         state.status_text = "Search in files".to_string();
         return true;
     }
+    if symbol == 0xffc9 {
+        if let Some(session) = &state.session {
+            let mut goto = GotoSession::search(GotoKind::Definition, session.lines(), session.cursor(), false);
+            if let Some(caret) = goto.caret() {
+                let line = caret.line;
+                let column = caret.column;
+                state.status_text = goto.status();
+                state.goto = Some(goto);
+                if let Some(session) = &mut state.session {
+                    session.place_cursor(line, column, false);
+                }
+            } else {
+                state.status_text = goto.status();
+                state.goto = Some(goto);
+            }
+        }
+        return true;
+    }
     if control && key == Some(' ') {
         let (prefix, text, caret) = match &state.session {
             Some(session) => (prefix_at_cursor(session), session.text(), session.cursor()),
@@ -1687,6 +1759,61 @@ fn handle_editor_key(state: &mut WelcomeState, symbol: u32, modifiers: u16) -> b
     }
 }
 
+fn handle_explorer_key(state: &mut WelcomeState, symbol: u32, modifiers: u16) -> bool {
+    if state.active_activity != 0 || state.explorer.tree.is_none() {
+        return false;
+    }
+    let control = modifiers & 0x0004 != 0;
+    let shift = modifiers & 0x0001 != 0;
+    if state.explorer.create_prompt().is_some() || state.explorer.rename_prompt().is_some() {
+        match symbol {
+            0xff1b => state.explorer.cancel_prompt(),
+            0xff0d => match state.explorer.confirm_prompt() {
+                Ok(_) => {
+                    state.sync_entries_from_tree();
+                    state.status_text = "Explorer updated".to_string();
+                }
+                Err(error) => state.status_text = error,
+            },
+            0xff08 | 0xffff => state.explorer.backspace_prompt(),
+            _ => {
+                let Some(character) = symbol_char(symbol) else { return true };
+                if !character.is_control() {
+                    state.explorer.type_prompt(character);
+                }
+            }
+        }
+        return true;
+    }
+    if symbol == 0xffbf {
+        state.explorer.begin_rename();
+        return true;
+    }
+    if control && shift && symbol_char(symbol) == Some('n') {
+        state.explorer.begin_create(true);
+        return true;
+    }
+    if state.session.is_some() {
+        return false;
+    }
+    let command = match symbol {
+        0xff54 => "list.focusDown",
+        0xff52 => "list.focusUp",
+        0xff51 => "list.collapse",
+        0xff53 => "list.expand",
+        0xff0d => "list.select",
+        _ => "",
+    };
+    if command.is_empty() {
+        return false;
+    }
+    if let Some(path) = state.explorer.run_list_command(command) {
+        state.open_path(&path.to_string_lossy());
+    }
+    state.sync_entries_from_tree();
+    true
+}
+
 fn handle_key_press(state: &mut WelcomeState, symbol: u32, modifiers: u16) -> bool {
     if state.palette.is_some() {
         return handle_palette_key(state, symbol, modifiers);
@@ -1705,6 +1832,9 @@ fn handle_key_press(state: &mut WelcomeState, symbol: u32, modifiers: u16) -> bo
             return true;
         }
     }
+    if handle_explorer_key(state, symbol, modifiers) {
+        return true;
+    }
     let control = modifiers & 0x0004 != 0;
     let shift = modifiers & 0x0001 != 0;
     let key = symbol_char(symbol).map(|character| character.to_ascii_lowercase());
@@ -1715,13 +1845,17 @@ fn handle_key_press(state: &mut WelcomeState, symbol: u32, modifiers: u16) -> bo
                 return true;
             }
             0xff54 => {
-                let count = 32;
+                let count = VISIBLE_ITEMS.max(1);
                 state.interactions.suggest.move_focus(1, count);
                 return true;
             }
             0xff52 => {
-                let count = 32;
+                let count = VISIBLE_ITEMS.max(1);
                 state.interactions.suggest.move_focus(-1, count);
+                return true;
+            }
+            0xff0d => {
+                state.interactions.hide_suggest();
                 return true;
             }
             _ => {}
@@ -2077,28 +2211,36 @@ fn draw_side_bar(frame: &mut [u8], fw: u32, fh: u32, rect: Rect, pal: &Palette, 
             }
             let mut y = rect.y + 62;
             let max_y = rect.y + rect.h.saturating_sub(12);
-            let max_chars = (rect.w.saturating_sub(48) / 6) as usize;
-            for (idx, (is_dir, name)) in state.entries.iter().enumerate() {
+            let rows = state.explorer.rows();
+            for (idx, row) in rows.iter().enumerate() {
                 if y + 18 > max_y {
                     break;
                 }
-                if state.selected_entry == Some(idx) {
+                if state.selected_entry == Some(idx) || state.explorer.focused_path().as_ref() == Some(&row.path) {
                     fill_rgb(frame, fw, fh, rect.x + 1, y.saturating_sub(4), rect.w.saturating_sub(2), 20, pal.selection_bg);
                 }
-                let mut label = name.clone();
+                let indent = (row.depth as u32) * 12;
+                let mut label = ExplorerTree::row_label(row);
+                let max_chars = (rect.w.saturating_sub(48 + indent) / 6) as usize;
                 if label.len() > max_chars && max_chars > 3 {
                     label.truncate(max_chars - 3);
                     label.push_str("...");
                 }
-                if *is_dir {
-                    draw_chevron(frame, fw, fh, rect.x + 12, y + 1, false, pal.fg_muted);
-                    draw_folder_icon(frame, fw, fh, rect.x + 22, y - 1, pal.link);
-                    text_rgb(frame, fw, fh, &label, rect.x + 38, y, 1, pal.fg_text);
+                if row.is_dir {
+                    draw_chevron(frame, fw, fh, rect.x + 12 + indent, y + 1, row.expanded, pal.fg_muted);
+                    draw_folder_icon(frame, fw, fh, rect.x + 22 + indent, y - 1, pal.link);
+                    text_rgb(frame, fw, fh, &label, rect.x + 38 + indent, y, 1, pal.fg_text);
                 } else {
-                    draw_file_icon(frame, fw, fh, rect.x + 22, y - 1, pal.fg_muted);
-                    text_rgb(frame, fw, fh, &label, rect.x + 38, y, 1, pal.fg_muted);
+                    draw_file_icon(frame, fw, fh, rect.x + 22 + indent, y - 1, pal.fg_muted);
+                    text_rgb(frame, fw, fh, &label, rect.x + 38 + indent, y, 1, pal.fg_muted);
                 }
                 y += 22;
+            }
+            if let Some(prompt) = state.explorer.create_prompt() {
+                let kind = if prompt.is_dir { "New folder" } else { "New file" };
+                text_rgb(frame, fw, fh, &format!("{kind}: {}", prompt.value), rect.x + 16, y, 1, pal.accent);
+            } else if let Some(rename) = state.explorer.rename_prompt() {
+                text_rgb(frame, fw, fh, &format!("Rename: {}", rename.value), rect.x + 16, y, 1, pal.accent);
             }
         }
     }
@@ -2238,6 +2380,10 @@ fn draw_editor_part(
         None => state.open_file.as_deref().and_then(|path| path.rsplit('/').next()).unwrap_or("Welcome").to_string(),
     };
     text_rgb(frame, fw, fh, &clip_label(&tab_title, tab_w.saturating_sub(42) as usize / 6), rect.x + 34, rect.y + 13, 1, pal.fg_primary);
+    if state.session.is_some() && !state.breadcrumbs.items.is_empty() {
+        let crumb = state.breadcrumbs.trail_label();
+        text_rgb(frame, fw, fh, &clip_label(&crumb, rect.w.saturating_sub(tab_w + 24) as usize / 6), rect.x + tab_w + 10, rect.y + 13, 1, pal.fg_muted);
+    }
 
     // Editor canvas
     let area = Rect {
@@ -2486,6 +2632,39 @@ fn draw_editor_overlays(frame: &mut [u8], fw: u32, fh: u32, pal: &Palette, state
         let hint = prompt.validation_message.clone().unwrap_or_else(|| "Enter to save  Esc to cancel".to_string());
         let hint_color = if prompt.validation_message.is_some() { pal.brand } else { pal.fg_muted };
         text_rgb(frame, fw, fh, &clip_label(&hint, rect.w.saturating_sub(32) as usize / 6), rect.x + 16, rect.y + 74, 1, hint_color);
+    }
+
+    if state.interactions.suggest.visible() {
+        let boxes = compute_boxes(state);
+        let x = boxes.editor.x + 90;
+        let y = boxes.editor.y + TAB_H + 40;
+        let w = 280u32.min(boxes.editor.w.saturating_sub(100));
+        let h = 22 * VISIBLE_ITEMS as u32 + 8;
+        draw_rounded_rect(frame, fw, fh, x, y, w, h, 4, pal.card_bg, pal.card_border);
+        let label = state.interactions.suggest.status_label(VISIBLE_ITEMS);
+        text_rgb(frame, fw, fh, &clip_label(&label, w.saturating_sub(16) as usize / 6), x + 8, y + 6, 1, pal.fg_muted);
+    }
+
+    if let Some(hover) = &state.hover {
+        if hover.visible && !hover.text.is_empty() {
+            let boxes = compute_boxes(state);
+            let lines = hover.lines();
+            let layout = hover.layout(
+                (boxes.editor.x as f32 + 90.0, boxes.editor.y as f32 + TAB_H as f32 + 40.0, 40.0, 20.0),
+                (fw as f32, fh as f32),
+                None,
+            );
+            let hx = layout.x.max(0.0) as u32;
+            let hy = layout.y.max(0.0) as u32;
+            let hw = layout.width.max(80.0) as u32;
+            let hh = layout.height.max(22.0) as u32;
+            draw_rounded_rect(frame, fw, fh, hx, hy, hw, hh, 4, pal.card_bg, pal.card_border);
+            let mut ly = hy + 6;
+            for line in lines.iter().take(8) {
+                text_rgb(frame, fw, fh, &clip_label(line, hw.saturating_sub(16) as usize / 6), hx + 8, ly, 1, pal.fg_text);
+                ly += 18;
+            }
+        }
     }
 
     if let Some(palette) = &state.palette {

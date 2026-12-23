@@ -1,0 +1,320 @@
+//! Expandable Explorer tree for the native window, without `FileTree`'s Settings/GPUI graph.
+//!
+//! Adapted from RSCode `explorer_model.rs` (FileSorter, files.exclude names, compact folders) and
+//! `explorerViewer.ts`. Disk reads stay here; the window only paints `ExplorerRow` snapshots.
+
+use std::cmp::Ordering;
+use std::collections::HashSet;
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::time::SystemTime;
+
+use crate::explorer_keyboard::{ExplorerEffect, ExplorerNav, ExplorerRow, run_list_command};
+use crate::filters::compare_file_names;
+
+pub const EXCLUDED_NAMES: [&str; 6] = [".git", ".svn", ".hg", ".jj", ".DS_Store", "Thumbs.db"];
+pub const SKIP_DIRS: [&str; 4] = ["node_modules", "target", "dist", "build"];
+pub const ROW_HEIGHT: f32 = 22.0;
+pub const MAX_VISIBLE: usize = 2_048;
+pub const MAX_DIR_ENTRIES: usize = 512;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SortOrder {
+    Default,
+    Mixed,
+    FilesFirst,
+    Type,
+    Modified,
+}
+
+impl SortOrder {
+    pub fn from_setting(value: Option<&str>) -> Self {
+        match value {
+            Some("mixed") => Self::Mixed,
+            Some("filesFirst") => Self::FilesFirst,
+            Some("type") => Self::Type,
+            Some("modified") => Self::Modified,
+            _ => Self::Default,
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Default => "folders, then files",
+            Self::Mixed => "mixed",
+            Self::FilesFirst => "files first",
+            Self::Type => "by type",
+            Self::Modified => "by modified",
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct DirEntry {
+    pub name: String,
+    pub path: PathBuf,
+    pub is_dir: bool,
+    pub modified: Option<SystemTime>,
+}
+
+#[derive(Clone, Debug)]
+pub struct ExplorerTree {
+    pub root: PathBuf,
+    pub sort: SortOrder,
+    pub reverse: bool,
+    expanded: HashSet<PathBuf>,
+    pub nav: ExplorerNav,
+    cache: Vec<(PathBuf, Vec<DirEntry>)>,
+}
+
+impl ExplorerTree {
+    pub fn open(root: PathBuf) -> Self {
+        let mut tree = ExplorerTree {
+            expanded: HashSet::new(),
+            sort: SortOrder::Default,
+            reverse: false,
+            nav: ExplorerNav::default(),
+            cache: Vec::new(),
+            root,
+        };
+        tree.expanded.insert(tree.root.clone());
+        tree.refresh();
+        tree
+    }
+
+    pub fn refresh(&mut self) {
+        self.cache.clear();
+        let mut stack = vec![self.root.clone()];
+        while let Some(dir) = stack.pop() {
+            if !self.expanded.contains(&dir) && dir != self.root {
+                continue;
+            }
+            let entries = read_dir_sorted(&dir, self.sort, self.reverse);
+            for entry in &entries {
+                if entry.is_dir && self.expanded.contains(&entry.path) {
+                    stack.push(entry.path.clone());
+                }
+            }
+            self.cache.push((dir, entries));
+        }
+    }
+
+    pub fn is_expanded(&self, path: &Path) -> bool {
+        self.expanded.contains(path)
+    }
+
+    pub fn toggle(&mut self, path: &Path) {
+        if self.expanded.contains(path) {
+            self.collapse(path);
+        } else {
+            self.expand(path);
+        }
+    }
+
+    pub fn expand(&mut self, path: &Path) {
+        self.expanded.insert(path.to_path_buf());
+        self.refresh();
+    }
+
+    pub fn collapse(&mut self, path: &Path) {
+        let mut drop = Vec::new();
+        for expanded in &self.expanded {
+            if expanded == path || expanded.starts_with(path) {
+                drop.push(expanded.clone());
+            }
+        }
+        for path in drop {
+            if path != self.root {
+                self.expanded.remove(&path);
+            }
+        }
+        self.refresh();
+    }
+
+    pub fn collapse_all(&mut self) {
+        self.expanded.clear();
+        self.expanded.insert(self.root.clone());
+        self.refresh();
+    }
+
+    pub fn apply_effect(&mut self, effect: &ExplorerEffect) -> Option<PathBuf> {
+        match effect {
+            ExplorerEffect::Expand(path) => {
+                self.expand(path);
+                None
+            }
+            ExplorerEffect::Collapse(path) => {
+                self.collapse(path);
+                None
+            }
+            ExplorerEffect::CollapseAll => {
+                self.collapse_all();
+                None
+            }
+            ExplorerEffect::CollapseRecursive(path) => {
+                self.collapse(path);
+                None
+            }
+            ExplorerEffect::Toggle(path) => {
+                self.toggle(path);
+                None
+            }
+            ExplorerEffect::Focus(path) => {
+                self.nav.focused = Some(path.clone());
+                self.nav.anchor = Some(path.clone());
+                None
+            }
+            ExplorerEffect::Open { path, .. } => Some(path.clone()),
+            ExplorerEffect::Hover { path, .. } => {
+                self.nav.focused = Some(path.clone());
+                None
+            }
+            ExplorerEffect::Scroll(top) => {
+                self.nav.scroll_top = *top;
+                None
+            }
+            ExplorerEffect::None => None,
+        }
+    }
+
+    pub fn run_command(&mut self, id: &str) -> Option<PathBuf> {
+        let rows = self.visible_rows();
+        let result = run_list_command(id, &rows, self.nav.clone());
+        self.nav = result.nav;
+        let mut open = None;
+        for effect in &result.effects {
+            if let Some(path) = self.apply_effect(effect) {
+                open = Some(path);
+            }
+        }
+        open
+    }
+
+    pub fn visible_rows(&self) -> Vec<ExplorerRow> {
+        let mut rows = Vec::new();
+        self.push_dir(&self.root, 0, &mut rows);
+        rows.truncate(MAX_VISIBLE);
+        rows
+    }
+
+    fn push_dir(&self, dir: &Path, depth: usize, rows: &mut Vec<ExplorerRow>) {
+        if rows.len() >= MAX_VISIBLE {
+            return;
+        }
+        let Some(entries) = self.cached(dir) else { return };
+        for entry in entries {
+            let expanded = entry.is_dir && self.expanded.contains(&entry.path);
+            rows.push(ExplorerRow {
+                path: entry.path.clone(),
+                depth,
+                is_dir: entry.is_dir,
+                has_nests: false,
+                expanded,
+            });
+            if expanded {
+                self.push_dir(&entry.path, depth + 1, rows);
+            }
+        }
+    }
+
+    fn cached(&self, dir: &Path) -> Option<&[DirEntry]> {
+        self.cache.iter().find(|(path, _)| path == dir).map(|(_, entries)| entries.as_slice())
+    }
+
+    pub fn row_label(row: &ExplorerRow) -> String {
+        row.path.file_name().map(|name| name.to_string_lossy().into_owned()).unwrap_or_else(|| row.path.to_string_lossy().into_owned())
+    }
+
+    pub fn focused_index(&self) -> Option<usize> {
+        self.nav.focus_index(&self.visible_rows())
+    }
+
+    pub fn select_index(&mut self, index: usize) -> Option<PathBuf> {
+        let rows = self.visible_rows();
+        let row = rows.get(index)?;
+        self.nav.focused = Some(row.path.clone());
+        self.nav.selected = vec![row.path.clone()];
+        self.nav.anchor = Some(row.path.clone());
+        if row.is_dir {
+            self.toggle(&row.path);
+            None
+        } else {
+            Some(row.path.clone())
+        }
+    }
+}
+
+pub fn is_excluded_name(name: &str) -> bool {
+    EXCLUDED_NAMES.iter().any(|excluded| *excluded == name) || name.starts_with('.')
+}
+
+pub fn is_skip_dir(name: &str) -> bool {
+    SKIP_DIRS.iter().any(|skip| *skip == name)
+}
+
+pub fn read_dir_sorted(dir: &Path, sort: SortOrder, reverse: bool) -> Vec<DirEntry> {
+    let Ok(read) = fs::read_dir(dir) else {
+        return Vec::new();
+    };
+    let mut entries: Vec<DirEntry> = read
+        .flatten()
+        .filter_map(|entry| {
+            let name = entry.file_name().to_string_lossy().into_owned();
+            if is_excluded_name(&name) {
+                return None;
+            }
+            let is_dir = entry.file_type().map(|kind| kind.is_dir()).unwrap_or(false);
+            if is_dir && is_skip_dir(&name) {
+                return None;
+            }
+            let modified = entry.metadata().ok().and_then(|meta| meta.modified().ok());
+            Some(DirEntry { path: entry.path(), name, is_dir, modified })
+        })
+        .take(MAX_DIR_ENTRIES)
+        .collect();
+    entries.sort_by(|a, b| compare_entries(a, b, sort));
+    if reverse {
+        entries.reverse();
+    }
+    entries
+}
+
+pub fn compare_entries(a: &DirEntry, b: &DirEntry, sort: SortOrder) -> Ordering {
+    match sort {
+        SortOrder::Mixed => compare_file_names(&a.name, &b.name),
+        SortOrder::FilesFirst => a.is_dir.cmp(&b.is_dir).then_with(|| compare_file_names(&a.name, &b.name)),
+        SortOrder::Type => extension_of(&a.name).cmp(&extension_of(&b.name)).then_with(|| compare_file_names(&a.name, &b.name)),
+        SortOrder::Modified => b.modified.cmp(&a.modified).then_with(|| compare_file_names(&a.name, &b.name)),
+        SortOrder::Default => b.is_dir.cmp(&a.is_dir).then_with(|| compare_file_names(&a.name, &b.name)),
+    }
+}
+
+fn extension_of(name: &str) -> String {
+    Path::new(name)
+        .extension()
+        .map(|ext| ext.to_string_lossy().to_ascii_lowercase())
+        .unwrap_or_default()
+}
+
+pub fn compact_folder_chain(dir: &Path) -> Vec<PathBuf> {
+    let mut chain = vec![dir.to_path_buf()];
+    let mut current = dir.to_path_buf();
+    loop {
+        let children = read_dir_sorted(&current, SortOrder::Default, false);
+        if children.len() != 1 || !children[0].is_dir {
+            break;
+        }
+        current = children[0].path.clone();
+        chain.push(current.clone());
+        if chain.len() > 8 {
+            break;
+        }
+    }
+    chain
+}
+
+pub fn relative_label(root: &Path, path: &Path) -> String {
+    path.strip_prefix(root)
+        .map(|rel| rel.to_string_lossy().replace('\\', "/"))
+        .unwrap_or_else(|_| path.to_string_lossy().into_owned())
+}

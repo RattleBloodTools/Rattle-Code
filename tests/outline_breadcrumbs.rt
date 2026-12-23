@@ -1,0 +1,35 @@
+use super::*;
+use crate::breadcrumbs_bar::BreadcrumbsBar;
+use crate::editor_coords::Position;
+use crate::outline_model::{DocumentSymbol, Range};
+use std::path::Path;
+
+fn symbol(name: &str, start: usize, end: usize, children: Vec<DocumentSymbol>) -> DocumentSymbol {
+    DocumentSymbol {
+        name: name.into(),
+        detail: String::new(),
+        kind: 12,
+        tags: Vec::new(),
+        container_name: None,
+        range: Range::new(start, 1, end, 1),
+        selection_range: Range::new(start, 1, start, 1),
+        children,
+    }
+}
+
+fn trail_inside_nested() {
+    let tree = vec![symbol("outer", 1, 40, vec![symbol("inner", 10, 20, Vec::new())])];
+    let trail = symbols_at(&tree, Position::new(14, 0));
+    assert_eq!(trail.len(), 2);
+    assert_eq!(trail[1].name, "inner");
+    let mut bar = BreadcrumbsBar::from_resource(Some(Path::new("/ws")), Some(Path::new("/ws/a.rs")));
+    apply_symbols(&mut bar, &tree, Position::new(14, 0));
+    assert!(bar.trail_label().contains("inner"));
+    let flat = flatten(&tree);
+    assert_eq!(flat.len(), 2);
+    let _ = kind_label(12);
+}
+
+pub fn run() {
+    trail_inside_nested();
+}

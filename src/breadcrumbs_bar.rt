@@ -1,0 +1,174 @@
+//! breadcrumbsControl.ts / breadcrumbsWidget.ts without GPUI.
+//!
+//! File crumbs from the resource path; outline crumbs are ids the host can resolve later.
+//! Click/Enter either reveals the folder in Explorer or opens a picker payload.
+
+use std::path::{Path, PathBuf};
+
+pub const ITEM_HEIGHT: f32 = 22.0;
+pub const SEPARATOR: &str = "/";
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum Breadcrumb {
+    Workspace { name: String, path: PathBuf },
+    Folder { name: String, path: PathBuf },
+    File { name: String, path: PathBuf },
+    Symbol { name: String, id: Option<String> },
+}
+
+impl Breadcrumb {
+    pub fn label(&self) -> &str {
+        match self {
+            Self::Workspace { name, .. } | Self::Folder { name, .. } | Self::File { name, .. } | Self::Symbol { name, .. } => name,
+        }
+    }
+
+    pub fn path(&self) -> Option<&Path> {
+        match self {
+            Self::Workspace { path, .. } | Self::Folder { path, .. } | Self::File { path, .. } => Some(path),
+            Self::Symbol { .. } => None,
+        }
+    }
+
+    pub fn is_file(&self) -> bool {
+        matches!(self, Self::File { .. })
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BreadcrumbPayload {
+    Pick,
+    Reveal,
+}
+
+#[derive(Clone, Debug)]
+pub struct BreadcrumbsBar {
+    pub items: Vec<Breadcrumb>,
+    pub focused: Option<usize>,
+    pub enabled: bool,
+    pub use_quick_pick: bool,
+}
+
+impl Default for BreadcrumbsBar {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl BreadcrumbsBar {
+    pub fn new() -> Self {
+        BreadcrumbsBar {
+            items: Vec::new(),
+            focused: None,
+            enabled: true,
+            use_quick_pick: false,
+        }
+    }
+
+    pub fn from_resource(workspace: Option<&Path>, resource: Option<&Path>) -> Self {
+        let mut bar = Self::new();
+        bar.set_resource(workspace, resource);
+        bar
+    }
+
+    pub fn set_resource(&mut self, workspace: Option<&Path>, resource: Option<&Path>) {
+        self.items.clear();
+        let Some(resource) = resource else {
+            self.focused = None;
+            return;
+        };
+        if let Some(workspace) = workspace {
+            let name = workspace
+                .file_name()
+                .map(|name| name.to_string_lossy().into_owned())
+                .unwrap_or_else(|| workspace.to_string_lossy().into_owned());
+            self.items.push(Breadcrumb::Workspace { name, path: workspace.to_path_buf() });
+            if let Ok(relative) = resource.strip_prefix(workspace) {
+                let mut acc = workspace.to_path_buf();
+                let parts: Vec<_> = relative.iter().collect();
+                for (index, part) in parts.iter().enumerate() {
+                    acc.push(part);
+                    let name = part.to_string_lossy().into_owned();
+                    if index + 1 == parts.len() {
+                        self.items.push(Breadcrumb::File { name, path: acc.clone() });
+                    } else {
+                        self.items.push(Breadcrumb::Folder { name, path: acc.clone() });
+                    }
+                }
+                self.focused = self.items.len().checked_sub(1);
+                return;
+            }
+        }
+        let name = resource
+            .file_name()
+            .map(|name| name.to_string_lossy().into_owned())
+            .unwrap_or_else(|| resource.to_string_lossy().into_owned());
+        self.items.push(Breadcrumb::File { name, path: resource.to_path_buf() });
+        self.focused = Some(0);
+    }
+
+    pub fn push_symbol(&mut self, name: String, id: Option<String>) {
+        self.items.push(Breadcrumb::Symbol { name, id });
+        self.focused = self.items.len().checked_sub(1);
+    }
+
+    pub fn focus_next(&mut self) {
+        let len = self.items.len();
+        if len == 0 {
+            return;
+        }
+        self.focused = Some(self.focused.map(|index| (index + 1) % len).unwrap_or(0));
+    }
+
+    pub fn focus_previous(&mut self) {
+        let len = self.items.len();
+        if len == 0 {
+            return;
+        }
+        self.focused = Some(self.focused.map(|index| if index == 0 { len - 1 } else { index - 1 }).unwrap_or(len - 1));
+    }
+
+    pub fn select_focused(&self, payload: BreadcrumbPayload) -> Option<BreadcrumbAction> {
+        let index = self.focused?;
+        let item = self.items.get(index)?;
+        Some(BreadcrumbAction { item: item.clone(), payload, index })
+    }
+
+    pub fn click(&mut self, index: usize, payload: BreadcrumbPayload) -> Option<BreadcrumbAction> {
+        if index >= self.items.len() {
+            return None;
+        }
+        self.focused = Some(index);
+        self.select_focused(payload)
+    }
+
+    pub fn trail_label(&self) -> String {
+        self.items.iter().map(Breadcrumb::label).collect::<Vec<_>>().join(" / ")
+    }
+
+    pub fn width_chars(&self) -> usize {
+        self.trail_label().chars().count()
+    }
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct BreadcrumbAction {
+    pub item: Breadcrumb,
+    pub payload: BreadcrumbPayload,
+    pub index: usize,
+}
+
+pub fn folder_picker_entries(folder: &Path) -> Vec<String> {
+    let mut names = Vec::new();
+    if let Ok(read) = std::fs::read_dir(folder) {
+        for entry in read.flatten() {
+            let name = entry.file_name().to_string_lossy().into_owned();
+            if name.starts_with('.') {
+                continue;
+            }
+            names.push(name);
+        }
+    }
+    names.sort();
+    names
+}

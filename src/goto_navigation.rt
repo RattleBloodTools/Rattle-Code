@@ -1,0 +1,174 @@
+//! goToCommands.ts / symbolNavigation.ts without a language host.
+//!
+//! F12 walks occurrences of the word under the caret in the current document. Peek collects those
+//! ranges. When a language host is later connected, `SymbolKind` ids stay the same.
+
+use crate::editor_coords::Position;
+
+pub const DEFINITION: &str = "editor.action.revealDefinition";
+pub const DEFINITION_PEEK: &str = "editor.action.peekDefinition";
+pub const REFERENCES: &str = "editor.action.goToReferences";
+pub const NEXT: &str = "editor.action.wordHighlight.next";
+pub const PREV: &str = "editor.action.wordHighlight.prev";
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum GotoKind {
+    Definition,
+    Declaration,
+    TypeDefinition,
+    Implementation,
+    Reference,
+}
+
+impl GotoKind {
+    pub fn title(self) -> &'static str {
+        match self {
+            Self::Definition => "Definitions",
+            Self::Declaration => "Declarations",
+            Self::TypeDefinition => "Type Definitions",
+            Self::Implementation => "Implementations",
+            Self::Reference => "References",
+        }
+    }
+
+    pub fn command(self) -> &'static str {
+        match self {
+            Self::Definition => DEFINITION,
+            Self::Declaration => "editor.action.revealDeclaration",
+            Self::TypeDefinition => "editor.action.goToTypeDefinition",
+            Self::Implementation => "editor.action.goToImplementation",
+            Self::Reference => REFERENCES,
+        }
+    }
+
+    pub fn no_result(self) -> &'static str {
+        match self {
+            Self::Definition => "No definition found",
+            Self::Declaration => "No declaration found",
+            Self::TypeDefinition => "No type definition found",
+            Self::Implementation => "No implementation found",
+            Self::Reference => "No references found",
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct GotoMatch {
+    pub line: usize,
+    pub start: usize,
+    pub end: usize,
+    pub preview: String,
+}
+
+#[derive(Clone, Debug)]
+pub struct GotoSession {
+    pub kind: GotoKind,
+    pub word: String,
+    pub matches: Vec<GotoMatch>,
+    pub index: usize,
+    pub peek: bool,
+}
+
+impl GotoSession {
+    pub fn search(kind: GotoKind, lines: &[String], caret: Position, peek: bool) -> Self {
+        let word = word_at(lines, caret);
+        let matches = if word.is_empty() { Vec::new() } else { find_word(lines, &word) };
+        let index = matches
+            .iter()
+            .position(|found| found.line > caret.line || (found.line == caret.line && found.start >= caret.column))
+            .unwrap_or(0);
+        GotoSession { kind, word, matches, index, peek }
+    }
+
+    pub fn current(&self) -> Option<&GotoMatch> {
+        self.matches.get(self.index)
+    }
+
+    pub fn next(&mut self) -> Option<&GotoMatch> {
+        if self.matches.is_empty() {
+            return None;
+        }
+        self.index = (self.index + 1) % self.matches.len();
+        self.current()
+    }
+
+    pub fn previous(&mut self) -> Option<&GotoMatch> {
+        if self.matches.is_empty() {
+            return None;
+        }
+        self.index = if self.index == 0 { self.matches.len() - 1 } else { self.index - 1 };
+        self.current()
+    }
+
+    pub fn status(&self) -> String {
+        if self.matches.is_empty() {
+            format!("{}: {}", self.kind.title(), self.kind.no_result())
+        } else {
+            format!("{}: {}  {} of {}", self.kind.title(), self.word, self.index + 1, self.matches.len())
+        }
+    }
+
+    pub fn caret(&self) -> Option<Position> {
+        self.current().map(|found| Position::new(found.line, found.start))
+    }
+}
+
+pub fn word_at(lines: &[String], caret: Position) -> String {
+    let Some(line) = lines.get(caret.line) else {
+        return String::new();
+    };
+    let chars: Vec<char> = line.chars().collect();
+    if chars.is_empty() {
+        return String::new();
+    }
+    let mut index = caret.column.min(chars.len().saturating_sub(1));
+    if index < chars.len() && !is_word_char(chars[index]) && index > 0 {
+        index -= 1;
+    }
+    if index >= chars.len() || !is_word_char(chars[index]) {
+        return String::new();
+    }
+    let mut start = index;
+    while start > 0 && is_word_char(chars[start - 1]) {
+        start -= 1;
+    }
+    let mut end = index + 1;
+    while end < chars.len() && is_word_char(chars[end]) {
+        end += 1;
+    }
+    chars[start..end].iter().collect()
+}
+
+pub fn find_word(lines: &[String], word: &str) -> Vec<GotoMatch> {
+    let mut matches = Vec::new();
+    if word.is_empty() {
+        return matches;
+    }
+    for (line_index, line) in lines.iter().enumerate() {
+        let chars: Vec<char> = line.chars().collect();
+        let needle: Vec<char> = word.chars().collect();
+        let mut column = 0;
+        while column + needle.len() <= chars.len() {
+            if chars[column..column + needle.len()] == needle[..] {
+                let before = column == 0 || !is_word_char(chars[column - 1]);
+                let after = column + needle.len() == chars.len() || !is_word_char(chars[column + needle.len()]);
+                if before && after {
+                    matches.push(GotoMatch {
+                        line: line_index,
+                        start: column,
+                        end: column + needle.len(),
+                        preview: line.clone(),
+                    });
+                }
+                column += needle.len();
+            } else {
+                column += 1;
+            }
+        }
+    }
+    matches
+}
+
+fn is_word_char(c: char) -> bool {
+    c.is_alphanumeric() || c == '_'
+}
