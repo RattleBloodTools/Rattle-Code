@@ -59,9 +59,10 @@ impl EditorTab {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
 pub enum TabSizing {
     Fit,
+    #[default]
     Shrink,
     Fixed,
 }
