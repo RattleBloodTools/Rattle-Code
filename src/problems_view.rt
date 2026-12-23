@@ -1,0 +1,450 @@
+//! The Problems view (markersView.ts, markersTreeViewer.ts, markersModel.ts).
+//!
+//! Adapted from RSCode `native/crates/app/src/workbench/problems_view.rs`. GPUI widgets, focus handles,
+//! timers and clipboard writes stay in the X11 workbench. This module owns filter state, tree/table
+//! mode, row selection, copy payloads and which markers the panel should show.
+
+use std::collections::HashSet;
+use std::path::PathBuf;
+use std::sync::Arc;
+
+use crate::history::HistoryNavigator;
+use crate::input_box::InputBox;
+use crate::json_value::{Map, Value};
+use crate::markers::{ERROR, INFO, Marker, MarkerService, ReadOptions, WARNING};
+use crate::markers_filter::{
+    FilesExclude, FilterOptions, Highlights, Visibility, filter_marker, filter_related, filter_resource,
+};
+
+pub const MARKERS_CONTAINER_ID: &str = "workbench.panel.markers";
+pub const MARKERS_VIEW_ID: &str = "workbench.panel.markers.view";
+pub const ROW_HEIGHT: f32 = 22.0;
+const FILTER_HISTORY_LIMIT: usize = 100;
+
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub enum ProblemsRow {
+    Resource(String),
+    Marker(String, usize),
+    Related(String, usize, usize),
+}
+
+pub struct ProblemsView {
+    pub collapsed: HashSet<String>,
+    collapsed_markers: HashSet<(String, usize)>,
+    toggled_lines: HashSet<(String, usize)>,
+    pub filter: InputBox,
+    text: String,
+    filter_history: HistoryNavigator,
+    show_errors: bool,
+    show_warnings: bool,
+    show_infos: bool,
+    excluded_files: bool,
+    active_file: bool,
+    multiline: bool,
+    table: Option<bool>,
+    selected: Option<ProblemsRow>,
+    selection: Vec<ProblemsRow>,
+    anchor: Option<ProblemsRow>,
+}
+
+impl Default for ProblemsView {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl ProblemsView {
+    pub fn new() -> ProblemsView {
+        ProblemsView {
+            collapsed: HashSet::new(),
+            collapsed_markers: HashSet::new(),
+            toggled_lines: HashSet::new(),
+            filter: InputBox::default(),
+            text: String::new(),
+            filter_history: HistoryNavigator::new(Vec::new(), FILTER_HISTORY_LIMIT),
+            show_errors: true,
+            show_warnings: true,
+            show_infos: true,
+            excluded_files: false,
+            active_file: false,
+            multiline: true,
+            table: None,
+            selected: None,
+            selection: Vec::new(),
+            anchor: None,
+        }
+    }
+
+    pub fn restore(&mut self, memento: &Value) {
+        self.text = memento["filter"].as_str().unwrap_or_default().to_owned();
+        self.filter.set_value(self.text.clone());
+        let history = memento["filterHistory"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(Value::as_str)
+            .map(str::to_owned)
+            .collect();
+        self.filter_history = HistoryNavigator::new(history, FILTER_HISTORY_LIMIT);
+        self.show_errors = memento["showErrors"] != false;
+        self.show_warnings = memento["showWarnings"] != false;
+        self.show_infos = memento["showInfos"] != false;
+        self.excluded_files = memento["useFilesExclude"] == true;
+        self.active_file = memento["activeFile"] == true;
+        self.multiline = memento["multiline"] != false;
+        self.table = memento["viewMode"].as_str().map(|mode| mode == "table");
+    }
+
+    pub fn memento(&self) -> Value {
+        let mut object = Map::new();
+        object.insert("filter".into(), Value::from(self.text.clone()));
+        object.insert(
+            "filterHistory".into(),
+            Value::Array(self.filter_history.elements().iter().map(|entry| Value::from(entry.clone())).collect()),
+        );
+        object.insert("showErrors".into(), Value::from(self.show_errors));
+        object.insert("showWarnings".into(), Value::from(self.show_warnings));
+        object.insert("showInfos".into(), Value::from(self.show_infos));
+        object.insert("useFilesExclude".into(), Value::from(self.excluded_files));
+        object.insert("activeFile".into(), Value::from(self.active_file));
+        object.insert("multiline".into(), Value::from(self.multiline));
+        if let Some(table) = self.table {
+            object.insert("viewMode".into(), Value::from(if table { "table" } else { "tree" }));
+        }
+        Value::Object(object)
+    }
+
+    pub fn more_filters(&self) -> bool {
+        !self.show_errors || !self.show_warnings || !self.show_infos || self.excluded_files || self.active_file
+    }
+
+    pub fn shows_all_lines(&self, key: &(String, usize)) -> bool {
+        self.multiline != self.toggled_lines.contains(key)
+    }
+
+    pub fn apply_filter_text(&mut self) {
+        self.text = self.filter.value.clone();
+        if !self.text.is_empty() {
+            self.filter_history.add(&self.text);
+        }
+    }
+
+    pub fn clear_filter(&mut self) {
+        self.filter.set_value(String::new());
+        self.text = String::new();
+    }
+
+    pub fn toggle_errors(&mut self) {
+        self.show_errors = !self.show_errors;
+    }
+    pub fn toggle_warnings(&mut self) {
+        self.show_warnings = !self.show_warnings;
+    }
+    pub fn toggle_infos(&mut self) {
+        self.show_infos = !self.show_infos;
+    }
+    pub fn toggle_active_file(&mut self) {
+        self.active_file = !self.active_file;
+    }
+    pub fn toggle_excluded_files(&mut self) {
+        self.excluded_files = !self.excluded_files;
+    }
+
+    pub fn set_table_mode(&mut self, table: bool) {
+        self.table = Some(table);
+    }
+
+    pub fn table_mode(&self, default_table: bool) -> bool {
+        self.table.unwrap_or(default_table)
+    }
+
+    pub fn set_multiline(&mut self, multiline: bool) {
+        self.multiline = multiline;
+        self.toggled_lines.clear();
+    }
+
+    pub fn toggle_marker_lines(&mut self, resource: String, index: usize) {
+        let key = (resource, index);
+        if !self.toggled_lines.insert(key.clone()) {
+            self.toggled_lines.remove(&key);
+        }
+    }
+
+    pub fn collapse_all(&mut self, resources: impl IntoIterator<Item = String>) {
+        self.collapsed = resources.into_iter().collect();
+        self.selected = None;
+        self.selection.clear();
+        self.anchor = None;
+    }
+
+    pub fn toggle_resource(&mut self, resource: &str) {
+        if !self.collapsed.remove(resource) {
+            self.collapsed.insert(resource.to_string());
+        }
+    }
+
+    pub fn toggle_marker_related(&mut self, resource: String, index: usize) {
+        let key = (resource, index);
+        if !self.collapsed_markers.remove(&key) {
+            self.collapsed_markers.insert(key);
+        }
+    }
+
+    pub fn selected(&self) -> Option<&ProblemsRow> {
+        self.selected.as_ref()
+    }
+
+    pub fn selection(&self) -> &[ProblemsRow] {
+        &self.selection
+    }
+
+    pub fn select(&mut self, row: Option<ProblemsRow>) {
+        self.selected = row.clone();
+        self.selection = row.into_iter().collect();
+        self.anchor = self.selected.clone();
+    }
+
+    pub fn add_to_selection(&mut self, row: ProblemsRow) {
+        if !self.selection.contains(&row) {
+            self.selection.push(row.clone());
+        }
+        self.selected = Some(row.clone());
+        self.anchor = Some(row);
+    }
+
+    pub fn show_errors(&self) -> bool {
+        self.show_errors
+    }
+    pub fn show_warnings(&self) -> bool {
+        self.show_warnings
+    }
+    pub fn show_infos(&self) -> bool {
+        self.show_infos
+    }
+    pub fn active_file(&self) -> bool {
+        self.active_file
+    }
+    pub fn excluded_files(&self) -> bool {
+        self.excluded_files
+    }
+    pub fn filter_text(&self) -> &str {
+        &self.text
+    }
+    pub fn multiline(&self) -> bool {
+        self.multiline
+    }
+
+    pub fn filter_options(&self, files_exclude: FilesExclude) -> FilterOptions {
+        FilterOptions::new(&self.text, files_exclude, self.show_warnings, self.show_errors, self.show_infos)
+    }
+
+    pub fn empty_message(&self) -> &'static str {
+        if self.active_file {
+            "No problems have been detected in the current file."
+        } else {
+            "No problems have been detected in the workspace."
+        }
+    }
+}
+
+pub struct ShownResource<'a> {
+    pub resource: &'a ResourceMarkers,
+    pub highlights: Highlights,
+    pub markers: Vec<ShownMarker<'a>>,
+}
+
+pub struct ShownMarker<'a> {
+    pub index: usize,
+    pub marker: &'a Arc<Marker>,
+    pub highlights: Highlights,
+    pub related: Vec<(&'a Value, Highlights)>,
+}
+
+pub fn filter_resources<'a>(resources: &'a [ResourceMarkers], options: &FilterOptions) -> Vec<ShownResource<'a>> {
+    let mut shown = Vec::new();
+    for resource in resources {
+        let path = crate::uri::Uri::parse(&resource.resource)
+            .map(|uri| uri.path)
+            .unwrap_or_else(|_| resource.path.to_string_lossy().into_owned());
+        let basename = resource.path.file_name().map_or_else(String::new, |name| name.to_string_lossy().into_owned());
+        let (visibility, highlights) = filter_resource(options, &path, &basename);
+        if visibility == Visibility::Hidden {
+            continue;
+        }
+        let mut markers = Vec::new();
+        for (index, marker) in resource.markers.iter().enumerate() {
+            let (marker_visibility, highlights) = filter_marker(options, marker, visibility);
+            if marker_visibility == Visibility::Hidden {
+                continue;
+            }
+            let related: Vec<(&Value, Highlights)> = related_information(marker)
+                .iter()
+                .filter_map(|related| {
+                    let basename = related_basename(related);
+                    let (visibility, highlights) =
+                        filter_related(options, &basename, related["message"].as_str().unwrap_or_default(), marker_visibility);
+                    (visibility == Visibility::Visible).then_some((related, highlights))
+                })
+                .collect();
+            if marker_visibility == Visibility::Visible || !related.is_empty() {
+                markers.push(ShownMarker { index, marker, highlights, related });
+            }
+        }
+        if visibility == Visibility::Visible || !markers.is_empty() {
+            shown.push(ShownResource { resource, highlights, markers });
+        }
+    }
+    shown
+}
+
+pub fn related_information(marker: &Marker) -> &[Value] {
+    marker.related_information.as_array().map_or(&[], Vec::as_slice)
+}
+
+pub fn related_basename(related: &Value) -> String {
+    let resource = related["resource"].as_str().unwrap_or_default();
+    let path = crate::uri::Uri::parse(resource)
+        .map(|uri| uri.path)
+        .unwrap_or_else(|_| resource.to_string());
+    path.rsplit(['/', '\\']).next().unwrap_or("").to_string()
+}
+
+pub fn marker_json(marker: &Marker) -> String {
+    let mut object = Map::new();
+    let path = crate::uri::Uri::parse(&marker.resource)
+        .map(|uri| uri.path)
+        .unwrap_or_else(|_| marker.resource.clone());
+    object.insert("resource".into(), Value::from(path));
+    object.insert("owner".into(), Value::from(marker.owner.clone()));
+    if !marker.code.is_null() {
+        object.insert("code".into(), marker.code.clone());
+    }
+    object.insert("severity".into(), Value::from(marker.severity));
+    object.insert("message".into(), Value::from(marker.message.clone()));
+    if let Some(source) = &marker.source {
+        object.insert("source".into(), Value::from(source.clone()));
+    }
+    object.insert("startLineNumber".into(), Value::from(marker.start_line));
+    object.insert("startColumn".into(), Value::from(marker.start_column));
+    object.insert("endLineNumber".into(), Value::from(marker.end_line));
+    object.insert("endColumn".into(), Value::from(marker.end_column));
+    let related = related_information(marker);
+    if !related.is_empty() {
+        object.insert("relatedInformation".into(), Value::Array(related.to_vec()));
+    }
+    if let Some(version) = marker.model_version_id {
+        object.insert("modelVersionId".into(), Value::from(version));
+    }
+    if !marker.tags.is_empty() {
+        object.insert("tags".into(), Value::from(marker.tags.clone()));
+    }
+    if let Some(origin) = &marker.origin {
+        object.insert("origin".into(), Value::from(origin.clone()));
+    }
+    crate::json_value::stringify(&Value::Object(object))
+}
+
+pub struct ResourceMarkers {
+    pub resource: String,
+    pub path: PathBuf,
+    pub markers: Vec<Arc<Marker>>,
+}
+
+pub fn resource_markers(mut markers: Vec<Arc<Marker>>) -> Vec<ResourceMarkers> {
+    markers.sort_by(|a, b| {
+        b.severity
+            .cmp(&a.severity)
+            .then((a.start_line, a.start_column, a.end_line, a.end_column).cmp(&(b.start_line, b.start_column, b.end_line, b.end_column)))
+    });
+    let mut resources: Vec<ResourceMarkers> = Vec::new();
+    for marker in markers {
+        match resources.iter_mut().find(|resource| resource.resource == marker.resource) {
+            Some(resource) => resource.markers.push(marker),
+            None => {
+                let path = path_from_resource(&marker.resource);
+                resources.push(ResourceMarkers { resource: marker.resource.clone(), path, markers: vec![marker] });
+            }
+        }
+    }
+    resources.sort_by(|a, b| b.markers[0].severity.cmp(&a.markers[0].severity).then_with(|| a.path.cmp(&b.path)));
+    resources
+}
+
+fn path_from_resource(resource: &str) -> PathBuf {
+    crate::uri::Uri::parse(resource)
+        .map(|uri| PathBuf::from(uri.path))
+        .unwrap_or_else(|_| PathBuf::from(resource))
+}
+
+/// Flattened tree rows the panel draws, honoring collapse state.
+pub fn visible_tree_rows<'a>(
+    shown: &'a [ShownResource<'a>],
+    collapsed: &HashSet<String>,
+    collapsed_markers: &HashSet<(String, usize)>,
+) -> Vec<ProblemsRow> {
+    let mut rows = Vec::new();
+    for resource in shown {
+        let uri = resource.resource.resource.clone();
+        rows.push(ProblemsRow::Resource(uri.clone()));
+        if collapsed.contains(&uri) {
+            continue;
+        }
+        for marker in &resource.markers {
+            rows.push(ProblemsRow::Marker(uri.clone(), marker.index));
+            if collapsed_markers.contains(&(uri.clone(), marker.index)) {
+                continue;
+            }
+            for related_index in 0..marker.related.len() {
+                rows.push(ProblemsRow::Related(uri.clone(), marker.index, related_index));
+            }
+        }
+    }
+    rows
+}
+
+pub fn copy_payload(markers: &[&Marker]) -> String {
+    let bodies: Vec<String> = markers.iter().map(|marker| marker_json(marker)).collect();
+    if bodies.is_empty() {
+        String::new()
+    } else {
+        format!("[{}]", bodies.join(","))
+    }
+}
+
+pub fn copy_messages(markers: &[&Marker]) -> String {
+    markers.iter().map(|marker| marker.message.as_str()).collect::<Vec<_>>().join("\n")
+}
+
+pub fn badge_count(service: &MarkerService) -> usize {
+    let stats = service.statistics();
+    stats.errors + stats.warnings + stats.infos
+}
+
+pub fn read_workspace_markers(service: &MarkerService, active_resource: Option<&str>, active_file_only: bool) -> Vec<Arc<Marker>> {
+    let options = ReadOptions {
+        resource: if active_file_only { active_resource } else { None },
+        ..ReadOptions::default()
+    };
+    service.read(options)
+}
+
+pub fn severity_label(severity: u8) -> &'static str {
+    match severity {
+        ERROR => "Error",
+        WARNING => "Warning",
+        INFO => "Info",
+        _ => "Hint",
+    }
+}
+
+pub fn location_label(marker: &Marker) -> String {
+    format!("{}:{}", marker.start_line, marker.start_column)
+}
+
+pub fn files_exclude_from_map(global: Map) -> FilesExclude {
+    FilesExclude::Global(global)
+}
+
+pub fn files_exclude_by_root(roots: Vec<(String, Map)>) -> FilesExclude {
+    FilesExclude::ByRoot(roots)
+}

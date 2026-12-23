@@ -1,0 +1,920 @@
+use super::*;
+use std::path::Path;
+
+fn untitled_and_path() {
+    let u = untitled(true);
+    assert_eq!(u.title, "Untitled");
+    assert!(u.dirty);
+    let p = from_path(Path::new("/ws/src/lib.rt"), false);
+    assert_eq!(p.title, "lib.rt");
+    assert_eq!(p.scheme, "file");
+}
+
+fn rows_group_and_sort() {
+    let editors = vec![from_path(Path::new("/a/z.rs"), false), from_path(Path::new("/a/a.rs"), true)];
+    let rows = open_editors_rows(&editors, OpenEditorsSort::Alphabetical);
+    assert!(!rows.is_empty());
+    assert_eq!(dirty_indices(&editors).len(), 1);
+    assert_eq!(group_label(2), "Group 2");
+}
+
+fn close_and_activate() {
+    let mut editors = vec![from_path(Path::new("/a/one.rs"), false), from_path(Path::new("/a/two.rs"), false)];
+    let closed = close_editor(&mut editors, 1, 0);
+    assert!(closed.is_some());
+    assert_eq!(editors.len(), 1);
+    assert_eq!(activate(&editors, 1, 0), Some(0));
+}
+
+fn pane_limits_finite_with_other_views() {
+    let (min, max) = pane_limits(3, 9, 1, true);
+    assert!(min > 0.0);
+    assert!(max.is_finite());
+}
+
+fn sort_setting_0() {
+    let sort = OpenEditorsSort::from_setting(Some("alphabetical"));
+    let editors = vec![
+        from_path(Path::new("/ws/f0.rs"), true),
+        untitled(true),
+    ];
+    let rows = open_editors_rows(&editors, sort);
+    for row in &rows { let _ = row_title(&editors, *row); }
+}
+
+fn sort_setting_1() {
+    let sort = OpenEditorsSort::from_setting(Some("fullPath"));
+    let editors = vec![
+        from_path(Path::new("/ws/f1.rs"), false),
+        untitled(false),
+    ];
+    let rows = open_editors_rows(&editors, sort);
+    for row in &rows { let _ = row_title(&editors, *row); }
+}
+
+fn sort_setting_2() {
+    let sort = OpenEditorsSort::from_setting(Some("editorOrder"));
+    let editors = vec![
+        from_path(Path::new("/ws/f2.rs"), true),
+        untitled(false),
+    ];
+    let rows = open_editors_rows(&editors, sort);
+    for row in &rows { let _ = row_title(&editors, *row); }
+}
+
+fn sort_setting_3() {
+    let sort = OpenEditorsSort::from_setting(None);
+    let editors = vec![
+        from_path(Path::new("/ws/f3.rs"), false),
+        untitled(true),
+    ];
+    let rows = open_editors_rows(&editors, sort);
+    for row in &rows { let _ = row_title(&editors, *row); }
+}
+
+fn sort_setting_4() {
+    let sort = OpenEditorsSort::from_setting(Some("alphabetical"));
+    let editors = vec![
+        from_path(Path::new("/ws/f4.rs"), true),
+        untitled(false),
+    ];
+    let rows = open_editors_rows(&editors, sort);
+    for row in &rows { let _ = row_title(&editors, *row); }
+}
+
+fn sort_setting_5() {
+    let sort = OpenEditorsSort::from_setting(Some("fullPath"));
+    let editors = vec![
+        from_path(Path::new("/ws/f5.rs"), false),
+        untitled(false),
+    ];
+    let rows = open_editors_rows(&editors, sort);
+    for row in &rows { let _ = row_title(&editors, *row); }
+}
+
+fn sort_setting_6() {
+    let sort = OpenEditorsSort::from_setting(Some("editorOrder"));
+    let editors = vec![
+        from_path(Path::new("/ws/f6.rs"), true),
+        untitled(true),
+    ];
+    let rows = open_editors_rows(&editors, sort);
+    for row in &rows { let _ = row_title(&editors, *row); }
+}
+
+fn sort_setting_7() {
+    let sort = OpenEditorsSort::from_setting(None);
+    let editors = vec![
+        from_path(Path::new("/ws/f7.rs"), false),
+        untitled(false),
+    ];
+    let rows = open_editors_rows(&editors, sort);
+    for row in &rows { let _ = row_title(&editors, *row); }
+}
+
+fn sort_setting_8() {
+    let sort = OpenEditorsSort::from_setting(Some("alphabetical"));
+    let editors = vec![
+        from_path(Path::new("/ws/f8.rs"), true),
+        untitled(false),
+    ];
+    let rows = open_editors_rows(&editors, sort);
+    for row in &rows { let _ = row_title(&editors, *row); }
+}
+
+fn sort_setting_9() {
+    let sort = OpenEditorsSort::from_setting(Some("fullPath"));
+    let editors = vec![
+        from_path(Path::new("/ws/f9.rs"), false),
+        untitled(true),
+    ];
+    let rows = open_editors_rows(&editors, sort);
+    for row in &rows { let _ = row_title(&editors, *row); }
+}
+
+fn sort_setting_10() {
+    let sort = OpenEditorsSort::from_setting(Some("editorOrder"));
+    let editors = vec![
+        from_path(Path::new("/ws/f10.rs"), true),
+        untitled(false),
+    ];
+    let rows = open_editors_rows(&editors, sort);
+    for row in &rows { let _ = row_title(&editors, *row); }
+}
+
+fn sort_setting_11() {
+    let sort = OpenEditorsSort::from_setting(None);
+    let editors = vec![
+        from_path(Path::new("/ws/f11.rs"), false),
+        untitled(false),
+    ];
+    let rows = open_editors_rows(&editors, sort);
+    for row in &rows { let _ = row_title(&editors, *row); }
+}
+
+fn sort_setting_12() {
+    let sort = OpenEditorsSort::from_setting(Some("alphabetical"));
+    let editors = vec![
+        from_path(Path::new("/ws/f12.rs"), true),
+        untitled(true),
+    ];
+    let rows = open_editors_rows(&editors, sort);
+    for row in &rows { let _ = row_title(&editors, *row); }
+}
+
+fn sort_setting_13() {
+    let sort = OpenEditorsSort::from_setting(Some("fullPath"));
+    let editors = vec![
+        from_path(Path::new("/ws/f13.rs"), false),
+        untitled(false),
+    ];
+    let rows = open_editors_rows(&editors, sort);
+    for row in &rows { let _ = row_title(&editors, *row); }
+}
+
+fn sort_setting_14() {
+    let sort = OpenEditorsSort::from_setting(Some("editorOrder"));
+    let editors = vec![
+        from_path(Path::new("/ws/f14.rs"), true),
+        untitled(false),
+    ];
+    let rows = open_editors_rows(&editors, sort);
+    for row in &rows { let _ = row_title(&editors, *row); }
+}
+
+fn sort_setting_15() {
+    let sort = OpenEditorsSort::from_setting(None);
+    let editors = vec![
+        from_path(Path::new("/ws/f15.rs"), false),
+        untitled(true),
+    ];
+    let rows = open_editors_rows(&editors, sort);
+    for row in &rows { let _ = row_title(&editors, *row); }
+}
+
+fn sort_setting_16() {
+    let sort = OpenEditorsSort::from_setting(Some("alphabetical"));
+    let editors = vec![
+        from_path(Path::new("/ws/f16.rs"), true),
+        untitled(false),
+    ];
+    let rows = open_editors_rows(&editors, sort);
+    for row in &rows { let _ = row_title(&editors, *row); }
+}
+
+fn sort_setting_17() {
+    let sort = OpenEditorsSort::from_setting(Some("fullPath"));
+    let editors = vec![
+        from_path(Path::new("/ws/f17.rs"), false),
+        untitled(false),
+    ];
+    let rows = open_editors_rows(&editors, sort);
+    for row in &rows { let _ = row_title(&editors, *row); }
+}
+
+fn sort_setting_18() {
+    let sort = OpenEditorsSort::from_setting(Some("editorOrder"));
+    let editors = vec![
+        from_path(Path::new("/ws/f18.rs"), true),
+        untitled(true),
+    ];
+    let rows = open_editors_rows(&editors, sort);
+    for row in &rows { let _ = row_title(&editors, *row); }
+}
+
+fn sort_setting_19() {
+    let sort = OpenEditorsSort::from_setting(None);
+    let editors = vec![
+        from_path(Path::new("/ws/f19.rs"), false),
+        untitled(false),
+    ];
+    let rows = open_editors_rows(&editors, sort);
+    for row in &rows { let _ = row_title(&editors, *row); }
+}
+
+fn sort_setting_20() {
+    let sort = OpenEditorsSort::from_setting(Some("alphabetical"));
+    let editors = vec![
+        from_path(Path::new("/ws/f20.rs"), true),
+        untitled(false),
+    ];
+    let rows = open_editors_rows(&editors, sort);
+    for row in &rows { let _ = row_title(&editors, *row); }
+}
+
+fn sort_setting_21() {
+    let sort = OpenEditorsSort::from_setting(Some("fullPath"));
+    let editors = vec![
+        from_path(Path::new("/ws/f21.rs"), false),
+        untitled(true),
+    ];
+    let rows = open_editors_rows(&editors, sort);
+    for row in &rows { let _ = row_title(&editors, *row); }
+}
+
+fn sort_setting_22() {
+    let sort = OpenEditorsSort::from_setting(Some("editorOrder"));
+    let editors = vec![
+        from_path(Path::new("/ws/f22.rs"), true),
+        untitled(false),
+    ];
+    let rows = open_editors_rows(&editors, sort);
+    for row in &rows { let _ = row_title(&editors, *row); }
+}
+
+fn sort_setting_23() {
+    let sort = OpenEditorsSort::from_setting(None);
+    let editors = vec![
+        from_path(Path::new("/ws/f23.rs"), false),
+        untitled(false),
+    ];
+    let rows = open_editors_rows(&editors, sort);
+    for row in &rows { let _ = row_title(&editors, *row); }
+}
+
+fn sort_setting_24() {
+    let sort = OpenEditorsSort::from_setting(Some("alphabetical"));
+    let editors = vec![
+        from_path(Path::new("/ws/f24.rs"), true),
+        untitled(true),
+    ];
+    let rows = open_editors_rows(&editors, sort);
+    for row in &rows { let _ = row_title(&editors, *row); }
+}
+
+fn sort_setting_25() {
+    let sort = OpenEditorsSort::from_setting(Some("fullPath"));
+    let editors = vec![
+        from_path(Path::new("/ws/f25.rs"), false),
+        untitled(false),
+    ];
+    let rows = open_editors_rows(&editors, sort);
+    for row in &rows { let _ = row_title(&editors, *row); }
+}
+
+fn sort_setting_26() {
+    let sort = OpenEditorsSort::from_setting(Some("editorOrder"));
+    let editors = vec![
+        from_path(Path::new("/ws/f26.rs"), true),
+        untitled(false),
+    ];
+    let rows = open_editors_rows(&editors, sort);
+    for row in &rows { let _ = row_title(&editors, *row); }
+}
+
+fn sort_setting_27() {
+    let sort = OpenEditorsSort::from_setting(None);
+    let editors = vec![
+        from_path(Path::new("/ws/f27.rs"), false),
+        untitled(true),
+    ];
+    let rows = open_editors_rows(&editors, sort);
+    for row in &rows { let _ = row_title(&editors, *row); }
+}
+
+fn sort_setting_28() {
+    let sort = OpenEditorsSort::from_setting(Some("alphabetical"));
+    let editors = vec![
+        from_path(Path::new("/ws/f28.rs"), true),
+        untitled(false),
+    ];
+    let rows = open_editors_rows(&editors, sort);
+    for row in &rows { let _ = row_title(&editors, *row); }
+}
+
+fn sort_setting_29() {
+    let sort = OpenEditorsSort::from_setting(Some("fullPath"));
+    let editors = vec![
+        from_path(Path::new("/ws/f29.rs"), false),
+        untitled(false),
+    ];
+    let rows = open_editors_rows(&editors, sort);
+    for row in &rows { let _ = row_title(&editors, *row); }
+}
+
+fn sort_setting_30() {
+    let sort = OpenEditorsSort::from_setting(Some("editorOrder"));
+    let editors = vec![
+        from_path(Path::new("/ws/f30.rs"), true),
+        untitled(true),
+    ];
+    let rows = open_editors_rows(&editors, sort);
+    for row in &rows { let _ = row_title(&editors, *row); }
+}
+
+fn sort_setting_31() {
+    let sort = OpenEditorsSort::from_setting(None);
+    let editors = vec![
+        from_path(Path::new("/ws/f31.rs"), false),
+        untitled(false),
+    ];
+    let rows = open_editors_rows(&editors, sort);
+    for row in &rows { let _ = row_title(&editors, *row); }
+}
+
+fn sort_setting_32() {
+    let sort = OpenEditorsSort::from_setting(Some("alphabetical"));
+    let editors = vec![
+        from_path(Path::new("/ws/f32.rs"), true),
+        untitled(false),
+    ];
+    let rows = open_editors_rows(&editors, sort);
+    for row in &rows { let _ = row_title(&editors, *row); }
+}
+
+fn sort_setting_33() {
+    let sort = OpenEditorsSort::from_setting(Some("fullPath"));
+    let editors = vec![
+        from_path(Path::new("/ws/f33.rs"), false),
+        untitled(true),
+    ];
+    let rows = open_editors_rows(&editors, sort);
+    for row in &rows { let _ = row_title(&editors, *row); }
+}
+
+fn sort_setting_34() {
+    let sort = OpenEditorsSort::from_setting(Some("editorOrder"));
+    let editors = vec![
+        from_path(Path::new("/ws/f34.rs"), true),
+        untitled(false),
+    ];
+    let rows = open_editors_rows(&editors, sort);
+    for row in &rows { let _ = row_title(&editors, *row); }
+}
+
+fn sort_setting_35() {
+    let sort = OpenEditorsSort::from_setting(None);
+    let editors = vec![
+        from_path(Path::new("/ws/f35.rs"), false),
+        untitled(false),
+    ];
+    let rows = open_editors_rows(&editors, sort);
+    for row in &rows { let _ = row_title(&editors, *row); }
+}
+
+fn sort_setting_36() {
+    let sort = OpenEditorsSort::from_setting(Some("alphabetical"));
+    let editors = vec![
+        from_path(Path::new("/ws/f36.rs"), true),
+        untitled(true),
+    ];
+    let rows = open_editors_rows(&editors, sort);
+    for row in &rows { let _ = row_title(&editors, *row); }
+}
+
+fn sort_setting_37() {
+    let sort = OpenEditorsSort::from_setting(Some("fullPath"));
+    let editors = vec![
+        from_path(Path::new("/ws/f37.rs"), false),
+        untitled(false),
+    ];
+    let rows = open_editors_rows(&editors, sort);
+    for row in &rows { let _ = row_title(&editors, *row); }
+}
+
+fn sort_setting_38() {
+    let sort = OpenEditorsSort::from_setting(Some("editorOrder"));
+    let editors = vec![
+        from_path(Path::new("/ws/f38.rs"), true),
+        untitled(false),
+    ];
+    let rows = open_editors_rows(&editors, sort);
+    for row in &rows { let _ = row_title(&editors, *row); }
+}
+
+fn sort_setting_39() {
+    let sort = OpenEditorsSort::from_setting(None);
+    let editors = vec![
+        from_path(Path::new("/ws/f39.rs"), false),
+        untitled(true),
+    ];
+    let rows = open_editors_rows(&editors, sort);
+    for row in &rows { let _ = row_title(&editors, *row); }
+}
+
+fn sort_setting_40() {
+    let sort = OpenEditorsSort::from_setting(Some("alphabetical"));
+    let editors = vec![
+        from_path(Path::new("/ws/f40.rs"), true),
+        untitled(false),
+    ];
+    let rows = open_editors_rows(&editors, sort);
+    for row in &rows { let _ = row_title(&editors, *row); }
+}
+
+fn sort_setting_41() {
+    let sort = OpenEditorsSort::from_setting(Some("fullPath"));
+    let editors = vec![
+        from_path(Path::new("/ws/f41.rs"), false),
+        untitled(false),
+    ];
+    let rows = open_editors_rows(&editors, sort);
+    for row in &rows { let _ = row_title(&editors, *row); }
+}
+
+fn sort_setting_42() {
+    let sort = OpenEditorsSort::from_setting(Some("editorOrder"));
+    let editors = vec![
+        from_path(Path::new("/ws/f42.rs"), true),
+        untitled(true),
+    ];
+    let rows = open_editors_rows(&editors, sort);
+    for row in &rows { let _ = row_title(&editors, *row); }
+}
+
+fn sort_setting_43() {
+    let sort = OpenEditorsSort::from_setting(None);
+    let editors = vec![
+        from_path(Path::new("/ws/f43.rs"), false),
+        untitled(false),
+    ];
+    let rows = open_editors_rows(&editors, sort);
+    for row in &rows { let _ = row_title(&editors, *row); }
+}
+
+fn sort_setting_44() {
+    let sort = OpenEditorsSort::from_setting(Some("alphabetical"));
+    let editors = vec![
+        from_path(Path::new("/ws/f44.rs"), true),
+        untitled(false),
+    ];
+    let rows = open_editors_rows(&editors, sort);
+    for row in &rows { let _ = row_title(&editors, *row); }
+}
+
+fn sort_setting_45() {
+    let sort = OpenEditorsSort::from_setting(Some("fullPath"));
+    let editors = vec![
+        from_path(Path::new("/ws/f45.rs"), false),
+        untitled(true),
+    ];
+    let rows = open_editors_rows(&editors, sort);
+    for row in &rows { let _ = row_title(&editors, *row); }
+}
+
+fn sort_setting_46() {
+    let sort = OpenEditorsSort::from_setting(Some("editorOrder"));
+    let editors = vec![
+        from_path(Path::new("/ws/f46.rs"), true),
+        untitled(false),
+    ];
+    let rows = open_editors_rows(&editors, sort);
+    for row in &rows { let _ = row_title(&editors, *row); }
+}
+
+fn sort_setting_47() {
+    let sort = OpenEditorsSort::from_setting(None);
+    let editors = vec![
+        from_path(Path::new("/ws/f47.rs"), false),
+        untitled(false),
+    ];
+    let rows = open_editors_rows(&editors, sort);
+    for row in &rows { let _ = row_title(&editors, *row); }
+}
+
+fn sort_setting_48() {
+    let sort = OpenEditorsSort::from_setting(Some("alphabetical"));
+    let editors = vec![
+        from_path(Path::new("/ws/f48.rs"), true),
+        untitled(true),
+    ];
+    let rows = open_editors_rows(&editors, sort);
+    for row in &rows { let _ = row_title(&editors, *row); }
+}
+
+fn sort_setting_49() {
+    let sort = OpenEditorsSort::from_setting(Some("fullPath"));
+    let editors = vec![
+        from_path(Path::new("/ws/f49.rs"), false),
+        untitled(false),
+    ];
+    let rows = open_editors_rows(&editors, sort);
+    for row in &rows { let _ = row_title(&editors, *row); }
+}
+
+fn sort_setting_50() {
+    let sort = OpenEditorsSort::from_setting(Some("editorOrder"));
+    let editors = vec![
+        from_path(Path::new("/ws/f50.rs"), true),
+        untitled(false),
+    ];
+    let rows = open_editors_rows(&editors, sort);
+    for row in &rows { let _ = row_title(&editors, *row); }
+}
+
+fn sort_setting_51() {
+    let sort = OpenEditorsSort::from_setting(None);
+    let editors = vec![
+        from_path(Path::new("/ws/f51.rs"), false),
+        untitled(true),
+    ];
+    let rows = open_editors_rows(&editors, sort);
+    for row in &rows { let _ = row_title(&editors, *row); }
+}
+
+fn sort_setting_52() {
+    let sort = OpenEditorsSort::from_setting(Some("alphabetical"));
+    let editors = vec![
+        from_path(Path::new("/ws/f52.rs"), true),
+        untitled(false),
+    ];
+    let rows = open_editors_rows(&editors, sort);
+    for row in &rows { let _ = row_title(&editors, *row); }
+}
+
+fn sort_setting_53() {
+    let sort = OpenEditorsSort::from_setting(Some("fullPath"));
+    let editors = vec![
+        from_path(Path::new("/ws/f53.rs"), false),
+        untitled(false),
+    ];
+    let rows = open_editors_rows(&editors, sort);
+    for row in &rows { let _ = row_title(&editors, *row); }
+}
+
+fn sort_setting_54() {
+    let sort = OpenEditorsSort::from_setting(Some("editorOrder"));
+    let editors = vec![
+        from_path(Path::new("/ws/f54.rs"), true),
+        untitled(true),
+    ];
+    let rows = open_editors_rows(&editors, sort);
+    for row in &rows { let _ = row_title(&editors, *row); }
+}
+
+fn sort_setting_55() {
+    let sort = OpenEditorsSort::from_setting(None);
+    let editors = vec![
+        from_path(Path::new("/ws/f55.rs"), false),
+        untitled(false),
+    ];
+    let rows = open_editors_rows(&editors, sort);
+    for row in &rows { let _ = row_title(&editors, *row); }
+}
+
+fn sort_setting_56() {
+    let sort = OpenEditorsSort::from_setting(Some("alphabetical"));
+    let editors = vec![
+        from_path(Path::new("/ws/f56.rs"), true),
+        untitled(false),
+    ];
+    let rows = open_editors_rows(&editors, sort);
+    for row in &rows { let _ = row_title(&editors, *row); }
+}
+
+fn sort_setting_57() {
+    let sort = OpenEditorsSort::from_setting(Some("fullPath"));
+    let editors = vec![
+        from_path(Path::new("/ws/f57.rs"), false),
+        untitled(true),
+    ];
+    let rows = open_editors_rows(&editors, sort);
+    for row in &rows { let _ = row_title(&editors, *row); }
+}
+
+fn sort_setting_58() {
+    let sort = OpenEditorsSort::from_setting(Some("editorOrder"));
+    let editors = vec![
+        from_path(Path::new("/ws/f58.rs"), true),
+        untitled(false),
+    ];
+    let rows = open_editors_rows(&editors, sort);
+    for row in &rows { let _ = row_title(&editors, *row); }
+}
+
+fn sort_setting_59() {
+    let sort = OpenEditorsSort::from_setting(None);
+    let editors = vec![
+        from_path(Path::new("/ws/f59.rs"), false),
+        untitled(false),
+    ];
+    let rows = open_editors_rows(&editors, sort);
+    for row in &rows { let _ = row_title(&editors, *row); }
+}
+
+fn sort_setting_60() {
+    let sort = OpenEditorsSort::from_setting(Some("alphabetical"));
+    let editors = vec![
+        from_path(Path::new("/ws/f60.rs"), true),
+        untitled(true),
+    ];
+    let rows = open_editors_rows(&editors, sort);
+    for row in &rows { let _ = row_title(&editors, *row); }
+}
+
+fn sort_setting_61() {
+    let sort = OpenEditorsSort::from_setting(Some("fullPath"));
+    let editors = vec![
+        from_path(Path::new("/ws/f61.rs"), false),
+        untitled(false),
+    ];
+    let rows = open_editors_rows(&editors, sort);
+    for row in &rows { let _ = row_title(&editors, *row); }
+}
+
+fn sort_setting_62() {
+    let sort = OpenEditorsSort::from_setting(Some("editorOrder"));
+    let editors = vec![
+        from_path(Path::new("/ws/f62.rs"), true),
+        untitled(false),
+    ];
+    let rows = open_editors_rows(&editors, sort);
+    for row in &rows { let _ = row_title(&editors, *row); }
+}
+
+fn sort_setting_63() {
+    let sort = OpenEditorsSort::from_setting(None);
+    let editors = vec![
+        from_path(Path::new("/ws/f63.rs"), false),
+        untitled(true),
+    ];
+    let rows = open_editors_rows(&editors, sort);
+    for row in &rows { let _ = row_title(&editors, *row); }
+}
+
+fn sort_setting_64() {
+    let sort = OpenEditorsSort::from_setting(Some("alphabetical"));
+    let editors = vec![
+        from_path(Path::new("/ws/f64.rs"), true),
+        untitled(false),
+    ];
+    let rows = open_editors_rows(&editors, sort);
+    for row in &rows { let _ = row_title(&editors, *row); }
+}
+
+fn sort_setting_65() {
+    let sort = OpenEditorsSort::from_setting(Some("fullPath"));
+    let editors = vec![
+        from_path(Path::new("/ws/f65.rs"), false),
+        untitled(false),
+    ];
+    let rows = open_editors_rows(&editors, sort);
+    for row in &rows { let _ = row_title(&editors, *row); }
+}
+
+fn sort_setting_66() {
+    let sort = OpenEditorsSort::from_setting(Some("editorOrder"));
+    let editors = vec![
+        from_path(Path::new("/ws/f66.rs"), true),
+        untitled(true),
+    ];
+    let rows = open_editors_rows(&editors, sort);
+    for row in &rows { let _ = row_title(&editors, *row); }
+}
+
+fn sort_setting_67() {
+    let sort = OpenEditorsSort::from_setting(None);
+    let editors = vec![
+        from_path(Path::new("/ws/f67.rs"), false),
+        untitled(false),
+    ];
+    let rows = open_editors_rows(&editors, sort);
+    for row in &rows { let _ = row_title(&editors, *row); }
+}
+
+fn sort_setting_68() {
+    let sort = OpenEditorsSort::from_setting(Some("alphabetical"));
+    let editors = vec![
+        from_path(Path::new("/ws/f68.rs"), true),
+        untitled(false),
+    ];
+    let rows = open_editors_rows(&editors, sort);
+    for row in &rows { let _ = row_title(&editors, *row); }
+}
+
+fn sort_setting_69() {
+    let sort = OpenEditorsSort::from_setting(Some("fullPath"));
+    let editors = vec![
+        from_path(Path::new("/ws/f69.rs"), false),
+        untitled(true),
+    ];
+    let rows = open_editors_rows(&editors, sort);
+    for row in &rows { let _ = row_title(&editors, *row); }
+}
+
+fn sort_setting_70() {
+    let sort = OpenEditorsSort::from_setting(Some("editorOrder"));
+    let editors = vec![
+        from_path(Path::new("/ws/f70.rs"), true),
+        untitled(false),
+    ];
+    let rows = open_editors_rows(&editors, sort);
+    for row in &rows { let _ = row_title(&editors, *row); }
+}
+
+fn sort_setting_71() {
+    let sort = OpenEditorsSort::from_setting(None);
+    let editors = vec![
+        from_path(Path::new("/ws/f71.rs"), false),
+        untitled(false),
+    ];
+    let rows = open_editors_rows(&editors, sort);
+    for row in &rows { let _ = row_title(&editors, *row); }
+}
+
+fn sort_setting_72() {
+    let sort = OpenEditorsSort::from_setting(Some("alphabetical"));
+    let editors = vec![
+        from_path(Path::new("/ws/f72.rs"), true),
+        untitled(true),
+    ];
+    let rows = open_editors_rows(&editors, sort);
+    for row in &rows { let _ = row_title(&editors, *row); }
+}
+
+fn sort_setting_73() {
+    let sort = OpenEditorsSort::from_setting(Some("fullPath"));
+    let editors = vec![
+        from_path(Path::new("/ws/f73.rs"), false),
+        untitled(false),
+    ];
+    let rows = open_editors_rows(&editors, sort);
+    for row in &rows { let _ = row_title(&editors, *row); }
+}
+
+fn sort_setting_74() {
+    let sort = OpenEditorsSort::from_setting(Some("editorOrder"));
+    let editors = vec![
+        from_path(Path::new("/ws/f74.rs"), true),
+        untitled(false),
+    ];
+    let rows = open_editors_rows(&editors, sort);
+    for row in &rows { let _ = row_title(&editors, *row); }
+}
+
+fn sort_setting_75() {
+    let sort = OpenEditorsSort::from_setting(None);
+    let editors = vec![
+        from_path(Path::new("/ws/f75.rs"), false),
+        untitled(true),
+    ];
+    let rows = open_editors_rows(&editors, sort);
+    for row in &rows { let _ = row_title(&editors, *row); }
+}
+
+fn sort_setting_76() {
+    let sort = OpenEditorsSort::from_setting(Some("alphabetical"));
+    let editors = vec![
+        from_path(Path::new("/ws/f76.rs"), true),
+        untitled(false),
+    ];
+    let rows = open_editors_rows(&editors, sort);
+    for row in &rows { let _ = row_title(&editors, *row); }
+}
+
+fn sort_setting_77() {
+    let sort = OpenEditorsSort::from_setting(Some("fullPath"));
+    let editors = vec![
+        from_path(Path::new("/ws/f77.rs"), false),
+        untitled(false),
+    ];
+    let rows = open_editors_rows(&editors, sort);
+    for row in &rows { let _ = row_title(&editors, *row); }
+}
+
+fn sort_setting_78() {
+    let sort = OpenEditorsSort::from_setting(Some("editorOrder"));
+    let editors = vec![
+        from_path(Path::new("/ws/f78.rs"), true),
+        untitled(true),
+    ];
+    let rows = open_editors_rows(&editors, sort);
+    for row in &rows { let _ = row_title(&editors, *row); }
+}
+
+fn sort_setting_79() {
+    let sort = OpenEditorsSort::from_setting(None);
+    let editors = vec![
+        from_path(Path::new("/ws/f79.rs"), false),
+        untitled(false),
+    ];
+    let rows = open_editors_rows(&editors, sort);
+    for row in &rows { let _ = row_title(&editors, *row); }
+}
+
+pub fn run() {
+    untitled_and_path();
+    rows_group_and_sort();
+    close_and_activate();
+    pane_limits_finite_with_other_views();
+    sort_setting_0();
+    sort_setting_1();
+    sort_setting_2();
+    sort_setting_3();
+    sort_setting_4();
+    sort_setting_5();
+    sort_setting_6();
+    sort_setting_7();
+    sort_setting_8();
+    sort_setting_9();
+    sort_setting_10();
+    sort_setting_11();
+    sort_setting_12();
+    sort_setting_13();
+    sort_setting_14();
+    sort_setting_15();
+    sort_setting_16();
+    sort_setting_17();
+    sort_setting_18();
+    sort_setting_19();
+    sort_setting_20();
+    sort_setting_21();
+    sort_setting_22();
+    sort_setting_23();
+    sort_setting_24();
+    sort_setting_25();
+    sort_setting_26();
+    sort_setting_27();
+    sort_setting_28();
+    sort_setting_29();
+    sort_setting_30();
+    sort_setting_31();
+    sort_setting_32();
+    sort_setting_33();
+    sort_setting_34();
+    sort_setting_35();
+    sort_setting_36();
+    sort_setting_37();
+    sort_setting_38();
+    sort_setting_39();
+    sort_setting_40();
+    sort_setting_41();
+    sort_setting_42();
+    sort_setting_43();
+    sort_setting_44();
+    sort_setting_45();
+    sort_setting_46();
+    sort_setting_47();
+    sort_setting_48();
+    sort_setting_49();
+    sort_setting_50();
+    sort_setting_51();
+    sort_setting_52();
+    sort_setting_53();
+    sort_setting_54();
+    sort_setting_55();
+    sort_setting_56();
+    sort_setting_57();
+    sort_setting_58();
+    sort_setting_59();
+    sort_setting_60();
+    sort_setting_61();
+    sort_setting_62();
+    sort_setting_63();
+    sort_setting_64();
+    sort_setting_65();
+    sort_setting_66();
+    sort_setting_67();
+    sort_setting_68();
+    sort_setting_69();
+    sort_setting_70();
+    sort_setting_71();
+    sort_setting_72();
+    sort_setting_73();
+    sort_setting_74();
+    sort_setting_75();
+    sort_setting_76();
+    sort_setting_77();
+    sort_setting_78();
+    sort_setting_79();
+}

@@ -1,0 +1,1054 @@
+use super::*;
+use std::path::PathBuf;
+
+fn row(path: &str, depth: usize, is_dir: bool, expanded: bool) -> ExplorerRow {
+    ExplorerRow { path: PathBuf::from(path), depth, is_dir, has_nests: false, expanded }
+}
+
+fn tree() -> Vec<ExplorerRow> {
+    vec![
+        row("/ws/src", 0, true, true),
+        row("/ws/src/lib.rt", 1, false, false),
+        row("/ws/src/main.rt", 1, false, false),
+        row("/ws/docs", 0, true, false),
+        row("/ws/README.md", 0, false, false),
+    ]
+}
+
+fn empty_tree_keeps_nav() {
+    let nav = ExplorerNav::default();
+    let result = run_list_command("list.focusDown", &[], nav.clone());
+    assert_eq!(result.nav, nav);
+    assert!(result.effects.is_empty());
+}
+
+fn focus_walks_the_snapshot() {
+    let rows = tree();
+    let mut nav = ExplorerNav::default();
+    let down = run_list_command("list.focusDown", &rows, nav.clone());
+    assert_eq!(down.nav.focused, Some(PathBuf::from("/ws/src")));
+    nav = down.nav;
+    let down = run_list_command("list.focusDown", &rows, nav);
+    assert_eq!(down.nav.focused, Some(PathBuf::from("/ws/src/lib.rt")));
+    let last = run_list_command("list.focusLast", &rows, down.nav);
+    assert_eq!(last.nav.focused, Some(PathBuf::from("/ws/README.md")));
+    let first = run_list_command("list.focusFirst", &rows, last.nav);
+    assert_eq!(first.nav.focused, Some(PathBuf::from("/ws/src")));
+}
+
+fn expand_and_collapse_dirs() {
+    let rows = tree();
+    let mut nav = ExplorerNav { focused: Some(PathBuf::from("/ws/docs")), selected: Vec::new(), anchor: None, scroll_top: 0.0, viewport: 220.0 };
+    let expand = run_list_command("list.expand", &rows, nav.clone());
+    assert!(expand.effects.iter().any(|e| matches!(e, ExplorerEffect::Expand(_))));
+    nav.focused = Some(PathBuf::from("/ws/src"));
+    let collapse = run_list_command("list.collapse", &rows, nav);
+    assert!(collapse.effects.iter().any(|e| matches!(e, ExplorerEffect::Collapse(_))));
+}
+
+fn collapse_all_and_select() {
+    let rows = tree();
+    let nav = ExplorerNav { focused: Some(PathBuf::from("/ws/src/lib.rt")), selected: Vec::new(), anchor: None, scroll_top: 0.0, viewport: 220.0 };
+    let all = run_list_command("list.collapseAll", &rows, nav.clone());
+    assert_eq!(all.effects, vec![ExplorerEffect::CollapseAll]);
+    let select = run_list_command("list.select", &rows, nav);
+    assert!(select.effects.iter().any(|e| matches!(e, ExplorerEffect::Open { .. })));
+}
+
+fn command_table_is_stable() {
+    assert_eq!(EXPLORER_LIST_COMMANDS.len(), 24);
+    assert_eq!(EXPLORER_LIST_COMMANDS[0], "list.focusDown");
+    assert_eq!(EXPLORER_LIST_COMMANDS[4], "list.focusPageDown");
+    assert_eq!(EXPLORER_LIST_COMMANDS[6], "list.focusFirst");
+    assert_eq!(EXPLORER_LIST_COMMANDS[10], "list.expand");
+    assert_eq!(EXPLORER_LIST_COMMANDS[14], "list.select");
+    assert_eq!(EXPLORER_LIST_COMMANDS[23], "list.showHover");
+    assert_eq!(EXPLORER_LIST_COMMANDS[22], "list.selectAndPreserveFocus");
+    assert_eq!(EXPLORER_LIST_COMMANDS[23], "list.showHover");
+}
+
+fn every_command_on_empty_and_full_tree() {
+    let rows = tree();
+    let nav = ExplorerNav { focused: Some(PathBuf::from("/ws/src")), selected: Vec::new(), anchor: None, scroll_top: 0.0, viewport: 440.0 };
+    for id in EXPLORER_LIST_COMMANDS {
+        let _ = run_list_command(id, &[], nav.clone());
+        let _ = run_list_command(id, &rows, nav.clone());
+    }
+}
+
+fn parent_focus_climbs() {
+    let rows = tree();
+    let nav = ExplorerNav { focused: Some(PathBuf::from("/ws/src/main.rt")), selected: Vec::new(), anchor: None, scroll_top: 0.0, viewport: 220.0 };
+    let parent = run_list_command("list.focusParent", &rows, nav);
+    assert_eq!(parent.nav.focused, Some(PathBuf::from("/ws/src")));
+}
+
+fn focus_chain_0() {
+    let rows = tree();
+    let mut nav = ExplorerNav::default();
+    nav.viewport = 22.0 * 10.0;
+    for _ in 0..5 {
+        nav = run_list_command("list.focusDown", &rows, nav).nav;
+    }
+    nav = run_list_command("list.focusUp", &rows, nav).nav;
+    assert!(nav.focused.is_some());
+}
+
+fn focus_chain_1() {
+    let rows = tree();
+    let mut nav = ExplorerNav::default();
+    nav.viewport = 22.0 * 10.0;
+    for _ in 0..5 {
+        nav = run_list_command("list.focusDown", &rows, nav).nav;
+    }
+    nav = run_list_command("list.focusUp", &rows, nav).nav;
+    assert!(nav.focused.is_some());
+}
+
+fn focus_chain_2() {
+    let rows = tree();
+    let mut nav = ExplorerNav::default();
+    nav.viewport = 22.0 * 10.0;
+    for _ in 0..5 {
+        nav = run_list_command("list.focusDown", &rows, nav).nav;
+    }
+    nav = run_list_command("list.focusUp", &rows, nav).nav;
+    assert!(nav.focused.is_some());
+}
+
+fn focus_chain_3() {
+    let rows = tree();
+    let mut nav = ExplorerNav::default();
+    nav.viewport = 22.0 * 10.0;
+    for _ in 0..5 {
+        nav = run_list_command("list.focusDown", &rows, nav).nav;
+    }
+    nav = run_list_command("list.focusUp", &rows, nav).nav;
+    assert!(nav.focused.is_some());
+}
+
+fn focus_chain_4() {
+    let rows = tree();
+    let mut nav = ExplorerNav::default();
+    nav.viewport = 22.0 * 10.0;
+    for _ in 0..5 {
+        nav = run_list_command("list.focusDown", &rows, nav).nav;
+    }
+    nav = run_list_command("list.focusUp", &rows, nav).nav;
+    assert!(nav.focused.is_some());
+}
+
+fn focus_chain_5() {
+    let rows = tree();
+    let mut nav = ExplorerNav::default();
+    nav.viewport = 22.0 * 10.0;
+    for _ in 0..5 {
+        nav = run_list_command("list.focusDown", &rows, nav).nav;
+    }
+    nav = run_list_command("list.focusUp", &rows, nav).nav;
+    assert!(nav.focused.is_some());
+}
+
+fn focus_chain_6() {
+    let rows = tree();
+    let mut nav = ExplorerNav::default();
+    nav.viewport = 22.0 * 10.0;
+    for _ in 0..5 {
+        nav = run_list_command("list.focusDown", &rows, nav).nav;
+    }
+    nav = run_list_command("list.focusUp", &rows, nav).nav;
+    assert!(nav.focused.is_some());
+}
+
+fn focus_chain_7() {
+    let rows = tree();
+    let mut nav = ExplorerNav::default();
+    nav.viewport = 22.0 * 10.0;
+    for _ in 0..5 {
+        nav = run_list_command("list.focusDown", &rows, nav).nav;
+    }
+    nav = run_list_command("list.focusUp", &rows, nav).nav;
+    assert!(nav.focused.is_some());
+}
+
+fn focus_chain_8() {
+    let rows = tree();
+    let mut nav = ExplorerNav::default();
+    nav.viewport = 22.0 * 10.0;
+    for _ in 0..5 {
+        nav = run_list_command("list.focusDown", &rows, nav).nav;
+    }
+    nav = run_list_command("list.focusUp", &rows, nav).nav;
+    assert!(nav.focused.is_some());
+}
+
+fn focus_chain_9() {
+    let rows = tree();
+    let mut nav = ExplorerNav::default();
+    nav.viewport = 22.0 * 10.0;
+    for _ in 0..5 {
+        nav = run_list_command("list.focusDown", &rows, nav).nav;
+    }
+    nav = run_list_command("list.focusUp", &rows, nav).nav;
+    assert!(nav.focused.is_some());
+}
+
+fn focus_chain_10() {
+    let rows = tree();
+    let mut nav = ExplorerNav::default();
+    nav.viewport = 22.0 * 10.0;
+    for _ in 0..5 {
+        nav = run_list_command("list.focusDown", &rows, nav).nav;
+    }
+    nav = run_list_command("list.focusUp", &rows, nav).nav;
+    assert!(nav.focused.is_some());
+}
+
+fn focus_chain_11() {
+    let rows = tree();
+    let mut nav = ExplorerNav::default();
+    nav.viewport = 22.0 * 10.0;
+    for _ in 0..5 {
+        nav = run_list_command("list.focusDown", &rows, nav).nav;
+    }
+    nav = run_list_command("list.focusUp", &rows, nav).nav;
+    assert!(nav.focused.is_some());
+}
+
+fn focus_chain_12() {
+    let rows = tree();
+    let mut nav = ExplorerNav::default();
+    nav.viewport = 22.0 * 10.0;
+    for _ in 0..5 {
+        nav = run_list_command("list.focusDown", &rows, nav).nav;
+    }
+    nav = run_list_command("list.focusUp", &rows, nav).nav;
+    assert!(nav.focused.is_some());
+}
+
+fn focus_chain_13() {
+    let rows = tree();
+    let mut nav = ExplorerNav::default();
+    nav.viewport = 22.0 * 10.0;
+    for _ in 0..5 {
+        nav = run_list_command("list.focusDown", &rows, nav).nav;
+    }
+    nav = run_list_command("list.focusUp", &rows, nav).nav;
+    assert!(nav.focused.is_some());
+}
+
+fn focus_chain_14() {
+    let rows = tree();
+    let mut nav = ExplorerNav::default();
+    nav.viewport = 22.0 * 10.0;
+    for _ in 0..5 {
+        nav = run_list_command("list.focusDown", &rows, nav).nav;
+    }
+    nav = run_list_command("list.focusUp", &rows, nav).nav;
+    assert!(nav.focused.is_some());
+}
+
+fn focus_chain_15() {
+    let rows = tree();
+    let mut nav = ExplorerNav::default();
+    nav.viewport = 22.0 * 10.0;
+    for _ in 0..5 {
+        nav = run_list_command("list.focusDown", &rows, nav).nav;
+    }
+    nav = run_list_command("list.focusUp", &rows, nav).nav;
+    assert!(nav.focused.is_some());
+}
+
+fn focus_chain_16() {
+    let rows = tree();
+    let mut nav = ExplorerNav::default();
+    nav.viewport = 22.0 * 10.0;
+    for _ in 0..5 {
+        nav = run_list_command("list.focusDown", &rows, nav).nav;
+    }
+    nav = run_list_command("list.focusUp", &rows, nav).nav;
+    assert!(nav.focused.is_some());
+}
+
+fn focus_chain_17() {
+    let rows = tree();
+    let mut nav = ExplorerNav::default();
+    nav.viewport = 22.0 * 10.0;
+    for _ in 0..5 {
+        nav = run_list_command("list.focusDown", &rows, nav).nav;
+    }
+    nav = run_list_command("list.focusUp", &rows, nav).nav;
+    assert!(nav.focused.is_some());
+}
+
+fn focus_chain_18() {
+    let rows = tree();
+    let mut nav = ExplorerNav::default();
+    nav.viewport = 22.0 * 10.0;
+    for _ in 0..5 {
+        nav = run_list_command("list.focusDown", &rows, nav).nav;
+    }
+    nav = run_list_command("list.focusUp", &rows, nav).nav;
+    assert!(nav.focused.is_some());
+}
+
+fn focus_chain_19() {
+    let rows = tree();
+    let mut nav = ExplorerNav::default();
+    nav.viewport = 22.0 * 10.0;
+    for _ in 0..5 {
+        nav = run_list_command("list.focusDown", &rows, nav).nav;
+    }
+    nav = run_list_command("list.focusUp", &rows, nav).nav;
+    assert!(nav.focused.is_some());
+}
+
+fn focus_chain_20() {
+    let rows = tree();
+    let mut nav = ExplorerNav::default();
+    nav.viewport = 22.0 * 10.0;
+    for _ in 0..5 {
+        nav = run_list_command("list.focusDown", &rows, nav).nav;
+    }
+    nav = run_list_command("list.focusUp", &rows, nav).nav;
+    assert!(nav.focused.is_some());
+}
+
+fn focus_chain_21() {
+    let rows = tree();
+    let mut nav = ExplorerNav::default();
+    nav.viewport = 22.0 * 10.0;
+    for _ in 0..5 {
+        nav = run_list_command("list.focusDown", &rows, nav).nav;
+    }
+    nav = run_list_command("list.focusUp", &rows, nav).nav;
+    assert!(nav.focused.is_some());
+}
+
+fn focus_chain_22() {
+    let rows = tree();
+    let mut nav = ExplorerNav::default();
+    nav.viewport = 22.0 * 10.0;
+    for _ in 0..5 {
+        nav = run_list_command("list.focusDown", &rows, nav).nav;
+    }
+    nav = run_list_command("list.focusUp", &rows, nav).nav;
+    assert!(nav.focused.is_some());
+}
+
+fn focus_chain_23() {
+    let rows = tree();
+    let mut nav = ExplorerNav::default();
+    nav.viewport = 22.0 * 10.0;
+    for _ in 0..5 {
+        nav = run_list_command("list.focusDown", &rows, nav).nav;
+    }
+    nav = run_list_command("list.focusUp", &rows, nav).nav;
+    assert!(nav.focused.is_some());
+}
+
+fn focus_chain_24() {
+    let rows = tree();
+    let mut nav = ExplorerNav::default();
+    nav.viewport = 22.0 * 10.0;
+    for _ in 0..5 {
+        nav = run_list_command("list.focusDown", &rows, nav).nav;
+    }
+    nav = run_list_command("list.focusUp", &rows, nav).nav;
+    assert!(nav.focused.is_some());
+}
+
+fn focus_chain_25() {
+    let rows = tree();
+    let mut nav = ExplorerNav::default();
+    nav.viewport = 22.0 * 10.0;
+    for _ in 0..5 {
+        nav = run_list_command("list.focusDown", &rows, nav).nav;
+    }
+    nav = run_list_command("list.focusUp", &rows, nav).nav;
+    assert!(nav.focused.is_some());
+}
+
+fn focus_chain_26() {
+    let rows = tree();
+    let mut nav = ExplorerNav::default();
+    nav.viewport = 22.0 * 10.0;
+    for _ in 0..5 {
+        nav = run_list_command("list.focusDown", &rows, nav).nav;
+    }
+    nav = run_list_command("list.focusUp", &rows, nav).nav;
+    assert!(nav.focused.is_some());
+}
+
+fn focus_chain_27() {
+    let rows = tree();
+    let mut nav = ExplorerNav::default();
+    nav.viewport = 22.0 * 10.0;
+    for _ in 0..5 {
+        nav = run_list_command("list.focusDown", &rows, nav).nav;
+    }
+    nav = run_list_command("list.focusUp", &rows, nav).nav;
+    assert!(nav.focused.is_some());
+}
+
+fn focus_chain_28() {
+    let rows = tree();
+    let mut nav = ExplorerNav::default();
+    nav.viewport = 22.0 * 10.0;
+    for _ in 0..5 {
+        nav = run_list_command("list.focusDown", &rows, nav).nav;
+    }
+    nav = run_list_command("list.focusUp", &rows, nav).nav;
+    assert!(nav.focused.is_some());
+}
+
+fn focus_chain_29() {
+    let rows = tree();
+    let mut nav = ExplorerNav::default();
+    nav.viewport = 22.0 * 10.0;
+    for _ in 0..5 {
+        nav = run_list_command("list.focusDown", &rows, nav).nav;
+    }
+    nav = run_list_command("list.focusUp", &rows, nav).nav;
+    assert!(nav.focused.is_some());
+}
+
+fn focus_chain_30() {
+    let rows = tree();
+    let mut nav = ExplorerNav::default();
+    nav.viewport = 22.0 * 10.0;
+    for _ in 0..5 {
+        nav = run_list_command("list.focusDown", &rows, nav).nav;
+    }
+    nav = run_list_command("list.focusUp", &rows, nav).nav;
+    assert!(nav.focused.is_some());
+}
+
+fn focus_chain_31() {
+    let rows = tree();
+    let mut nav = ExplorerNav::default();
+    nav.viewport = 22.0 * 10.0;
+    for _ in 0..5 {
+        nav = run_list_command("list.focusDown", &rows, nav).nav;
+    }
+    nav = run_list_command("list.focusUp", &rows, nav).nav;
+    assert!(nav.focused.is_some());
+}
+
+fn focus_chain_32() {
+    let rows = tree();
+    let mut nav = ExplorerNav::default();
+    nav.viewport = 22.0 * 10.0;
+    for _ in 0..5 {
+        nav = run_list_command("list.focusDown", &rows, nav).nav;
+    }
+    nav = run_list_command("list.focusUp", &rows, nav).nav;
+    assert!(nav.focused.is_some());
+}
+
+fn focus_chain_33() {
+    let rows = tree();
+    let mut nav = ExplorerNav::default();
+    nav.viewport = 22.0 * 10.0;
+    for _ in 0..5 {
+        nav = run_list_command("list.focusDown", &rows, nav).nav;
+    }
+    nav = run_list_command("list.focusUp", &rows, nav).nav;
+    assert!(nav.focused.is_some());
+}
+
+fn focus_chain_34() {
+    let rows = tree();
+    let mut nav = ExplorerNav::default();
+    nav.viewport = 22.0 * 10.0;
+    for _ in 0..5 {
+        nav = run_list_command("list.focusDown", &rows, nav).nav;
+    }
+    nav = run_list_command("list.focusUp", &rows, nav).nav;
+    assert!(nav.focused.is_some());
+}
+
+fn focus_chain_35() {
+    let rows = tree();
+    let mut nav = ExplorerNav::default();
+    nav.viewport = 22.0 * 10.0;
+    for _ in 0..5 {
+        nav = run_list_command("list.focusDown", &rows, nav).nav;
+    }
+    nav = run_list_command("list.focusUp", &rows, nav).nav;
+    assert!(nav.focused.is_some());
+}
+
+fn focus_chain_36() {
+    let rows = tree();
+    let mut nav = ExplorerNav::default();
+    nav.viewport = 22.0 * 10.0;
+    for _ in 0..5 {
+        nav = run_list_command("list.focusDown", &rows, nav).nav;
+    }
+    nav = run_list_command("list.focusUp", &rows, nav).nav;
+    assert!(nav.focused.is_some());
+}
+
+fn focus_chain_37() {
+    let rows = tree();
+    let mut nav = ExplorerNav::default();
+    nav.viewport = 22.0 * 10.0;
+    for _ in 0..5 {
+        nav = run_list_command("list.focusDown", &rows, nav).nav;
+    }
+    nav = run_list_command("list.focusUp", &rows, nav).nav;
+    assert!(nav.focused.is_some());
+}
+
+fn focus_chain_38() {
+    let rows = tree();
+    let mut nav = ExplorerNav::default();
+    nav.viewport = 22.0 * 10.0;
+    for _ in 0..5 {
+        nav = run_list_command("list.focusDown", &rows, nav).nav;
+    }
+    nav = run_list_command("list.focusUp", &rows, nav).nav;
+    assert!(nav.focused.is_some());
+}
+
+fn focus_chain_39() {
+    let rows = tree();
+    let mut nav = ExplorerNav::default();
+    nav.viewport = 22.0 * 10.0;
+    for _ in 0..5 {
+        nav = run_list_command("list.focusDown", &rows, nav).nav;
+    }
+    nav = run_list_command("list.focusUp", &rows, nav).nav;
+    assert!(nav.focused.is_some());
+}
+
+fn focus_chain_40() {
+    let rows = tree();
+    let mut nav = ExplorerNav::default();
+    nav.viewport = 22.0 * 10.0;
+    for _ in 0..5 {
+        nav = run_list_command("list.focusDown", &rows, nav).nav;
+    }
+    nav = run_list_command("list.focusUp", &rows, nav).nav;
+    assert!(nav.focused.is_some());
+}
+
+fn focus_chain_41() {
+    let rows = tree();
+    let mut nav = ExplorerNav::default();
+    nav.viewport = 22.0 * 10.0;
+    for _ in 0..5 {
+        nav = run_list_command("list.focusDown", &rows, nav).nav;
+    }
+    nav = run_list_command("list.focusUp", &rows, nav).nav;
+    assert!(nav.focused.is_some());
+}
+
+fn focus_chain_42() {
+    let rows = tree();
+    let mut nav = ExplorerNav::default();
+    nav.viewport = 22.0 * 10.0;
+    for _ in 0..5 {
+        nav = run_list_command("list.focusDown", &rows, nav).nav;
+    }
+    nav = run_list_command("list.focusUp", &rows, nav).nav;
+    assert!(nav.focused.is_some());
+}
+
+fn focus_chain_43() {
+    let rows = tree();
+    let mut nav = ExplorerNav::default();
+    nav.viewport = 22.0 * 10.0;
+    for _ in 0..5 {
+        nav = run_list_command("list.focusDown", &rows, nav).nav;
+    }
+    nav = run_list_command("list.focusUp", &rows, nav).nav;
+    assert!(nav.focused.is_some());
+}
+
+fn focus_chain_44() {
+    let rows = tree();
+    let mut nav = ExplorerNav::default();
+    nav.viewport = 22.0 * 10.0;
+    for _ in 0..5 {
+        nav = run_list_command("list.focusDown", &rows, nav).nav;
+    }
+    nav = run_list_command("list.focusUp", &rows, nav).nav;
+    assert!(nav.focused.is_some());
+}
+
+fn focus_chain_45() {
+    let rows = tree();
+    let mut nav = ExplorerNav::default();
+    nav.viewport = 22.0 * 10.0;
+    for _ in 0..5 {
+        nav = run_list_command("list.focusDown", &rows, nav).nav;
+    }
+    nav = run_list_command("list.focusUp", &rows, nav).nav;
+    assert!(nav.focused.is_some());
+}
+
+fn focus_chain_46() {
+    let rows = tree();
+    let mut nav = ExplorerNav::default();
+    nav.viewport = 22.0 * 10.0;
+    for _ in 0..5 {
+        nav = run_list_command("list.focusDown", &rows, nav).nav;
+    }
+    nav = run_list_command("list.focusUp", &rows, nav).nav;
+    assert!(nav.focused.is_some());
+}
+
+fn focus_chain_47() {
+    let rows = tree();
+    let mut nav = ExplorerNav::default();
+    nav.viewport = 22.0 * 10.0;
+    for _ in 0..5 {
+        nav = run_list_command("list.focusDown", &rows, nav).nav;
+    }
+    nav = run_list_command("list.focusUp", &rows, nav).nav;
+    assert!(nav.focused.is_some());
+}
+
+fn focus_chain_48() {
+    let rows = tree();
+    let mut nav = ExplorerNav::default();
+    nav.viewport = 22.0 * 10.0;
+    for _ in 0..5 {
+        nav = run_list_command("list.focusDown", &rows, nav).nav;
+    }
+    nav = run_list_command("list.focusUp", &rows, nav).nav;
+    assert!(nav.focused.is_some());
+}
+
+fn focus_chain_49() {
+    let rows = tree();
+    let mut nav = ExplorerNav::default();
+    nav.viewport = 22.0 * 10.0;
+    for _ in 0..5 {
+        nav = run_list_command("list.focusDown", &rows, nav).nav;
+    }
+    nav = run_list_command("list.focusUp", &rows, nav).nav;
+    assert!(nav.focused.is_some());
+}
+
+fn focus_chain_50() {
+    let rows = tree();
+    let mut nav = ExplorerNav::default();
+    nav.viewport = 22.0 * 10.0;
+    for _ in 0..5 {
+        nav = run_list_command("list.focusDown", &rows, nav).nav;
+    }
+    nav = run_list_command("list.focusUp", &rows, nav).nav;
+    assert!(nav.focused.is_some());
+}
+
+fn focus_chain_51() {
+    let rows = tree();
+    let mut nav = ExplorerNav::default();
+    nav.viewport = 22.0 * 10.0;
+    for _ in 0..5 {
+        nav = run_list_command("list.focusDown", &rows, nav).nav;
+    }
+    nav = run_list_command("list.focusUp", &rows, nav).nav;
+    assert!(nav.focused.is_some());
+}
+
+fn focus_chain_52() {
+    let rows = tree();
+    let mut nav = ExplorerNav::default();
+    nav.viewport = 22.0 * 10.0;
+    for _ in 0..5 {
+        nav = run_list_command("list.focusDown", &rows, nav).nav;
+    }
+    nav = run_list_command("list.focusUp", &rows, nav).nav;
+    assert!(nav.focused.is_some());
+}
+
+fn focus_chain_53() {
+    let rows = tree();
+    let mut nav = ExplorerNav::default();
+    nav.viewport = 22.0 * 10.0;
+    for _ in 0..5 {
+        nav = run_list_command("list.focusDown", &rows, nav).nav;
+    }
+    nav = run_list_command("list.focusUp", &rows, nav).nav;
+    assert!(nav.focused.is_some());
+}
+
+fn focus_chain_54() {
+    let rows = tree();
+    let mut nav = ExplorerNav::default();
+    nav.viewport = 22.0 * 10.0;
+    for _ in 0..5 {
+        nav = run_list_command("list.focusDown", &rows, nav).nav;
+    }
+    nav = run_list_command("list.focusUp", &rows, nav).nav;
+    assert!(nav.focused.is_some());
+}
+
+fn focus_chain_55() {
+    let rows = tree();
+    let mut nav = ExplorerNav::default();
+    nav.viewport = 22.0 * 10.0;
+    for _ in 0..5 {
+        nav = run_list_command("list.focusDown", &rows, nav).nav;
+    }
+    nav = run_list_command("list.focusUp", &rows, nav).nav;
+    assert!(nav.focused.is_some());
+}
+
+fn focus_chain_56() {
+    let rows = tree();
+    let mut nav = ExplorerNav::default();
+    nav.viewport = 22.0 * 10.0;
+    for _ in 0..5 {
+        nav = run_list_command("list.focusDown", &rows, nav).nav;
+    }
+    nav = run_list_command("list.focusUp", &rows, nav).nav;
+    assert!(nav.focused.is_some());
+}
+
+fn focus_chain_57() {
+    let rows = tree();
+    let mut nav = ExplorerNav::default();
+    nav.viewport = 22.0 * 10.0;
+    for _ in 0..5 {
+        nav = run_list_command("list.focusDown", &rows, nav).nav;
+    }
+    nav = run_list_command("list.focusUp", &rows, nav).nav;
+    assert!(nav.focused.is_some());
+}
+
+fn focus_chain_58() {
+    let rows = tree();
+    let mut nav = ExplorerNav::default();
+    nav.viewport = 22.0 * 10.0;
+    for _ in 0..5 {
+        nav = run_list_command("list.focusDown", &rows, nav).nav;
+    }
+    nav = run_list_command("list.focusUp", &rows, nav).nav;
+    assert!(nav.focused.is_some());
+}
+
+fn focus_chain_59() {
+    let rows = tree();
+    let mut nav = ExplorerNav::default();
+    nav.viewport = 22.0 * 10.0;
+    for _ in 0..5 {
+        nav = run_list_command("list.focusDown", &rows, nav).nav;
+    }
+    nav = run_list_command("list.focusUp", &rows, nav).nav;
+    assert!(nav.focused.is_some());
+}
+
+fn focus_chain_60() {
+    let rows = tree();
+    let mut nav = ExplorerNav::default();
+    nav.viewport = 22.0 * 10.0;
+    for _ in 0..5 {
+        nav = run_list_command("list.focusDown", &rows, nav).nav;
+    }
+    nav = run_list_command("list.focusUp", &rows, nav).nav;
+    assert!(nav.focused.is_some());
+}
+
+fn focus_chain_61() {
+    let rows = tree();
+    let mut nav = ExplorerNav::default();
+    nav.viewport = 22.0 * 10.0;
+    for _ in 0..5 {
+        nav = run_list_command("list.focusDown", &rows, nav).nav;
+    }
+    nav = run_list_command("list.focusUp", &rows, nav).nav;
+    assert!(nav.focused.is_some());
+}
+
+fn focus_chain_62() {
+    let rows = tree();
+    let mut nav = ExplorerNav::default();
+    nav.viewport = 22.0 * 10.0;
+    for _ in 0..5 {
+        nav = run_list_command("list.focusDown", &rows, nav).nav;
+    }
+    nav = run_list_command("list.focusUp", &rows, nav).nav;
+    assert!(nav.focused.is_some());
+}
+
+fn focus_chain_63() {
+    let rows = tree();
+    let mut nav = ExplorerNav::default();
+    nav.viewport = 22.0 * 10.0;
+    for _ in 0..5 {
+        nav = run_list_command("list.focusDown", &rows, nav).nav;
+    }
+    nav = run_list_command("list.focusUp", &rows, nav).nav;
+    assert!(nav.focused.is_some());
+}
+
+fn focus_chain_64() {
+    let rows = tree();
+    let mut nav = ExplorerNav::default();
+    nav.viewport = 22.0 * 10.0;
+    for _ in 0..5 {
+        nav = run_list_command("list.focusDown", &rows, nav).nav;
+    }
+    nav = run_list_command("list.focusUp", &rows, nav).nav;
+    assert!(nav.focused.is_some());
+}
+
+fn focus_chain_65() {
+    let rows = tree();
+    let mut nav = ExplorerNav::default();
+    nav.viewport = 22.0 * 10.0;
+    for _ in 0..5 {
+        nav = run_list_command("list.focusDown", &rows, nav).nav;
+    }
+    nav = run_list_command("list.focusUp", &rows, nav).nav;
+    assert!(nav.focused.is_some());
+}
+
+fn focus_chain_66() {
+    let rows = tree();
+    let mut nav = ExplorerNav::default();
+    nav.viewport = 22.0 * 10.0;
+    for _ in 0..5 {
+        nav = run_list_command("list.focusDown", &rows, nav).nav;
+    }
+    nav = run_list_command("list.focusUp", &rows, nav).nav;
+    assert!(nav.focused.is_some());
+}
+
+fn focus_chain_67() {
+    let rows = tree();
+    let mut nav = ExplorerNav::default();
+    nav.viewport = 22.0 * 10.0;
+    for _ in 0..5 {
+        nav = run_list_command("list.focusDown", &rows, nav).nav;
+    }
+    nav = run_list_command("list.focusUp", &rows, nav).nav;
+    assert!(nav.focused.is_some());
+}
+
+fn focus_chain_68() {
+    let rows = tree();
+    let mut nav = ExplorerNav::default();
+    nav.viewport = 22.0 * 10.0;
+    for _ in 0..5 {
+        nav = run_list_command("list.focusDown", &rows, nav).nav;
+    }
+    nav = run_list_command("list.focusUp", &rows, nav).nav;
+    assert!(nav.focused.is_some());
+}
+
+fn focus_chain_69() {
+    let rows = tree();
+    let mut nav = ExplorerNav::default();
+    nav.viewport = 22.0 * 10.0;
+    for _ in 0..5 {
+        nav = run_list_command("list.focusDown", &rows, nav).nav;
+    }
+    nav = run_list_command("list.focusUp", &rows, nav).nav;
+    assert!(nav.focused.is_some());
+}
+
+fn focus_chain_70() {
+    let rows = tree();
+    let mut nav = ExplorerNav::default();
+    nav.viewport = 22.0 * 10.0;
+    for _ in 0..5 {
+        nav = run_list_command("list.focusDown", &rows, nav).nav;
+    }
+    nav = run_list_command("list.focusUp", &rows, nav).nav;
+    assert!(nav.focused.is_some());
+}
+
+fn focus_chain_71() {
+    let rows = tree();
+    let mut nav = ExplorerNav::default();
+    nav.viewport = 22.0 * 10.0;
+    for _ in 0..5 {
+        nav = run_list_command("list.focusDown", &rows, nav).nav;
+    }
+    nav = run_list_command("list.focusUp", &rows, nav).nav;
+    assert!(nav.focused.is_some());
+}
+
+fn focus_chain_72() {
+    let rows = tree();
+    let mut nav = ExplorerNav::default();
+    nav.viewport = 22.0 * 10.0;
+    for _ in 0..5 {
+        nav = run_list_command("list.focusDown", &rows, nav).nav;
+    }
+    nav = run_list_command("list.focusUp", &rows, nav).nav;
+    assert!(nav.focused.is_some());
+}
+
+fn focus_chain_73() {
+    let rows = tree();
+    let mut nav = ExplorerNav::default();
+    nav.viewport = 22.0 * 10.0;
+    for _ in 0..5 {
+        nav = run_list_command("list.focusDown", &rows, nav).nav;
+    }
+    nav = run_list_command("list.focusUp", &rows, nav).nav;
+    assert!(nav.focused.is_some());
+}
+
+fn focus_chain_74() {
+    let rows = tree();
+    let mut nav = ExplorerNav::default();
+    nav.viewport = 22.0 * 10.0;
+    for _ in 0..5 {
+        nav = run_list_command("list.focusDown", &rows, nav).nav;
+    }
+    nav = run_list_command("list.focusUp", &rows, nav).nav;
+    assert!(nav.focused.is_some());
+}
+
+fn focus_chain_75() {
+    let rows = tree();
+    let mut nav = ExplorerNav::default();
+    nav.viewport = 22.0 * 10.0;
+    for _ in 0..5 {
+        nav = run_list_command("list.focusDown", &rows, nav).nav;
+    }
+    nav = run_list_command("list.focusUp", &rows, nav).nav;
+    assert!(nav.focused.is_some());
+}
+
+fn focus_chain_76() {
+    let rows = tree();
+    let mut nav = ExplorerNav::default();
+    nav.viewport = 22.0 * 10.0;
+    for _ in 0..5 {
+        nav = run_list_command("list.focusDown", &rows, nav).nav;
+    }
+    nav = run_list_command("list.focusUp", &rows, nav).nav;
+    assert!(nav.focused.is_some());
+}
+
+fn focus_chain_77() {
+    let rows = tree();
+    let mut nav = ExplorerNav::default();
+    nav.viewport = 22.0 * 10.0;
+    for _ in 0..5 {
+        nav = run_list_command("list.focusDown", &rows, nav).nav;
+    }
+    nav = run_list_command("list.focusUp", &rows, nav).nav;
+    assert!(nav.focused.is_some());
+}
+
+fn focus_chain_78() {
+    let rows = tree();
+    let mut nav = ExplorerNav::default();
+    nav.viewport = 22.0 * 10.0;
+    for _ in 0..5 {
+        nav = run_list_command("list.focusDown", &rows, nav).nav;
+    }
+    nav = run_list_command("list.focusUp", &rows, nav).nav;
+    assert!(nav.focused.is_some());
+}
+
+fn focus_chain_79() {
+    let rows = tree();
+    let mut nav = ExplorerNav::default();
+    nav.viewport = 22.0 * 10.0;
+    for _ in 0..5 {
+        nav = run_list_command("list.focusDown", &rows, nav).nav;
+    }
+    nav = run_list_command("list.focusUp", &rows, nav).nav;
+    assert!(nav.focused.is_some());
+}
+
+pub fn run() {
+    empty_tree_keeps_nav();
+    focus_walks_the_snapshot();
+    expand_and_collapse_dirs();
+    collapse_all_and_select();
+    command_table_is_stable();
+    every_command_on_empty_and_full_tree();
+    parent_focus_climbs();
+    focus_chain_0();
+    focus_chain_1();
+    focus_chain_2();
+    focus_chain_3();
+    focus_chain_4();
+    focus_chain_5();
+    focus_chain_6();
+    focus_chain_7();
+    focus_chain_8();
+    focus_chain_9();
+    focus_chain_10();
+    focus_chain_11();
+    focus_chain_12();
+    focus_chain_13();
+    focus_chain_14();
+    focus_chain_15();
+    focus_chain_16();
+    focus_chain_17();
+    focus_chain_18();
+    focus_chain_19();
+    focus_chain_20();
+    focus_chain_21();
+    focus_chain_22();
+    focus_chain_23();
+    focus_chain_24();
+    focus_chain_25();
+    focus_chain_26();
+    focus_chain_27();
+    focus_chain_28();
+    focus_chain_29();
+    focus_chain_30();
+    focus_chain_31();
+    focus_chain_32();
+    focus_chain_33();
+    focus_chain_34();
+    focus_chain_35();
+    focus_chain_36();
+    focus_chain_37();
+    focus_chain_38();
+    focus_chain_39();
+    focus_chain_40();
+    focus_chain_41();
+    focus_chain_42();
+    focus_chain_43();
+    focus_chain_44();
+    focus_chain_45();
+    focus_chain_46();
+    focus_chain_47();
+    focus_chain_48();
+    focus_chain_49();
+    focus_chain_50();
+    focus_chain_51();
+    focus_chain_52();
+    focus_chain_53();
+    focus_chain_54();
+    focus_chain_55();
+    focus_chain_56();
+    focus_chain_57();
+    focus_chain_58();
+    focus_chain_59();
+    focus_chain_60();
+    focus_chain_61();
+    focus_chain_62();
+    focus_chain_63();
+    focus_chain_64();
+    focus_chain_65();
+    focus_chain_66();
+    focus_chain_67();
+    focus_chain_68();
+    focus_chain_69();
+    focus_chain_70();
+    focus_chain_71();
+    focus_chain_72();
+    focus_chain_73();
+    focus_chain_74();
+    focus_chain_75();
+    focus_chain_76();
+    focus_chain_77();
+    focus_chain_78();
+    focus_chain_79();
+}

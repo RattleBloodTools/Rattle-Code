@@ -1,0 +1,284 @@
+//! The list commands (listCommands.ts) on the Explorer tree.
+//!
+//! Adapted from RSCode `native/crates/app/src/workbench/explorer_keyboard.rs`. The GPUI Workbench
+//! methods become a portable navigator over a snapshot of tree rows. The caller applies expand,
+//! focus, selection and open-file effects.
+
+use std::path::{Path, PathBuf};
+
+use crate::list_tree::{self, ListScroll};
+
+pub const ROW_HEIGHT: f32 = 22.0;
+
+pub const EXPLORER_LIST_COMMANDS: [&str; 24] = [
+    "list.focusDown",
+    "list.focusUp",
+    "list.focusAnyDown",
+    "list.focusAnyUp",
+    "list.focusPageDown",
+    "list.focusPageUp",
+    "list.focusFirst",
+    "list.focusLast",
+    "list.focusAnyFirst",
+    "list.focusAnyLast",
+    "list.expand",
+    "list.collapse",
+    "list.collapseAll",
+    "list.toggleExpand",
+    "list.select",
+    "list.expandSelectionDown",
+    "list.expandSelectionUp",
+    "list.selectAll",
+    "list.toggleSelection",
+    "list.clear",
+    "list.focusParent",
+    "list.collapseAllToFocus",
+    "list.selectAndPreserveFocus",
+    "list.showHover",
+];
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct ExplorerRow {
+    pub path: PathBuf,
+    pub depth: usize,
+    pub is_dir: bool,
+    pub has_nests: bool,
+    pub expanded: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Default)]
+pub struct ExplorerNav {
+    pub focused: Option<PathBuf>,
+    pub selected: Vec<PathBuf>,
+    pub anchor: Option<PathBuf>,
+    pub scroll_top: f32,
+    pub viewport: f32,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum ExplorerEffect {
+    None,
+    Focus(PathBuf),
+    Expand(PathBuf),
+    Collapse(PathBuf),
+    CollapseAll,
+    CollapseRecursive(PathBuf),
+    Toggle(PathBuf),
+    Open { path: PathBuf, preserve_focus: bool },
+    Hover { path: PathBuf, index: usize },
+    Scroll(f32),
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct ExplorerCommandResult {
+    pub nav: ExplorerNav,
+    pub effects: Vec<ExplorerEffect>,
+}
+
+impl ExplorerNav {
+    pub fn focus_index(&self, rows: &[ExplorerRow]) -> Option<usize> {
+        self.focused.as_ref().and_then(|focused| rows.iter().position(|row| &row.path == focused))
+    }
+}
+
+pub fn run_list_command(id: &str, rows: &[ExplorerRow], mut nav: ExplorerNav) -> ExplorerCommandResult {
+    if rows.is_empty() {
+        return ExplorerCommandResult { nav, effects: Vec::new() };
+    }
+    let paths: Vec<PathBuf> = rows.iter().map(|row| row.path.clone()).collect();
+    let focus = nav.focus_index(rows);
+    let last = rows.len() - 1;
+    let mut effects = Vec::new();
+    match id {
+        "list.focusDown" | "list.focusAnyDown" => {
+            let target = paths[focus.map_or(0, |index| (index + 1).min(last))].clone();
+            nav.focused = Some(target.clone());
+            nav.anchor = Some(target.clone());
+            effects.push(ExplorerEffect::Focus(target));
+        }
+        "list.focusUp" | "list.focusAnyUp" => {
+            let target = paths[focus.map_or(last, |index| index.saturating_sub(1))].clone();
+            nav.focused = Some(target.clone());
+            nav.anchor = Some(target.clone());
+            effects.push(ExplorerEffect::Focus(target));
+        }
+        "list.focusFirst" | "list.focusAnyFirst" => {
+            let target = paths[0].clone();
+            nav.focused = Some(target.clone());
+            nav.anchor = Some(target.clone());
+            effects.push(ExplorerEffect::Focus(target));
+        }
+        "list.focusLast" | "list.focusAnyLast" => {
+            let target = paths[last].clone();
+            nav.focused = Some(target.clone());
+            nav.anchor = Some(target.clone());
+            effects.push(ExplorerEffect::Focus(target));
+        }
+        "list.focusPageDown" => return focus_page(true, focus, rows, nav),
+        "list.focusPageUp" => return focus_page(false, focus, rows, nav),
+        "list.expand" => {
+            let Some(index) = focus else {
+                return ExplorerCommandResult { nav, effects };
+            };
+            let row = &rows[index];
+            if (row.is_dir || row.has_nests) && !row.expanded {
+                effects.push(ExplorerEffect::Expand(row.path.clone()));
+            } else if rows.get(index + 1).is_some_and(|child| child.depth > row.depth) {
+                let target = paths[index + 1].clone();
+                nav.focused = Some(target.clone());
+                nav.anchor = Some(target.clone());
+                effects.push(ExplorerEffect::Focus(target));
+            }
+        }
+        "list.collapse" => {
+            let Some(index) = focus else {
+                return ExplorerCommandResult { nav, effects };
+            };
+            let row = &rows[index];
+            if (row.is_dir || row.has_nests) && row.expanded {
+                effects.push(ExplorerEffect::Collapse(row.path.clone()));
+            } else if let Some(parent) = rows[..index].iter().rposition(|parent| parent.depth < row.depth) {
+                let target = paths[parent].clone();
+                nav.focused = Some(target.clone());
+                nav.anchor = Some(target.clone());
+                effects.push(ExplorerEffect::Focus(target));
+            }
+        }
+        "list.collapseAll" => effects.push(ExplorerEffect::CollapseAll),
+        "list.toggleExpand" => {
+            let Some(index) = focus else {
+                return ExplorerCommandResult { nav, effects };
+            };
+            if rows[index].is_dir || rows[index].has_nests {
+                effects.push(ExplorerEffect::Toggle(paths[index].clone()));
+            } else {
+                return select_focus(rows, nav, true);
+            }
+        }
+        "list.select" => return select_focus(rows, nav, false),
+        "list.selectAndPreserveFocus" => return select_focus(rows, nav, true),
+        "list.focusParent" => {
+            let depths: Vec<usize> = rows.iter().map(|row| row.depth).collect();
+            if let Some(parent) = focus.and_then(|index| list_tree::parent(&depths, index)) {
+                let target = paths[parent].clone();
+                nav.focused = Some(target.clone());
+                nav.anchor = Some(target.clone());
+                effects.push(ExplorerEffect::Focus(target));
+            }
+        }
+        "list.collapseAllToFocus" => {
+            let Some(index) = focus else {
+                return ExplorerCommandResult { nav, effects };
+            };
+            effects.push(ExplorerEffect::CollapseRecursive(paths[index].clone()));
+            nav.selected = vec![paths[index].clone()];
+            nav.anchor = Some(paths[index].clone());
+        }
+        "list.showHover" => {
+            let Some(index) = focus else {
+                return ExplorerCommandResult { nav, effects };
+            };
+            effects.push(ExplorerEffect::Hover { path: paths[index].clone(), index });
+        }
+        "list.expandSelectionDown" | "list.expandSelectionUp" => {
+            let next = match (focus, id == "list.expandSelectionDown") {
+                (None, down) => {
+                    if down {
+                        0
+                    } else {
+                        last
+                    }
+                }
+                (Some(index), true) => (index + 1).min(last),
+                (Some(index), false) => index.saturating_sub(1),
+            };
+            if focus != Some(next) {
+                list_tree::expand_multi_selection(&mut nav.selected, focus.map(|index| &paths[index]), &paths[next]);
+                nav.focused = Some(paths[next].clone());
+            }
+        }
+        "list.selectAll" => {
+            nav.selected = paths;
+        }
+        "list.toggleSelection" => {
+            let Some(index) = focus else {
+                return ExplorerCommandResult { nav, effects };
+            };
+            match nav.selected.iter().position(|path| *path == paths[index]) {
+                Some(position) => {
+                    nav.selected.remove(position);
+                }
+                None => nav.selected.push(paths[index].clone()),
+            }
+        }
+        "list.clear" => {
+            if nav.selected.len() <= 1 {
+                nav.focused = None;
+            }
+            nav.selected.clear();
+            nav.anchor = None;
+        }
+        _ => {}
+    }
+    ExplorerCommandResult { nav, effects }
+}
+
+fn select_focus(rows: &[ExplorerRow], mut nav: ExplorerNav, preserve_focus: bool) -> ExplorerCommandResult {
+    let Some(focused) = nav.focused.clone() else {
+        return ExplorerCommandResult { nav, effects: Vec::new() };
+    };
+    let row = rows.iter().find(|row| row.path == focused);
+    let is_dir = row.map(|row| row.is_dir).unwrap_or(false);
+    let collapsible = row.map(|row| row.is_dir || row.has_nests).unwrap_or(false);
+    let mut effects = Vec::new();
+    if collapsible {
+        effects.push(ExplorerEffect::Toggle(focused.clone()));
+    }
+    nav.selected = vec![focused.clone()];
+    nav.anchor = Some(focused.clone());
+    if !is_dir {
+        effects.push(ExplorerEffect::Open { path: focused, preserve_focus });
+    }
+    ExplorerCommandResult { nav, effects }
+}
+
+fn focus_page(down: bool, focus: Option<usize>, rows: &[ExplorerRow], mut nav: ExplorerNav) -> ExplorerCommandResult {
+    let list = ListScroll {
+        count: rows.len(),
+        row_height: ROW_HEIGHT,
+        viewport: nav.viewport.max(ROW_HEIGHT),
+        scroll_top: nav.scroll_top,
+    };
+    let Some((target, scroll_top)) = list_tree::page_focus(list, down, focus) else {
+        return ExplorerCommandResult { nav, effects: Vec::new() };
+    };
+    nav.scroll_top = scroll_top;
+    nav.focused = Some(rows[target].path.clone());
+    nav.anchor = Some(rows[target].path.clone());
+    ExplorerCommandResult {
+        nav,
+        effects: vec![ExplorerEffect::Focus(rows[target].path.clone()), ExplorerEffect::Scroll(scroll_top)],
+    }
+}
+
+pub fn is_list_command(id: &str) -> bool {
+    EXPLORER_LIST_COMMANDS.contains(&id)
+}
+
+pub fn context_files(rows: &[ExplorerRow], nav: &ExplorerNav, respect_multi: bool) -> Vec<PathBuf> {
+    let selected = if respect_multi && nav.selected.len() > 1 {
+        nav.selected.clone()
+    } else if let Some(focused) = &nav.focused {
+        vec![focused.clone()]
+    } else {
+        Vec::new()
+    };
+    selected
+        .into_iter()
+        .filter(|path| rows.iter().any(|row| &row.path == path && !row.is_dir))
+        .collect()
+}
+
+pub fn parent_folder(path: &Path) -> Option<PathBuf> {
+    path.parent().map(Path::to_path_buf)
+}

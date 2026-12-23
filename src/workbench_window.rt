@@ -11,8 +11,10 @@ use crate::command_palette::{command_picks, CommandPick, CommandsHistory, Comman
 use crate::editor_session::{CursorMove, EditorSession, FindField, FindOption};
 use crate::input_box::Motion as InputMotion;
 use crate::quick_input::{Entry as QuickEntry, Focus as QuickFocus, Item as QuickItem, Kind as QuickKind, QuickInput};
+use crate::search_view_model::SearchField;
 use crate::theme_kind::ThemeKind;
 use crate::workbench_layout::{Arrangement, Grid, Part, PartSizes, Position};
+use crate::workbench_session::WorkbenchSession;
 
 pub const WELCOME_W: u32 = 1280;
 pub const WELCOME_H: u32 = 760;
@@ -292,6 +294,8 @@ pub struct WelcomeState {
     pub palette_history: CommandsHistory,
     pub palette_tfidf: CommandsTfIdf,
     pub save_prompt: Option<QuickInput>,
+    pub interactions: WorkbenchSession,
+    pub text_search_mode: bool,
 }
 
 impl WelcomeState {
@@ -325,6 +329,8 @@ impl WelcomeState {
             palette_history: CommandsHistory::new(DEFAULT_HISTORY_LENGTH),
             palette_tfidf: CommandsTfIdf::default(),
             save_prompt: None,
+            interactions: WorkbenchSession::new(),
+            text_search_mode: false,
         }
     }
 
@@ -384,6 +390,8 @@ impl WelcomeState {
         if let Some(status) = status {
             self.status_text = status;
         }
+        self.interactions.sync_open_editors(self.session.as_ref());
+        let _ = self.interactions.status_parts(self.session.as_ref());
     }
 
     pub fn build_grid(&self) -> Grid {
@@ -790,6 +798,7 @@ pub fn handle_click(state: &mut WelcomeState, x: u32, y: u32) -> bool {
             state.panel_tab = idx;
             let tabs = ["Problems", "Output", "Debug Console", "Terminal"];
             if idx < tabs.len() {
+                state.show_panel = true;
                 state.status_text = format!("Panel: {}", tabs[idx]);
             }
         }
@@ -1487,6 +1496,23 @@ fn symbol_char(symbol: u32) -> Option<char> {
     None
 }
 
+fn prefix_at_cursor(session: &EditorSession) -> String {
+    let cursor = session.cursor();
+    let line = session.lines().get(cursor.line).cloned().unwrap_or_default();
+    let chars: Vec<char> = line.chars().collect();
+    let end = cursor.column.min(chars.len());
+    let mut start = end;
+    while start > 0 {
+        let c = chars[start - 1];
+        if c.is_alphanumeric() || c == '_' {
+            start -= 1;
+        } else {
+            break;
+        }
+    }
+    chars[start..end].iter().collect()
+}
+
 fn handle_global_shortcut(state: &mut WelcomeState, symbol: u32, modifiers: u16) -> bool {
     let control = modifiers & 0x0004 != 0;
     let shift = modifiers & 0x0001 != 0;
@@ -1499,7 +1525,26 @@ fn handle_global_shortcut(state: &mut WelcomeState, symbol: u32, modifiers: u16)
         state.active_activity = 1;
         state.show_sidebar = true;
         state.search_focused = true;
+        state.text_search_mode = false;
         state.status_text = "Search workspace files".to_string();
+        return true;
+    }
+    if control && shift && key == Some('f') {
+        state.active_activity = 1;
+        state.show_sidebar = true;
+        state.search_focused = true;
+        state.text_search_mode = true;
+        state.status_text = "Search in files".to_string();
+        return true;
+    }
+    if control && key == Some(' ') {
+        let (prefix, text, caret) = match &state.session {
+            Some(session) => (prefix_at_cursor(session), session.text(), session.cursor()),
+            None => return true,
+        };
+        let items = crate::workbench_session::word_completions(&text, &prefix);
+        state.interactions.trigger_suggest(caret, &items, false);
+        state.status_text = state.interactions.suggest.status_label(items.len());
         return true;
     }
     if control && key == Some('s') {
@@ -1663,7 +1708,53 @@ fn handle_key_press(state: &mut WelcomeState, symbol: u32, modifiers: u16) -> bo
     let control = modifiers & 0x0004 != 0;
     let shift = modifiers & 0x0001 != 0;
     let key = symbol_char(symbol).map(|character| character.to_ascii_lowercase());
+    if state.interactions.suggest.visible() {
+        match symbol {
+            0xff1b => {
+                state.interactions.hide_suggest();
+                return true;
+            }
+            0xff54 => {
+                let count = 32;
+                state.interactions.suggest.move_focus(1, count);
+                return true;
+            }
+            0xff52 => {
+                let count = 32;
+                state.interactions.suggest.move_focus(-1, count);
+                return true;
+            }
+            _ => {}
+        }
+    }
     if !state.search_focused { return false; }
+    if state.text_search_mode {
+        let field = SearchField::Query;
+        match symbol {
+            0xff1b => state.search_focused = false,
+            0xff08 | 0xffff => {
+                let mut value = state.interactions.search.value(field).to_string();
+                value.pop();
+                state.interactions.search.input_mut(field).value.set_value(value);
+            }
+            0xff0d => {
+                if let Some(root) = state.workspace_dir.clone() {
+                    match state.interactions.run_workspace_search(std::path::Path::new(&root)) {
+                        Ok(count) => state.status_text = format!("{count} text matches"),
+                        Err(error) => state.status_text = error,
+                    }
+                }
+            }
+            _ => {
+                let Some(character) = symbol_char(symbol) else { return false };
+                if character.is_control() { return false; }
+                let mut value = state.interactions.search.value(field).to_string();
+                value.push(character);
+                state.interactions.search.input_mut(field).value.set_value(value);
+            }
+        }
+        return true;
+    }
     match symbol {
         0xff1b => state.search_focused = false,
         0xff08 | 0xffff => { state.search_query.pop(); }
@@ -2014,6 +2105,10 @@ fn draw_side_bar(frame: &mut [u8], fw: u32, fh: u32, rect: Rect, pal: &Palette, 
 }
 
 fn draw_search_sidebar(frame: &mut [u8], fw: u32, fh: u32, rect: Rect, pal: &Palette, state: &WelcomeState) {
+    if state.text_search_mode {
+        draw_text_search_sidebar(frame, fw, fh, rect, pal, state);
+        return;
+    }
     let input_x = rect.x + 12;
     let input_y = rect.y + 44;
     let input_w = rect.w.saturating_sub(24);
@@ -2052,6 +2147,38 @@ fn draw_search_sidebar(frame: &mut [u8], fw: u32, fh: u32, rect: Rect, pal: &Pal
     }
     if state.search_results.is_empty() {
         text_rgb(frame, fw, fh, "No files match this query.", rect.x + 14, input_y + 58, 1, pal.fg_muted);
+    }
+}
+
+fn draw_text_search_sidebar(frame: &mut [u8], fw: u32, fh: u32, rect: Rect, pal: &Palette, state: &WelcomeState) {
+    let input_x = rect.x + 12;
+    let input_y = rect.y + 44;
+    let input_w = rect.w.saturating_sub(24);
+    let edge = if state.search_focused { pal.accent } else { pal.card_border };
+    draw_rounded_rect(frame, fw, fh, input_x, input_y, input_w, 28, 3, pal.input_bg, edge);
+    let query = state.interactions.search.value(SearchField::Query);
+    let label = if query.is_empty() { "Search" } else { query };
+    text_rgb(frame, fw, fh, label, input_x + 10, input_y + 10, 1, if query.is_empty() { pal.fg_muted } else { pal.fg_primary });
+    let mut y = rect.y + 84;
+    let max_y = rect.y + rect.h.saturating_sub(8);
+    if state.interactions.search.result.files.is_empty() {
+        text_rgb(frame, fw, fh, "Ctrl+Shift+F then Enter to search.", rect.x + 14, y, 1, pal.fg_muted);
+        return;
+    }
+    for file in &state.interactions.search.result.files {
+        if y + 16 > max_y {
+            break;
+        }
+        let name = file.path.file_name().and_then(|name| name.to_str()).unwrap_or("file");
+        text_rgb(frame, fw, fh, &format!("{name}  {}", file.matches.len()), rect.x + 14, y, 1, pal.fg_text);
+        y += 18;
+        for found in file.matches.iter().take(4) {
+            if y + 16 > max_y {
+                break;
+            }
+            text_rgb(frame, fw, fh, &clip_label(found.text(), (rect.w.saturating_sub(28) / 6) as usize), rect.x + 22, y, 1, pal.fg_muted);
+            y += 16;
+        }
     }
 }
 
@@ -2283,13 +2410,39 @@ fn draw_bottom_panel(frame: &mut [u8], fw: u32, fh: u32, rect: Rect, pal: &Palet
         tx += tw + 22;
     }
 
+    if state.panel_tab == 0 {
+        draw_problems_panel(frame, fw, fh, rect, pal, state);
+        return;
+    }
     let message = match state.panel_tab {
-        0 => "No problems have been detected in the workspace.",
         1 => "Rattle Code output channel ready.",
         2 => "Debug console is ready.",
         _ => "Terminal host is not attached yet.",
     };
     text_rgb(frame, fw, fh, message, rect.x + 16, rect.y + 44, 1, pal.fg_muted);
+}
+
+fn draw_problems_panel(frame: &mut [u8], fw: u32, fh: u32, rect: Rect, pal: &Palette, state: &WelcomeState) {
+    let active = state.session.as_ref().and_then(|session| session.path.clone());
+    let rows = state.interactions.problem_tree_rows(active.as_deref());
+    if rows.is_empty() {
+        text_rgb(frame, fw, fh, state.interactions.problems.empty_message(), rect.x + 16, rect.y + 44, 1, pal.fg_muted);
+        return;
+    }
+    let mut y = rect.y + 40;
+    let max_y = rect.y + rect.h.saturating_sub(8);
+    for row in rows.iter().take(24) {
+        if y + 16 > max_y {
+            break;
+        }
+        let label = match row {
+            crate::problems_view::ProblemsRow::Resource(resource) => resource.rsplit(['/', '\\']).next().unwrap_or(resource).to_string(),
+            crate::problems_view::ProblemsRow::Marker(resource, index) => format!("{resource}:{index}"),
+            crate::problems_view::ProblemsRow::Related(_, _, related) => format!("  related {related}"),
+        };
+        text_rgb(frame, fw, fh, &clip_label(&label, (rect.w.saturating_sub(24) / 6) as usize), rect.x + 12, y, 1, pal.fg_text);
+        y += 18;
+    }
 }
 
 fn draw_editor_overlays(frame: &mut [u8], fw: u32, fh: u32, pal: &Palette, state: &WelcomeState) {

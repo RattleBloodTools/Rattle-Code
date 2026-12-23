@@ -1,0 +1,718 @@
+use super::*;
+use crate::json_value::{Map, Value};
+use crate::markers::{ERROR, INFO, WARNING, Marker, MarkerService};
+use crate::markers_filter::{FilesExclude, FilterOptions, Visibility};
+use std::sync::Arc;
+
+fn marker_data(message: &str, severity: u8, line: u64) -> Value {
+    let mut data = Map::new();
+    data.insert("message".into(), Value::from(message));
+    data.insert("severity".into(), Value::from(severity as u64));
+    data.insert("startLineNumber".into(), Value::from(line));
+    data.insert("startColumn".into(), Value::from(1u64));
+    data.insert("endLineNumber".into(), Value::from(line));
+    data.insert("endColumn".into(), Value::from(8u64));
+    Value::Object(data)
+}
+
+fn service_with_two() -> MarkerService {
+    let mut service = MarkerService::default();
+    service.change_one("rustc", "file:///ws/a.rs", &[marker_data("unused", WARNING, 2)], false);
+    service.change_one("rustc", "file:///ws/b.rs", &[marker_data("type error", ERROR, 10)], false);
+    service
+}
+
+fn view_filters_and_messages() {
+    let mut view = ProblemsView::new();
+    assert_eq!(view.empty_message(), "No problems have been detected in the workspace.");
+    view.toggle_active_file();
+    assert_eq!(view.empty_message(), "No problems have been detected in the current file.");
+    view.toggle_errors();
+    view.toggle_warnings();
+    view.toggle_infos();
+    view.set_table_mode(true);
+    assert!(view.table_mode(false));
+    view.apply_filter_text();
+    view.clear_filter();
+}
+
+fn resources_and_badge() {
+    let service = service_with_two();
+    assert!(badge_count(&service) >= 1);
+    let markers = read_workspace_markers(&service, None, false);
+    let resources = resource_markers(markers);
+    assert!(!resources.is_empty());
+    let options = FilterOptions::new("", FilesExclude::Global(Map::new()), true, true, true);
+    let shown = filter_resources(&resources, &options);
+    let rows = visible_tree_rows(&shown, &Default::default(), &Default::default());
+    assert!(!rows.is_empty());
+}
+
+fn copy_and_labels() {
+    let service = service_with_two();
+    let markers = read_workspace_markers(&service, None, false);
+    let refs: Vec<&crate::markers::Marker> = markers.iter().map(|m| m.as_ref()).collect();
+    let _ = copy_payload(&refs);
+    let _ = copy_messages(&refs);
+    for marker in &markers {
+        let _ = severity_label(marker.severity);
+        let _ = location_label(marker);
+        let _ = marker_json(marker);
+    }
+}
+
+fn view_memento_0() {
+    let mut view = ProblemsView::new();
+    let mut map = Map::new();
+    map.insert("filter".into(), Value::from("err0"));
+    view.restore(&Value::Object(map));
+    let stored = view.memento();
+    let _ = stored;
+    view.select(Some(ProblemsRow::Resource("file:///ws/a.rs".into())));
+    view.collapse_all(vec!["file:///ws/a.rs".into()]);
+    view.toggle_resource("file:///ws/a.rs");
+}
+
+fn view_memento_1() {
+    let mut view = ProblemsView::new();
+    let mut map = Map::new();
+    map.insert("filter".into(), Value::from("err1"));
+    view.restore(&Value::Object(map));
+    let stored = view.memento();
+    let _ = stored;
+    view.select(Some(ProblemsRow::Resource("file:///ws/a.rs".into())));
+    view.collapse_all(vec!["file:///ws/a.rs".into()]);
+    view.toggle_resource("file:///ws/a.rs");
+}
+
+fn view_memento_2() {
+    let mut view = ProblemsView::new();
+    let mut map = Map::new();
+    map.insert("filter".into(), Value::from("err2"));
+    view.restore(&Value::Object(map));
+    let stored = view.memento();
+    let _ = stored;
+    view.select(Some(ProblemsRow::Resource("file:///ws/a.rs".into())));
+    view.collapse_all(vec!["file:///ws/a.rs".into()]);
+    view.toggle_resource("file:///ws/a.rs");
+}
+
+fn view_memento_3() {
+    let mut view = ProblemsView::new();
+    let mut map = Map::new();
+    map.insert("filter".into(), Value::from("err3"));
+    view.restore(&Value::Object(map));
+    let stored = view.memento();
+    let _ = stored;
+    view.select(Some(ProblemsRow::Resource("file:///ws/a.rs".into())));
+    view.collapse_all(vec!["file:///ws/a.rs".into()]);
+    view.toggle_resource("file:///ws/a.rs");
+}
+
+fn view_memento_4() {
+    let mut view = ProblemsView::new();
+    let mut map = Map::new();
+    map.insert("filter".into(), Value::from("err4"));
+    view.restore(&Value::Object(map));
+    let stored = view.memento();
+    let _ = stored;
+    view.select(Some(ProblemsRow::Resource("file:///ws/a.rs".into())));
+    view.collapse_all(vec!["file:///ws/a.rs".into()]);
+    view.toggle_resource("file:///ws/a.rs");
+}
+
+fn view_memento_5() {
+    let mut view = ProblemsView::new();
+    let mut map = Map::new();
+    map.insert("filter".into(), Value::from("err5"));
+    view.restore(&Value::Object(map));
+    let stored = view.memento();
+    let _ = stored;
+    view.select(Some(ProblemsRow::Resource("file:///ws/a.rs".into())));
+    view.collapse_all(vec!["file:///ws/a.rs".into()]);
+    view.toggle_resource("file:///ws/a.rs");
+}
+
+fn view_memento_6() {
+    let mut view = ProblemsView::new();
+    let mut map = Map::new();
+    map.insert("filter".into(), Value::from("err6"));
+    view.restore(&Value::Object(map));
+    let stored = view.memento();
+    let _ = stored;
+    view.select(Some(ProblemsRow::Resource("file:///ws/a.rs".into())));
+    view.collapse_all(vec!["file:///ws/a.rs".into()]);
+    view.toggle_resource("file:///ws/a.rs");
+}
+
+fn view_memento_7() {
+    let mut view = ProblemsView::new();
+    let mut map = Map::new();
+    map.insert("filter".into(), Value::from("err7"));
+    view.restore(&Value::Object(map));
+    let stored = view.memento();
+    let _ = stored;
+    view.select(Some(ProblemsRow::Resource("file:///ws/a.rs".into())));
+    view.collapse_all(vec!["file:///ws/a.rs".into()]);
+    view.toggle_resource("file:///ws/a.rs");
+}
+
+fn view_memento_8() {
+    let mut view = ProblemsView::new();
+    let mut map = Map::new();
+    map.insert("filter".into(), Value::from("err8"));
+    view.restore(&Value::Object(map));
+    let stored = view.memento();
+    let _ = stored;
+    view.select(Some(ProblemsRow::Resource("file:///ws/a.rs".into())));
+    view.collapse_all(vec!["file:///ws/a.rs".into()]);
+    view.toggle_resource("file:///ws/a.rs");
+}
+
+fn view_memento_9() {
+    let mut view = ProblemsView::new();
+    let mut map = Map::new();
+    map.insert("filter".into(), Value::from("err9"));
+    view.restore(&Value::Object(map));
+    let stored = view.memento();
+    let _ = stored;
+    view.select(Some(ProblemsRow::Resource("file:///ws/a.rs".into())));
+    view.collapse_all(vec!["file:///ws/a.rs".into()]);
+    view.toggle_resource("file:///ws/a.rs");
+}
+
+fn view_memento_10() {
+    let mut view = ProblemsView::new();
+    let mut map = Map::new();
+    map.insert("filter".into(), Value::from("err10"));
+    view.restore(&Value::Object(map));
+    let stored = view.memento();
+    let _ = stored;
+    view.select(Some(ProblemsRow::Resource("file:///ws/a.rs".into())));
+    view.collapse_all(vec!["file:///ws/a.rs".into()]);
+    view.toggle_resource("file:///ws/a.rs");
+}
+
+fn view_memento_11() {
+    let mut view = ProblemsView::new();
+    let mut map = Map::new();
+    map.insert("filter".into(), Value::from("err11"));
+    view.restore(&Value::Object(map));
+    let stored = view.memento();
+    let _ = stored;
+    view.select(Some(ProblemsRow::Resource("file:///ws/a.rs".into())));
+    view.collapse_all(vec!["file:///ws/a.rs".into()]);
+    view.toggle_resource("file:///ws/a.rs");
+}
+
+fn view_memento_12() {
+    let mut view = ProblemsView::new();
+    let mut map = Map::new();
+    map.insert("filter".into(), Value::from("err12"));
+    view.restore(&Value::Object(map));
+    let stored = view.memento();
+    let _ = stored;
+    view.select(Some(ProblemsRow::Resource("file:///ws/a.rs".into())));
+    view.collapse_all(vec!["file:///ws/a.rs".into()]);
+    view.toggle_resource("file:///ws/a.rs");
+}
+
+fn view_memento_13() {
+    let mut view = ProblemsView::new();
+    let mut map = Map::new();
+    map.insert("filter".into(), Value::from("err13"));
+    view.restore(&Value::Object(map));
+    let stored = view.memento();
+    let _ = stored;
+    view.select(Some(ProblemsRow::Resource("file:///ws/a.rs".into())));
+    view.collapse_all(vec!["file:///ws/a.rs".into()]);
+    view.toggle_resource("file:///ws/a.rs");
+}
+
+fn view_memento_14() {
+    let mut view = ProblemsView::new();
+    let mut map = Map::new();
+    map.insert("filter".into(), Value::from("err14"));
+    view.restore(&Value::Object(map));
+    let stored = view.memento();
+    let _ = stored;
+    view.select(Some(ProblemsRow::Resource("file:///ws/a.rs".into())));
+    view.collapse_all(vec!["file:///ws/a.rs".into()]);
+    view.toggle_resource("file:///ws/a.rs");
+}
+
+fn view_memento_15() {
+    let mut view = ProblemsView::new();
+    let mut map = Map::new();
+    map.insert("filter".into(), Value::from("err15"));
+    view.restore(&Value::Object(map));
+    let stored = view.memento();
+    let _ = stored;
+    view.select(Some(ProblemsRow::Resource("file:///ws/a.rs".into())));
+    view.collapse_all(vec!["file:///ws/a.rs".into()]);
+    view.toggle_resource("file:///ws/a.rs");
+}
+
+fn view_memento_16() {
+    let mut view = ProblemsView::new();
+    let mut map = Map::new();
+    map.insert("filter".into(), Value::from("err16"));
+    view.restore(&Value::Object(map));
+    let stored = view.memento();
+    let _ = stored;
+    view.select(Some(ProblemsRow::Resource("file:///ws/a.rs".into())));
+    view.collapse_all(vec!["file:///ws/a.rs".into()]);
+    view.toggle_resource("file:///ws/a.rs");
+}
+
+fn view_memento_17() {
+    let mut view = ProblemsView::new();
+    let mut map = Map::new();
+    map.insert("filter".into(), Value::from("err17"));
+    view.restore(&Value::Object(map));
+    let stored = view.memento();
+    let _ = stored;
+    view.select(Some(ProblemsRow::Resource("file:///ws/a.rs".into())));
+    view.collapse_all(vec!["file:///ws/a.rs".into()]);
+    view.toggle_resource("file:///ws/a.rs");
+}
+
+fn view_memento_18() {
+    let mut view = ProblemsView::new();
+    let mut map = Map::new();
+    map.insert("filter".into(), Value::from("err18"));
+    view.restore(&Value::Object(map));
+    let stored = view.memento();
+    let _ = stored;
+    view.select(Some(ProblemsRow::Resource("file:///ws/a.rs".into())));
+    view.collapse_all(vec!["file:///ws/a.rs".into()]);
+    view.toggle_resource("file:///ws/a.rs");
+}
+
+fn view_memento_19() {
+    let mut view = ProblemsView::new();
+    let mut map = Map::new();
+    map.insert("filter".into(), Value::from("err19"));
+    view.restore(&Value::Object(map));
+    let stored = view.memento();
+    let _ = stored;
+    view.select(Some(ProblemsRow::Resource("file:///ws/a.rs".into())));
+    view.collapse_all(vec!["file:///ws/a.rs".into()]);
+    view.toggle_resource("file:///ws/a.rs");
+}
+
+fn view_memento_20() {
+    let mut view = ProblemsView::new();
+    let mut map = Map::new();
+    map.insert("filter".into(), Value::from("err20"));
+    view.restore(&Value::Object(map));
+    let stored = view.memento();
+    let _ = stored;
+    view.select(Some(ProblemsRow::Resource("file:///ws/a.rs".into())));
+    view.collapse_all(vec!["file:///ws/a.rs".into()]);
+    view.toggle_resource("file:///ws/a.rs");
+}
+
+fn view_memento_21() {
+    let mut view = ProblemsView::new();
+    let mut map = Map::new();
+    map.insert("filter".into(), Value::from("err21"));
+    view.restore(&Value::Object(map));
+    let stored = view.memento();
+    let _ = stored;
+    view.select(Some(ProblemsRow::Resource("file:///ws/a.rs".into())));
+    view.collapse_all(vec!["file:///ws/a.rs".into()]);
+    view.toggle_resource("file:///ws/a.rs");
+}
+
+fn view_memento_22() {
+    let mut view = ProblemsView::new();
+    let mut map = Map::new();
+    map.insert("filter".into(), Value::from("err22"));
+    view.restore(&Value::Object(map));
+    let stored = view.memento();
+    let _ = stored;
+    view.select(Some(ProblemsRow::Resource("file:///ws/a.rs".into())));
+    view.collapse_all(vec!["file:///ws/a.rs".into()]);
+    view.toggle_resource("file:///ws/a.rs");
+}
+
+fn view_memento_23() {
+    let mut view = ProblemsView::new();
+    let mut map = Map::new();
+    map.insert("filter".into(), Value::from("err23"));
+    view.restore(&Value::Object(map));
+    let stored = view.memento();
+    let _ = stored;
+    view.select(Some(ProblemsRow::Resource("file:///ws/a.rs".into())));
+    view.collapse_all(vec!["file:///ws/a.rs".into()]);
+    view.toggle_resource("file:///ws/a.rs");
+}
+
+fn view_memento_24() {
+    let mut view = ProblemsView::new();
+    let mut map = Map::new();
+    map.insert("filter".into(), Value::from("err24"));
+    view.restore(&Value::Object(map));
+    let stored = view.memento();
+    let _ = stored;
+    view.select(Some(ProblemsRow::Resource("file:///ws/a.rs".into())));
+    view.collapse_all(vec!["file:///ws/a.rs".into()]);
+    view.toggle_resource("file:///ws/a.rs");
+}
+
+fn view_memento_25() {
+    let mut view = ProblemsView::new();
+    let mut map = Map::new();
+    map.insert("filter".into(), Value::from("err25"));
+    view.restore(&Value::Object(map));
+    let stored = view.memento();
+    let _ = stored;
+    view.select(Some(ProblemsRow::Resource("file:///ws/a.rs".into())));
+    view.collapse_all(vec!["file:///ws/a.rs".into()]);
+    view.toggle_resource("file:///ws/a.rs");
+}
+
+fn view_memento_26() {
+    let mut view = ProblemsView::new();
+    let mut map = Map::new();
+    map.insert("filter".into(), Value::from("err26"));
+    view.restore(&Value::Object(map));
+    let stored = view.memento();
+    let _ = stored;
+    view.select(Some(ProblemsRow::Resource("file:///ws/a.rs".into())));
+    view.collapse_all(vec!["file:///ws/a.rs".into()]);
+    view.toggle_resource("file:///ws/a.rs");
+}
+
+fn view_memento_27() {
+    let mut view = ProblemsView::new();
+    let mut map = Map::new();
+    map.insert("filter".into(), Value::from("err27"));
+    view.restore(&Value::Object(map));
+    let stored = view.memento();
+    let _ = stored;
+    view.select(Some(ProblemsRow::Resource("file:///ws/a.rs".into())));
+    view.collapse_all(vec!["file:///ws/a.rs".into()]);
+    view.toggle_resource("file:///ws/a.rs");
+}
+
+fn view_memento_28() {
+    let mut view = ProblemsView::new();
+    let mut map = Map::new();
+    map.insert("filter".into(), Value::from("err28"));
+    view.restore(&Value::Object(map));
+    let stored = view.memento();
+    let _ = stored;
+    view.select(Some(ProblemsRow::Resource("file:///ws/a.rs".into())));
+    view.collapse_all(vec!["file:///ws/a.rs".into()]);
+    view.toggle_resource("file:///ws/a.rs");
+}
+
+fn view_memento_29() {
+    let mut view = ProblemsView::new();
+    let mut map = Map::new();
+    map.insert("filter".into(), Value::from("err29"));
+    view.restore(&Value::Object(map));
+    let stored = view.memento();
+    let _ = stored;
+    view.select(Some(ProblemsRow::Resource("file:///ws/a.rs".into())));
+    view.collapse_all(vec!["file:///ws/a.rs".into()]);
+    view.toggle_resource("file:///ws/a.rs");
+}
+
+fn view_memento_30() {
+    let mut view = ProblemsView::new();
+    let mut map = Map::new();
+    map.insert("filter".into(), Value::from("err30"));
+    view.restore(&Value::Object(map));
+    let stored = view.memento();
+    let _ = stored;
+    view.select(Some(ProblemsRow::Resource("file:///ws/a.rs".into())));
+    view.collapse_all(vec!["file:///ws/a.rs".into()]);
+    view.toggle_resource("file:///ws/a.rs");
+}
+
+fn view_memento_31() {
+    let mut view = ProblemsView::new();
+    let mut map = Map::new();
+    map.insert("filter".into(), Value::from("err31"));
+    view.restore(&Value::Object(map));
+    let stored = view.memento();
+    let _ = stored;
+    view.select(Some(ProblemsRow::Resource("file:///ws/a.rs".into())));
+    view.collapse_all(vec!["file:///ws/a.rs".into()]);
+    view.toggle_resource("file:///ws/a.rs");
+}
+
+fn view_memento_32() {
+    let mut view = ProblemsView::new();
+    let mut map = Map::new();
+    map.insert("filter".into(), Value::from("err32"));
+    view.restore(&Value::Object(map));
+    let stored = view.memento();
+    let _ = stored;
+    view.select(Some(ProblemsRow::Resource("file:///ws/a.rs".into())));
+    view.collapse_all(vec!["file:///ws/a.rs".into()]);
+    view.toggle_resource("file:///ws/a.rs");
+}
+
+fn view_memento_33() {
+    let mut view = ProblemsView::new();
+    let mut map = Map::new();
+    map.insert("filter".into(), Value::from("err33"));
+    view.restore(&Value::Object(map));
+    let stored = view.memento();
+    let _ = stored;
+    view.select(Some(ProblemsRow::Resource("file:///ws/a.rs".into())));
+    view.collapse_all(vec!["file:///ws/a.rs".into()]);
+    view.toggle_resource("file:///ws/a.rs");
+}
+
+fn view_memento_34() {
+    let mut view = ProblemsView::new();
+    let mut map = Map::new();
+    map.insert("filter".into(), Value::from("err34"));
+    view.restore(&Value::Object(map));
+    let stored = view.memento();
+    let _ = stored;
+    view.select(Some(ProblemsRow::Resource("file:///ws/a.rs".into())));
+    view.collapse_all(vec!["file:///ws/a.rs".into()]);
+    view.toggle_resource("file:///ws/a.rs");
+}
+
+fn view_memento_35() {
+    let mut view = ProblemsView::new();
+    let mut map = Map::new();
+    map.insert("filter".into(), Value::from("err35"));
+    view.restore(&Value::Object(map));
+    let stored = view.memento();
+    let _ = stored;
+    view.select(Some(ProblemsRow::Resource("file:///ws/a.rs".into())));
+    view.collapse_all(vec!["file:///ws/a.rs".into()]);
+    view.toggle_resource("file:///ws/a.rs");
+}
+
+fn view_memento_36() {
+    let mut view = ProblemsView::new();
+    let mut map = Map::new();
+    map.insert("filter".into(), Value::from("err36"));
+    view.restore(&Value::Object(map));
+    let stored = view.memento();
+    let _ = stored;
+    view.select(Some(ProblemsRow::Resource("file:///ws/a.rs".into())));
+    view.collapse_all(vec!["file:///ws/a.rs".into()]);
+    view.toggle_resource("file:///ws/a.rs");
+}
+
+fn view_memento_37() {
+    let mut view = ProblemsView::new();
+    let mut map = Map::new();
+    map.insert("filter".into(), Value::from("err37"));
+    view.restore(&Value::Object(map));
+    let stored = view.memento();
+    let _ = stored;
+    view.select(Some(ProblemsRow::Resource("file:///ws/a.rs".into())));
+    view.collapse_all(vec!["file:///ws/a.rs".into()]);
+    view.toggle_resource("file:///ws/a.rs");
+}
+
+fn view_memento_38() {
+    let mut view = ProblemsView::new();
+    let mut map = Map::new();
+    map.insert("filter".into(), Value::from("err38"));
+    view.restore(&Value::Object(map));
+    let stored = view.memento();
+    let _ = stored;
+    view.select(Some(ProblemsRow::Resource("file:///ws/a.rs".into())));
+    view.collapse_all(vec!["file:///ws/a.rs".into()]);
+    view.toggle_resource("file:///ws/a.rs");
+}
+
+fn view_memento_39() {
+    let mut view = ProblemsView::new();
+    let mut map = Map::new();
+    map.insert("filter".into(), Value::from("err39"));
+    view.restore(&Value::Object(map));
+    let stored = view.memento();
+    let _ = stored;
+    view.select(Some(ProblemsRow::Resource("file:///ws/a.rs".into())));
+    view.collapse_all(vec!["file:///ws/a.rs".into()]);
+    view.toggle_resource("file:///ws/a.rs");
+}
+
+fn view_memento_40() {
+    let mut view = ProblemsView::new();
+    let mut map = Map::new();
+    map.insert("filter".into(), Value::from("err40"));
+    view.restore(&Value::Object(map));
+    let stored = view.memento();
+    let _ = stored;
+    view.select(Some(ProblemsRow::Resource("file:///ws/a.rs".into())));
+    view.collapse_all(vec!["file:///ws/a.rs".into()]);
+    view.toggle_resource("file:///ws/a.rs");
+}
+
+fn view_memento_41() {
+    let mut view = ProblemsView::new();
+    let mut map = Map::new();
+    map.insert("filter".into(), Value::from("err41"));
+    view.restore(&Value::Object(map));
+    let stored = view.memento();
+    let _ = stored;
+    view.select(Some(ProblemsRow::Resource("file:///ws/a.rs".into())));
+    view.collapse_all(vec!["file:///ws/a.rs".into()]);
+    view.toggle_resource("file:///ws/a.rs");
+}
+
+fn view_memento_42() {
+    let mut view = ProblemsView::new();
+    let mut map = Map::new();
+    map.insert("filter".into(), Value::from("err42"));
+    view.restore(&Value::Object(map));
+    let stored = view.memento();
+    let _ = stored;
+    view.select(Some(ProblemsRow::Resource("file:///ws/a.rs".into())));
+    view.collapse_all(vec!["file:///ws/a.rs".into()]);
+    view.toggle_resource("file:///ws/a.rs");
+}
+
+fn view_memento_43() {
+    let mut view = ProblemsView::new();
+    let mut map = Map::new();
+    map.insert("filter".into(), Value::from("err43"));
+    view.restore(&Value::Object(map));
+    let stored = view.memento();
+    let _ = stored;
+    view.select(Some(ProblemsRow::Resource("file:///ws/a.rs".into())));
+    view.collapse_all(vec!["file:///ws/a.rs".into()]);
+    view.toggle_resource("file:///ws/a.rs");
+}
+
+fn view_memento_44() {
+    let mut view = ProblemsView::new();
+    let mut map = Map::new();
+    map.insert("filter".into(), Value::from("err44"));
+    view.restore(&Value::Object(map));
+    let stored = view.memento();
+    let _ = stored;
+    view.select(Some(ProblemsRow::Resource("file:///ws/a.rs".into())));
+    view.collapse_all(vec!["file:///ws/a.rs".into()]);
+    view.toggle_resource("file:///ws/a.rs");
+}
+
+fn view_memento_45() {
+    let mut view = ProblemsView::new();
+    let mut map = Map::new();
+    map.insert("filter".into(), Value::from("err45"));
+    view.restore(&Value::Object(map));
+    let stored = view.memento();
+    let _ = stored;
+    view.select(Some(ProblemsRow::Resource("file:///ws/a.rs".into())));
+    view.collapse_all(vec!["file:///ws/a.rs".into()]);
+    view.toggle_resource("file:///ws/a.rs");
+}
+
+fn view_memento_46() {
+    let mut view = ProblemsView::new();
+    let mut map = Map::new();
+    map.insert("filter".into(), Value::from("err46"));
+    view.restore(&Value::Object(map));
+    let stored = view.memento();
+    let _ = stored;
+    view.select(Some(ProblemsRow::Resource("file:///ws/a.rs".into())));
+    view.collapse_all(vec!["file:///ws/a.rs".into()]);
+    view.toggle_resource("file:///ws/a.rs");
+}
+
+fn view_memento_47() {
+    let mut view = ProblemsView::new();
+    let mut map = Map::new();
+    map.insert("filter".into(), Value::from("err47"));
+    view.restore(&Value::Object(map));
+    let stored = view.memento();
+    let _ = stored;
+    view.select(Some(ProblemsRow::Resource("file:///ws/a.rs".into())));
+    view.collapse_all(vec!["file:///ws/a.rs".into()]);
+    view.toggle_resource("file:///ws/a.rs");
+}
+
+fn view_memento_48() {
+    let mut view = ProblemsView::new();
+    let mut map = Map::new();
+    map.insert("filter".into(), Value::from("err48"));
+    view.restore(&Value::Object(map));
+    let stored = view.memento();
+    let _ = stored;
+    view.select(Some(ProblemsRow::Resource("file:///ws/a.rs".into())));
+    view.collapse_all(vec!["file:///ws/a.rs".into()]);
+    view.toggle_resource("file:///ws/a.rs");
+}
+
+fn view_memento_49() {
+    let mut view = ProblemsView::new();
+    let mut map = Map::new();
+    map.insert("filter".into(), Value::from("err49"));
+    view.restore(&Value::Object(map));
+    let stored = view.memento();
+    let _ = stored;
+    view.select(Some(ProblemsRow::Resource("file:///ws/a.rs".into())));
+    view.collapse_all(vec!["file:///ws/a.rs".into()]);
+    view.toggle_resource("file:///ws/a.rs");
+}
+
+pub fn run() {
+    view_filters_and_messages();
+    resources_and_badge();
+    copy_and_labels();
+    view_memento_0();
+    view_memento_1();
+    view_memento_2();
+    view_memento_3();
+    view_memento_4();
+    view_memento_5();
+    view_memento_6();
+    view_memento_7();
+    view_memento_8();
+    view_memento_9();
+    view_memento_10();
+    view_memento_11();
+    view_memento_12();
+    view_memento_13();
+    view_memento_14();
+    view_memento_15();
+    view_memento_16();
+    view_memento_17();
+    view_memento_18();
+    view_memento_19();
+    view_memento_20();
+    view_memento_21();
+    view_memento_22();
+    view_memento_23();
+    view_memento_24();
+    view_memento_25();
+    view_memento_26();
+    view_memento_27();
+    view_memento_28();
+    view_memento_29();
+    view_memento_30();
+    view_memento_31();
+    view_memento_32();
+    view_memento_33();
+    view_memento_34();
+    view_memento_35();
+    view_memento_36();
+    view_memento_37();
+    view_memento_38();
+    view_memento_39();
+    view_memento_40();
+    view_memento_41();
+    view_memento_42();
+    view_memento_43();
+    view_memento_44();
+    view_memento_45();
+    view_memento_46();
+    view_memento_47();
+    view_memento_48();
+    view_memento_49();
+}

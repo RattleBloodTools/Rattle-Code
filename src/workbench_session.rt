@@ -1,0 +1,343 @@
+//! Workbench interaction session for RC-17.
+//!
+//! Owns the portable models that the native window now drives: Explorer list commands and find,
+//! workspace text search, Problems, Open Editors, suggest widget and editor status pickers.
+//! X11 drawing and file I/O stay in `workbench_window`; this type never talks to the display.
+
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+
+use crate::document_editor::Editor;
+use crate::editor_coords::Position;
+use crate::editor_session::EditorSession;
+use crate::editor_status::{self, StatusPick, StatusPicker, status_eol_label, status_encoding_label, status_indent_label};
+use crate::explorer_actions::{self, Applied};
+use crate::explorer_find::ExplorerFind;
+use crate::explorer_keyboard::{self, ExplorerEffect, ExplorerNav, ExplorerRow};
+use crate::language_registry::Languages;
+use crate::markers::{Marker, MarkerService, ReadOptions};
+use crate::open_editors::{self, OpenEditor, OpenEditorsRow, OpenEditorsSort};
+use crate::problems_table::{self, ProblemsTable, TableItem};
+use crate::problems_view::{self, ProblemsRow, ProblemsView, ResourceMarkers};
+use crate::search_view_model::{SearchField, SearchView};
+use crate::suggest::CompletionItem;
+use crate::suggest_controller::TokenKind;
+use crate::suggest_widget::SuggestWidget;
+use crate::workspace_text_search::{self, WorkspaceSearchRequest};
+
+pub struct WorkbenchSession {
+    pub explorer_nav: ExplorerNav,
+    pub explorer_find: ExplorerFind,
+    pub search: SearchView,
+    pub problems: ProblemsView,
+    pub problems_table: ProblemsTable,
+    pub markers: MarkerService,
+    pub open_editors: Vec<OpenEditor>,
+    pub open_editors_sort: OpenEditorsSort,
+    pub suggest: SuggestWidget,
+    pub languages: Languages,
+    pub encoding: String,
+    explorer_prompt: Option<ExplorerPrompt>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct ExplorerPrompt {
+    pub parent: PathBuf,
+    pub is_dir: bool,
+    pub value: String,
+}
+
+impl Default for WorkbenchSession {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl WorkbenchSession {
+    pub fn new() -> Self {
+        WorkbenchSession {
+            explorer_nav: ExplorerNav::default(),
+            explorer_find: ExplorerFind::new(),
+            search: SearchView::new(),
+            problems: ProblemsView::new(),
+            problems_table: ProblemsTable::default(),
+            markers: MarkerService::default(),
+            open_editors: Vec::new(),
+            open_editors_sort: OpenEditorsSort::EditorOrder,
+            suggest: SuggestWidget::new(),
+            languages: Languages::new(&[]),
+            encoding: "utf8".to_string(),
+            explorer_prompt: None,
+        }
+    }
+
+    pub fn sync_open_editors(&mut self, session: Option<&EditorSession>) {
+        self.open_editors.clear();
+        match session {
+            Some(session) => {
+                if let Some(path) = session.path.as_deref() {
+                    self.open_editors.push(open_editors::from_path(Path::new(path), session.is_dirty()));
+                } else {
+                    self.open_editors.push(open_editors::untitled(session.is_dirty()));
+                }
+            }
+            None => {}
+        }
+    }
+
+    pub fn open_editor_rows(&self) -> Vec<OpenEditorsRow> {
+        open_editors::open_editors_rows(&self.open_editors, self.open_editors_sort)
+    }
+
+    pub fn run_explorer_command(&mut self, id: &str, rows: &[ExplorerRow]) -> Vec<ExplorerEffect> {
+        let result = explorer_keyboard::run_list_command(id, rows, self.explorer_nav.clone());
+        self.explorer_nav = result.nav;
+        result.effects
+    }
+
+    pub fn begin_new_item(&mut self, parent: PathBuf, is_dir: bool) {
+        self.explorer_prompt = Some(ExplorerPrompt { parent, is_dir, value: String::new() });
+    }
+
+    pub fn explorer_prompt(&self) -> Option<&ExplorerPrompt> {
+        self.explorer_prompt.as_ref()
+    }
+
+    pub fn type_explorer_prompt(&mut self, ch: char) {
+        if let Some(prompt) = &mut self.explorer_prompt {
+            prompt.value.push(ch);
+        }
+    }
+
+    pub fn confirm_new_item(&mut self) -> Result<Applied, String> {
+        let prompt = self.explorer_prompt.take().ok_or_else(|| "No create prompt".to_string())?;
+        explorer_actions::create_item(&prompt.parent, &prompt.value, prompt.is_dir).map_err(|error| error.message)
+    }
+
+    pub fn cancel_prompt(&mut self) {
+        self.explorer_prompt = None;
+    }
+
+    pub fn delete_path(&mut self, path: &Path) -> Result<Applied, String> {
+        explorer_actions::plan_delete(&[path.to_path_buf()], false)
+            .and_then(|plan| plan.apply())
+            .map_err(|error| error.message)
+    }
+
+    pub fn rename_path(&mut self, path: &Path, name: &str) -> Result<Applied, String> {
+        explorer_actions::rename_item(path, name).map_err(|error| error.message)
+    }
+
+    pub fn run_workspace_search(&mut self, root: &Path) -> Result<usize, String> {
+        if let Some(error) = self.search.query_validation() {
+            self.search.validation = Some(error.clone());
+            return Err(error);
+        }
+        let request = WorkspaceSearchRequest {
+            root: root.to_path_buf(),
+            pattern: workspace_text_search::pattern_from_view(&self.search),
+            include: workspace_text_search::include_from_view(&self.search),
+            exclude: workspace_text_search::exclude_from_view(&self.search),
+            max_results: workspace_text_search::DEFAULT_MAX_RESULTS,
+        };
+        let complete = workspace_text_search::run_workspace_search(&request)?;
+        let count = complete.result.files.iter().map(|file| file.matches.len()).sum();
+        workspace_text_search::apply_to_view(&mut self.search, complete);
+        Ok(count)
+    }
+
+    pub fn shown_problems(&self, active_resource: Option<&str>) -> Vec<ResourceMarkers> {
+        let markers = problems_view::read_workspace_markers(&self.markers, active_resource, self.problems.active_file());
+        problems_view::resource_markers(markers)
+    }
+
+    pub fn problem_tree_rows(&self, active_resource: Option<&str>) -> Vec<ProblemsRow> {
+        let resources = self.shown_problems(active_resource);
+        let options = self.problems.filter_options(problems_view::files_exclude_from_map(crate::json_value::Map::new()));
+        let shown = problems_view::filter_resources(&resources, &options);
+        problems_view::visible_tree_rows(&shown, &self.problems.collapsed, &Default::default())
+    }
+
+    pub fn problem_table_items(&self, active_resource: Option<&str>) -> Vec<TableItem> {
+        let markers = problems_view::read_workspace_markers(&self.markers, active_resource, self.problems.active_file());
+        let options = self.problems.filter_options(problems_view::files_exclude_from_map(crate::json_value::Map::new()));
+        problems_table::table_items(&markers, &options, problems_table::path_of, problems_table::file_label_for)
+    }
+
+    pub fn report_marker(&mut self, resource: &str, severity: u8, message: &str, line: usize, column: usize) {
+        let mut data = crate::json_value::Map::new();
+        data.insert("severity".into(), crate::json_value::Value::from(severity));
+        data.insert("message".into(), crate::json_value::Value::from(message));
+        data.insert("startLineNumber".into(), crate::json_value::Value::from(line));
+        data.insert("startColumn".into(), crate::json_value::Value::from(column));
+        data.insert("endLineNumber".into(), crate::json_value::Value::from(line));
+        data.insert("endColumn".into(), crate::json_value::Value::from(column + 1));
+        self.markers.change_one("rattle", resource, &[crate::json_value::Value::Object(data)], false);
+    }
+
+    pub fn problems_badge(&self) -> usize {
+        problems_view::badge_count(&self.markers)
+    }
+
+    pub fn status_parts(&self, session: Option<&EditorSession>) -> StatusParts {
+        let Some(session) = session else {
+            return StatusParts::empty();
+        };
+        let cursor = session.cursor();
+        let indentation = session.editor.document().indentation();
+        StatusParts {
+            position: format!("Ln {}, Col {}", cursor.line + 1, cursor.column + 1),
+            indent: status_indent_label(indentation),
+            eol: status_eol_label(session.eol()).to_string(),
+            encoding: status_encoding_label(&self.encoding),
+            language: self.languages.name(session.editor.document().language_id()).to_string(),
+            problems: self.problems_badge(),
+        }
+    }
+
+    pub fn indentation_picker(&self) -> StatusPicker {
+        editor_status::indentation_picker()
+    }
+
+    pub fn language_picker(&self, session: &EditorSession) -> StatusPicker {
+        let path = session.path.as_deref().map(Path::new).unwrap_or_else(|| Path::new("Untitled"));
+        editor_status::language_picker(
+            &self.languages,
+            session.editor.document().language_id(),
+            path,
+            session.is_untitled(),
+            session.text().chars().any(|c| !c.is_whitespace()),
+        )
+    }
+
+    pub fn apply_status_pick(&mut self, editor: &mut Editor, pick: &StatusPick) -> bool {
+        match pick {
+            StatusPick::TabSize { size, insert_spaces, display_only } => {
+                editor_status::apply_tab_size(editor, *size, *insert_spaces, *display_only);
+                true
+            }
+            StatusPick::Eol(value) => {
+                editor_status::apply_eol(editor, *value != 0);
+                true
+            }
+            StatusPick::Language(id) => {
+                editor_status::apply_language(editor, id);
+                true
+            }
+            StatusPick::AutoDetectLanguage => {
+                editor_status::apply_language(editor, crate::language_registry::PLAINTEXT);
+                true
+            }
+            StatusPick::Command(id) => editor_status::run_indent_command(editor, id),
+            StatusPick::Encoding { id, .. } => {
+                self.encoding = id.clone();
+                true
+            }
+            _ => false,
+        }
+    }
+
+    pub fn trigger_suggest(&mut self, caret: Position, items: &[CompletionItem], auto: bool) {
+        self.suggest.set_caret(caret);
+        if items.is_empty() {
+            self.suggest.show_triggered(auto, Some(caret));
+            self.suggest.show_suggestions(0, 0, false, auto, false);
+        } else {
+            self.suggest.show_suggestions(items.len(), 0, false, auto, false);
+        }
+    }
+
+    pub fn hide_suggest(&mut self) {
+        self.suggest.hide();
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Default)]
+pub struct StatusParts {
+    pub position: String,
+    pub indent: String,
+    pub eol: String,
+    pub encoding: String,
+    pub language: String,
+    pub problems: usize,
+}
+
+impl StatusParts {
+    fn empty() -> Self {
+        StatusParts {
+            position: "Ln 1, Col 1".to_string(),
+            indent: "Spaces: 4".to_string(),
+            eol: "LF".to_string(),
+            encoding: "UTF-8".to_string(),
+            language: "Plain Text".to_string(),
+            problems: 0,
+        }
+    }
+
+    pub fn label(&self) -> String {
+        if self.problems == 0 {
+            format!("{}  {}  {}  {}  {}", self.position, self.indent, self.eol, self.encoding, self.language)
+        } else {
+            format!(
+                "{}  {}  {}  {}  {}  Problems: {}",
+                self.position, self.indent, self.eol, self.encoding, self.language, self.problems
+            )
+        }
+    }
+}
+
+pub fn word_completions(text: &str, prefix: &str) -> Vec<CompletionItem> {
+    if prefix.is_empty() {
+        return Vec::new();
+    }
+    let mut labels = Vec::new();
+    for word in text.split(|c: char| !c.is_alphanumeric() && c != '_') {
+        if word.starts_with(prefix) && word != prefix && !labels.iter().any(|known: &String| known == word) {
+            labels.push(word.to_string());
+        }
+        if labels.len() >= 32 {
+            break;
+        }
+    }
+    labels
+        .into_iter()
+        .map(|label| CompletionItem::from_dto(
+            &simple_completion_dto(&label),
+            1,
+            false,
+            false,
+            Position::default(),
+            &empty_ranges(),
+            |_| (Position::default(), Position::default()),
+        ))
+        .collect()
+}
+
+fn simple_completion_dto(label: &str) -> crate::json_value::Value {
+    let mut map = crate::json_value::Map::new();
+    map.insert("a".into(), crate::json_value::Value::from(label));
+    map.insert("b".into(), crate::json_value::Value::from(18u64));
+    map.insert("c".into(), crate::json_value::Value::from(label));
+    crate::json_value::Value::Object(map)
+}
+
+fn empty_ranges() -> crate::json_value::Value {
+    crate::json_value::Value::Object(crate::json_value::Map::new())
+}
+
+pub fn token_kind_for(_line: &str) -> TokenKind {
+    TokenKind::Other
+}
+
+pub fn explorer_rows_from_listing(root: &Path, entries: &[(bool, String)], expanded: bool) -> Vec<ExplorerRow> {
+    entries
+        .iter()
+        .map(|(is_dir, name)| ExplorerRow {
+            path: root.join(name),
+            depth: 1,
+            is_dir: *is_dir,
+            has_nests: false,
+            expanded: *is_dir && expanded,
+        })
+        .collect()
+}

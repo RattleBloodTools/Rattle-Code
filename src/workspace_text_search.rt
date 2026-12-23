@@ -1,0 +1,179 @@
+//! Workspace text search for the Search sidebar, over the migrated text-search engine.
+//!
+//! The native window has no ripgrep host. This module walks the workspace, applies include/exclude
+//! globs and `editor_search::SearchParams`, then builds `search_model` file matches the Search view
+//! already knows how to render.
+
+use std::path::{Path, PathBuf};
+
+use crate::cursor_engine::last_position;
+use crate::editor_coords::Position;
+use crate::editor_search::{self, SearchParams};
+use crate::file_glob::{self as glob, Options, parse_expression};
+use crate::json_value::{Map, Value};
+use crate::search_model::{FileMatch, Match, SearchRange, SearchResult};
+use crate::search_query::PatternInfo;
+use crate::search_view_model::{SearchField, SearchView};
+use crate::word_operations::DEFAULT_WORD_SEPARATORS;
+
+pub const DEFAULT_MAX_RESULTS: usize = 10_000;
+pub const MAX_FILE_BYTES: u64 = 1_048_576;
+pub const WALK_LIMIT: usize = 4_000;
+
+#[derive(Clone, Debug)]
+pub struct WorkspaceSearchRequest {
+    pub root: PathBuf,
+    pub pattern: PatternInfo,
+    pub include: String,
+    pub exclude: String,
+    pub max_results: usize,
+}
+
+pub struct WorkspaceSearchComplete {
+    pub result: SearchResult,
+    pub files_walked: usize,
+    pub limit_hit: bool,
+}
+
+pub fn run_workspace_search(request: &WorkspaceSearchRequest) -> Result<WorkspaceSearchComplete, String> {
+    if request.pattern.pattern.is_empty() {
+        return Ok(WorkspaceSearchComplete { result: SearchResult::default(), files_walked: 0, limit_hit: false });
+    }
+    let params = SearchParams {
+        search_string: &request.pattern.pattern,
+        is_regex: request.pattern.is_reg_exp,
+        match_case: request.pattern.is_case_sensitive,
+        word_separators: request.pattern.is_word_match.then_some(DEFAULT_WORD_SEPARATORS),
+    };
+    let include = glob_from_list(&request.include);
+    let exclude = glob_from_list(&request.exclude);
+    let mut files = Vec::new();
+    collect_files(&request.root, &request.root, &include, &exclude, &mut files, WALK_LIMIT);
+    let files_walked = files.len();
+    let mut result = SearchResult::default();
+    let mut count = 0;
+    let mut limit_hit = files_walked >= WALK_LIMIT;
+    for path in files {
+        if count >= request.max_results {
+            limit_hit = true;
+            break;
+        }
+        let Ok(metadata) = std::fs::metadata(&path) else { continue };
+        if metadata.len() > MAX_FILE_BYTES {
+            continue;
+        }
+        let Ok(text) = std::fs::read_to_string(&path) else { continue };
+        let lines: Vec<String> = text.split('\n').map(|line| line.trim_end_matches('\r').to_string()).collect();
+        let matches = search_file(&lines, &params);
+        if matches.is_empty() {
+            continue;
+        }
+        let remaining = request.max_results.saturating_sub(count);
+        let mut file = FileMatch {
+            path: path.clone(),
+            folder: 0,
+            matches: matches.into_iter().take(remaining).collect(),
+            ..FileMatch::default()
+        };
+        count += file.matches.len();
+        if file.matches.len() == remaining && remaining > 0 {
+            limit_hit = true;
+        }
+        result.files.push(file);
+    }
+    Ok(WorkspaceSearchComplete { result, files_walked, limit_hit })
+}
+
+pub fn apply_to_view(view: &mut SearchView, complete: WorkspaceSearchComplete) {
+    view.result = complete.result;
+}
+
+fn search_file(lines: &[String], params: &SearchParams) -> Vec<Match> {
+    let range = Position::default()..last_position(lines);
+    let Ok(found) = editor_search::find_matches(lines, params, range, false, 10_000) else {
+        return Vec::new();
+    };
+    found
+        .into_iter()
+        .map(|found| {
+            let start = found.range.start;
+            let end = found.range.end;
+            let preview = lines.get(start.line).cloned().unwrap_or_default();
+            Match::new(
+                vec![preview],
+                SearchRange { start_line: 0, start_column: start.column, end_line: 0, end_column: if start.line == end.line { end.column } else { lines[start.line].chars().count() } },
+                SearchRange { start_line: start.line, start_column: start.column, end_line: end.line, end_column: end.column },
+            )
+        })
+        .collect()
+}
+
+fn glob_from_list(list: &str) -> Option<glob::Glob> {
+    let mut map = Map::new();
+    let mut any = false;
+    for part in glob::split_glob_aware(list, ',') {
+        let part = part.trim();
+        if part.is_empty() {
+            continue;
+        }
+        any = true;
+        map.insert(part.to_string(), Value::Bool(true));
+    }
+    if !any {
+        return None;
+    }
+    Some(parse_expression(&map, Options { ignore_case: true, ..Options::default() }))
+}
+
+fn collect_files(root: &Path, dir: &Path, include: &Option<glob::Glob>, exclude: &Option<glob::Glob>, files: &mut Vec<PathBuf>, limit: usize) {
+    if files.len() >= limit {
+        return;
+    }
+    let Ok(read) = std::fs::read_dir(dir) else { return };
+    let mut entries: Vec<_> = read.flatten().collect();
+    entries.sort_by_key(|entry| entry.file_name());
+    for entry in entries {
+        if files.len() >= limit {
+            return;
+        }
+        let path = entry.path();
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if name.starts_with('.') || name == "target" || name == "node_modules" {
+            continue;
+        }
+        let relative = path.strip_prefix(root).unwrap_or(&path).to_string_lossy().replace('\\', "/");
+        if let Some(exclude) = exclude {
+            if exclude.matches(&relative, Some(&name), None).is_some() {
+                continue;
+            }
+        }
+        if path.is_dir() {
+            collect_files(root, &path, include, exclude, files, limit);
+            continue;
+        }
+        if let Some(include) = include {
+            if include.matches(&relative, Some(&name), None).is_none() {
+                continue;
+            }
+        }
+        files.push(path);
+    }
+}
+
+pub fn pattern_from_view(view: &SearchView) -> PatternInfo {
+    PatternInfo {
+        pattern: view.value(SearchField::Query).to_string(),
+        is_reg_exp: view.regex,
+        is_case_sensitive: view.match_case,
+        is_word_match: view.whole_word,
+        is_multiline: false,
+    }
+}
+
+pub fn include_from_view(view: &SearchView) -> String {
+    view.value(SearchField::Include).to_string()
+}
+
+pub fn exclude_from_view(view: &SearchView) -> String {
+    view.value(SearchField::Exclude).to_string()
+}

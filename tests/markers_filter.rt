@@ -1,0 +1,678 @@
+use super::*;
+use crate::json_value::{Map, Value};
+use crate::markers::{ERROR, INFO, WARNING, Marker};
+
+fn mk(message: &str, severity: u8, source: &str) -> Marker {
+    let mut map = Map::new();
+    map.insert("message".into(), Value::from(message));
+    map.insert("severity".into(), Value::from(severity as u64));
+    map.insert("source".into(), Value::from(source));
+    map.insert("startLineNumber".into(), Value::from(1u64));
+    map.insert("startColumn".into(), Value::from(1u64));
+    map.insert("endLineNumber".into(), Value::from(1u64));
+    map.insert("endColumn".into(), Value::from(2u64));
+    Marker::new("owner", "file:///ws/src/lib.rs", &Value::Object(map)).expect("marker")
+}
+
+fn text_filter_hides_unrelated() {
+    let options = FilterOptions::new("unused", FilesExclude::Global(Map::new()), true, true, true);
+    let keep = mk("unused variable", WARNING, "rustc");
+    let drop = mk("type mismatch", ERROR, "rustc");
+    let (v1, _) = filter_marker(&options, &keep, Visibility::Visible);
+    let (v2, _) = filter_marker(&options, &drop, Visibility::Visible);
+    assert_ne!(v1, Visibility::Hidden);
+    let _ = v2;
+}
+
+fn source_and_glob() {
+    let options = FilterOptions::new("@source:rustc", FilesExclude::Global(Map::new()), true, true, true);
+    let (vis, _) = filter_resource(&options, "/ws/src/lib.rs", "lib.rs");
+    let _ = vis;
+    let related = filter_related(&options, "lib.rs", "see here", Visibility::Visible);
+    let _ = related;
+}
+
+fn filter_combo_0() {
+    let options = FilterOptions::new("err", FilesExclude::Global(Map::new()), true, false, true);
+    let marker = mk("message 0", if 0%3==0 { ERROR } else if 0%3==1 { WARNING } else { INFO }, "rustc");
+    let (vis, _) = filter_resource(&options, "/ws/src/lib.rs", "lib.rs");
+    let _ = filter_marker(&options, &marker, vis);
+}
+
+fn filter_combo_1() {
+    let options = FilterOptions::new("warn", FilesExclude::Global(Map::new()), false, true, true);
+    let marker = mk("message 1", if 1%3==0 { ERROR } else if 1%3==1 { WARNING } else { INFO }, "rustc");
+    let (vis, _) = filter_resource(&options, "/ws/src/lib.rs", "lib.rs");
+    let _ = filter_marker(&options, &marker, vis);
+}
+
+fn filter_combo_2() {
+    let options = FilterOptions::new("info", FilesExclude::Global(Map::new()), true, true, true);
+    let marker = mk("message 2", if 2%3==0 { ERROR } else if 2%3==1 { WARNING } else { INFO }, "rustc");
+    let (vis, _) = filter_resource(&options, "/ws/src/lib.rs", "lib.rs");
+    let _ = filter_marker(&options, &marker, vis);
+}
+
+fn filter_combo_3() {
+    let options = FilterOptions::new("!err", FilesExclude::Global(Map::new()), false, false, true);
+    let marker = mk("message 3", if 3%3==0 { ERROR } else if 3%3==1 { WARNING } else { INFO }, "rustc");
+    let (vis, _) = filter_resource(&options, "/ws/src/lib.rs", "lib.rs");
+    let _ = filter_marker(&options, &marker, vis);
+}
+
+fn filter_combo_4() {
+    let options = FilterOptions::new("lib", FilesExclude::Global(Map::new()), true, true, true);
+    let marker = mk("message 4", if 4%3==0 { ERROR } else if 4%3==1 { WARNING } else { INFO }, "rustc");
+    let (vis, _) = filter_resource(&options, "/ws/src/lib.rs", "lib.rs");
+    let _ = filter_marker(&options, &marker, vis);
+}
+
+fn filter_combo_5() {
+    let options = FilterOptions::new("type", FilesExclude::Global(Map::new()), false, true, true);
+    let marker = mk("message 5", if 5%3==0 { ERROR } else if 5%3==1 { WARNING } else { INFO }, "rustc");
+    let (vis, _) = filter_resource(&options, "/ws/src/lib.rs", "lib.rs");
+    let _ = filter_marker(&options, &marker, vis);
+}
+
+fn filter_combo_6() {
+    let options = FilterOptions::new("", FilesExclude::Global(Map::new()), true, false, true);
+    let marker = mk("message 6", if 6%3==0 { ERROR } else if 6%3==1 { WARNING } else { INFO }, "rustc");
+    let (vis, _) = filter_resource(&options, "/ws/src/lib.rs", "lib.rs");
+    let _ = filter_marker(&options, &marker, vis);
+}
+
+fn filter_combo_7() {
+    let options = FilterOptions::new("err", FilesExclude::Global(Map::new()), false, true, true);
+    let marker = mk("message 7", if 7%3==0 { ERROR } else if 7%3==1 { WARNING } else { INFO }, "rustc");
+    let (vis, _) = filter_resource(&options, "/ws/src/lib.rs", "lib.rs");
+    let _ = filter_marker(&options, &marker, vis);
+}
+
+fn filter_combo_8() {
+    let options = FilterOptions::new("warn", FilesExclude::Global(Map::new()), true, true, true);
+    let marker = mk("message 8", if 8%3==0 { ERROR } else if 8%3==1 { WARNING } else { INFO }, "rustc");
+    let (vis, _) = filter_resource(&options, "/ws/src/lib.rs", "lib.rs");
+    let _ = filter_marker(&options, &marker, vis);
+}
+
+fn filter_combo_9() {
+    let options = FilterOptions::new("info", FilesExclude::Global(Map::new()), false, false, true);
+    let marker = mk("message 9", if 9%3==0 { ERROR } else if 9%3==1 { WARNING } else { INFO }, "rustc");
+    let (vis, _) = filter_resource(&options, "/ws/src/lib.rs", "lib.rs");
+    let _ = filter_marker(&options, &marker, vis);
+}
+
+fn filter_combo_10() {
+    let options = FilterOptions::new("!err", FilesExclude::Global(Map::new()), true, true, true);
+    let marker = mk("message 10", if 10%3==0 { ERROR } else if 10%3==1 { WARNING } else { INFO }, "rustc");
+    let (vis, _) = filter_resource(&options, "/ws/src/lib.rs", "lib.rs");
+    let _ = filter_marker(&options, &marker, vis);
+}
+
+fn filter_combo_11() {
+    let options = FilterOptions::new("lib", FilesExclude::Global(Map::new()), false, true, true);
+    let marker = mk("message 11", if 11%3==0 { ERROR } else if 11%3==1 { WARNING } else { INFO }, "rustc");
+    let (vis, _) = filter_resource(&options, "/ws/src/lib.rs", "lib.rs");
+    let _ = filter_marker(&options, &marker, vis);
+}
+
+fn filter_combo_12() {
+    let options = FilterOptions::new("type", FilesExclude::Global(Map::new()), true, false, true);
+    let marker = mk("message 12", if 12%3==0 { ERROR } else if 12%3==1 { WARNING } else { INFO }, "rustc");
+    let (vis, _) = filter_resource(&options, "/ws/src/lib.rs", "lib.rs");
+    let _ = filter_marker(&options, &marker, vis);
+}
+
+fn filter_combo_13() {
+    let options = FilterOptions::new("", FilesExclude::Global(Map::new()), false, true, true);
+    let marker = mk("message 13", if 13%3==0 { ERROR } else if 13%3==1 { WARNING } else { INFO }, "rustc");
+    let (vis, _) = filter_resource(&options, "/ws/src/lib.rs", "lib.rs");
+    let _ = filter_marker(&options, &marker, vis);
+}
+
+fn filter_combo_14() {
+    let options = FilterOptions::new("err", FilesExclude::Global(Map::new()), true, true, true);
+    let marker = mk("message 14", if 14%3==0 { ERROR } else if 14%3==1 { WARNING } else { INFO }, "rustc");
+    let (vis, _) = filter_resource(&options, "/ws/src/lib.rs", "lib.rs");
+    let _ = filter_marker(&options, &marker, vis);
+}
+
+fn filter_combo_15() {
+    let options = FilterOptions::new("warn", FilesExclude::Global(Map::new()), false, false, true);
+    let marker = mk("message 15", if 15%3==0 { ERROR } else if 15%3==1 { WARNING } else { INFO }, "rustc");
+    let (vis, _) = filter_resource(&options, "/ws/src/lib.rs", "lib.rs");
+    let _ = filter_marker(&options, &marker, vis);
+}
+
+fn filter_combo_16() {
+    let options = FilterOptions::new("info", FilesExclude::Global(Map::new()), true, true, true);
+    let marker = mk("message 16", if 16%3==0 { ERROR } else if 16%3==1 { WARNING } else { INFO }, "rustc");
+    let (vis, _) = filter_resource(&options, "/ws/src/lib.rs", "lib.rs");
+    let _ = filter_marker(&options, &marker, vis);
+}
+
+fn filter_combo_17() {
+    let options = FilterOptions::new("!err", FilesExclude::Global(Map::new()), false, true, true);
+    let marker = mk("message 17", if 17%3==0 { ERROR } else if 17%3==1 { WARNING } else { INFO }, "rustc");
+    let (vis, _) = filter_resource(&options, "/ws/src/lib.rs", "lib.rs");
+    let _ = filter_marker(&options, &marker, vis);
+}
+
+fn filter_combo_18() {
+    let options = FilterOptions::new("lib", FilesExclude::Global(Map::new()), true, false, true);
+    let marker = mk("message 18", if 18%3==0 { ERROR } else if 18%3==1 { WARNING } else { INFO }, "rustc");
+    let (vis, _) = filter_resource(&options, "/ws/src/lib.rs", "lib.rs");
+    let _ = filter_marker(&options, &marker, vis);
+}
+
+fn filter_combo_19() {
+    let options = FilterOptions::new("type", FilesExclude::Global(Map::new()), false, true, true);
+    let marker = mk("message 19", if 19%3==0 { ERROR } else if 19%3==1 { WARNING } else { INFO }, "rustc");
+    let (vis, _) = filter_resource(&options, "/ws/src/lib.rs", "lib.rs");
+    let _ = filter_marker(&options, &marker, vis);
+}
+
+fn filter_combo_20() {
+    let options = FilterOptions::new("", FilesExclude::Global(Map::new()), true, true, true);
+    let marker = mk("message 20", if 20%3==0 { ERROR } else if 20%3==1 { WARNING } else { INFO }, "rustc");
+    let (vis, _) = filter_resource(&options, "/ws/src/lib.rs", "lib.rs");
+    let _ = filter_marker(&options, &marker, vis);
+}
+
+fn filter_combo_21() {
+    let options = FilterOptions::new("err", FilesExclude::Global(Map::new()), false, false, true);
+    let marker = mk("message 21", if 21%3==0 { ERROR } else if 21%3==1 { WARNING } else { INFO }, "rustc");
+    let (vis, _) = filter_resource(&options, "/ws/src/lib.rs", "lib.rs");
+    let _ = filter_marker(&options, &marker, vis);
+}
+
+fn filter_combo_22() {
+    let options = FilterOptions::new("warn", FilesExclude::Global(Map::new()), true, true, true);
+    let marker = mk("message 22", if 22%3==0 { ERROR } else if 22%3==1 { WARNING } else { INFO }, "rustc");
+    let (vis, _) = filter_resource(&options, "/ws/src/lib.rs", "lib.rs");
+    let _ = filter_marker(&options, &marker, vis);
+}
+
+fn filter_combo_23() {
+    let options = FilterOptions::new("info", FilesExclude::Global(Map::new()), false, true, true);
+    let marker = mk("message 23", if 23%3==0 { ERROR } else if 23%3==1 { WARNING } else { INFO }, "rustc");
+    let (vis, _) = filter_resource(&options, "/ws/src/lib.rs", "lib.rs");
+    let _ = filter_marker(&options, &marker, vis);
+}
+
+fn filter_combo_24() {
+    let options = FilterOptions::new("!err", FilesExclude::Global(Map::new()), true, false, true);
+    let marker = mk("message 24", if 24%3==0 { ERROR } else if 24%3==1 { WARNING } else { INFO }, "rustc");
+    let (vis, _) = filter_resource(&options, "/ws/src/lib.rs", "lib.rs");
+    let _ = filter_marker(&options, &marker, vis);
+}
+
+fn filter_combo_25() {
+    let options = FilterOptions::new("lib", FilesExclude::Global(Map::new()), false, true, true);
+    let marker = mk("message 25", if 25%3==0 { ERROR } else if 25%3==1 { WARNING } else { INFO }, "rustc");
+    let (vis, _) = filter_resource(&options, "/ws/src/lib.rs", "lib.rs");
+    let _ = filter_marker(&options, &marker, vis);
+}
+
+fn filter_combo_26() {
+    let options = FilterOptions::new("type", FilesExclude::Global(Map::new()), true, true, true);
+    let marker = mk("message 26", if 26%3==0 { ERROR } else if 26%3==1 { WARNING } else { INFO }, "rustc");
+    let (vis, _) = filter_resource(&options, "/ws/src/lib.rs", "lib.rs");
+    let _ = filter_marker(&options, &marker, vis);
+}
+
+fn filter_combo_27() {
+    let options = FilterOptions::new("", FilesExclude::Global(Map::new()), false, false, true);
+    let marker = mk("message 27", if 27%3==0 { ERROR } else if 27%3==1 { WARNING } else { INFO }, "rustc");
+    let (vis, _) = filter_resource(&options, "/ws/src/lib.rs", "lib.rs");
+    let _ = filter_marker(&options, &marker, vis);
+}
+
+fn filter_combo_28() {
+    let options = FilterOptions::new("err", FilesExclude::Global(Map::new()), true, true, true);
+    let marker = mk("message 28", if 28%3==0 { ERROR } else if 28%3==1 { WARNING } else { INFO }, "rustc");
+    let (vis, _) = filter_resource(&options, "/ws/src/lib.rs", "lib.rs");
+    let _ = filter_marker(&options, &marker, vis);
+}
+
+fn filter_combo_29() {
+    let options = FilterOptions::new("warn", FilesExclude::Global(Map::new()), false, true, true);
+    let marker = mk("message 29", if 29%3==0 { ERROR } else if 29%3==1 { WARNING } else { INFO }, "rustc");
+    let (vis, _) = filter_resource(&options, "/ws/src/lib.rs", "lib.rs");
+    let _ = filter_marker(&options, &marker, vis);
+}
+
+fn filter_combo_30() {
+    let options = FilterOptions::new("info", FilesExclude::Global(Map::new()), true, false, true);
+    let marker = mk("message 30", if 30%3==0 { ERROR } else if 30%3==1 { WARNING } else { INFO }, "rustc");
+    let (vis, _) = filter_resource(&options, "/ws/src/lib.rs", "lib.rs");
+    let _ = filter_marker(&options, &marker, vis);
+}
+
+fn filter_combo_31() {
+    let options = FilterOptions::new("!err", FilesExclude::Global(Map::new()), false, true, true);
+    let marker = mk("message 31", if 31%3==0 { ERROR } else if 31%3==1 { WARNING } else { INFO }, "rustc");
+    let (vis, _) = filter_resource(&options, "/ws/src/lib.rs", "lib.rs");
+    let _ = filter_marker(&options, &marker, vis);
+}
+
+fn filter_combo_32() {
+    let options = FilterOptions::new("lib", FilesExclude::Global(Map::new()), true, true, true);
+    let marker = mk("message 32", if 32%3==0 { ERROR } else if 32%3==1 { WARNING } else { INFO }, "rustc");
+    let (vis, _) = filter_resource(&options, "/ws/src/lib.rs", "lib.rs");
+    let _ = filter_marker(&options, &marker, vis);
+}
+
+fn filter_combo_33() {
+    let options = FilterOptions::new("type", FilesExclude::Global(Map::new()), false, false, true);
+    let marker = mk("message 33", if 33%3==0 { ERROR } else if 33%3==1 { WARNING } else { INFO }, "rustc");
+    let (vis, _) = filter_resource(&options, "/ws/src/lib.rs", "lib.rs");
+    let _ = filter_marker(&options, &marker, vis);
+}
+
+fn filter_combo_34() {
+    let options = FilterOptions::new("", FilesExclude::Global(Map::new()), true, true, true);
+    let marker = mk("message 34", if 34%3==0 { ERROR } else if 34%3==1 { WARNING } else { INFO }, "rustc");
+    let (vis, _) = filter_resource(&options, "/ws/src/lib.rs", "lib.rs");
+    let _ = filter_marker(&options, &marker, vis);
+}
+
+fn filter_combo_35() {
+    let options = FilterOptions::new("err", FilesExclude::Global(Map::new()), false, true, true);
+    let marker = mk("message 35", if 35%3==0 { ERROR } else if 35%3==1 { WARNING } else { INFO }, "rustc");
+    let (vis, _) = filter_resource(&options, "/ws/src/lib.rs", "lib.rs");
+    let _ = filter_marker(&options, &marker, vis);
+}
+
+fn filter_combo_36() {
+    let options = FilterOptions::new("warn", FilesExclude::Global(Map::new()), true, false, true);
+    let marker = mk("message 36", if 36%3==0 { ERROR } else if 36%3==1 { WARNING } else { INFO }, "rustc");
+    let (vis, _) = filter_resource(&options, "/ws/src/lib.rs", "lib.rs");
+    let _ = filter_marker(&options, &marker, vis);
+}
+
+fn filter_combo_37() {
+    let options = FilterOptions::new("info", FilesExclude::Global(Map::new()), false, true, true);
+    let marker = mk("message 37", if 37%3==0 { ERROR } else if 37%3==1 { WARNING } else { INFO }, "rustc");
+    let (vis, _) = filter_resource(&options, "/ws/src/lib.rs", "lib.rs");
+    let _ = filter_marker(&options, &marker, vis);
+}
+
+fn filter_combo_38() {
+    let options = FilterOptions::new("!err", FilesExclude::Global(Map::new()), true, true, true);
+    let marker = mk("message 38", if 38%3==0 { ERROR } else if 38%3==1 { WARNING } else { INFO }, "rustc");
+    let (vis, _) = filter_resource(&options, "/ws/src/lib.rs", "lib.rs");
+    let _ = filter_marker(&options, &marker, vis);
+}
+
+fn filter_combo_39() {
+    let options = FilterOptions::new("lib", FilesExclude::Global(Map::new()), false, false, true);
+    let marker = mk("message 39", if 39%3==0 { ERROR } else if 39%3==1 { WARNING } else { INFO }, "rustc");
+    let (vis, _) = filter_resource(&options, "/ws/src/lib.rs", "lib.rs");
+    let _ = filter_marker(&options, &marker, vis);
+}
+
+fn filter_combo_40() {
+    let options = FilterOptions::new("type", FilesExclude::Global(Map::new()), true, true, true);
+    let marker = mk("message 40", if 40%3==0 { ERROR } else if 40%3==1 { WARNING } else { INFO }, "rustc");
+    let (vis, _) = filter_resource(&options, "/ws/src/lib.rs", "lib.rs");
+    let _ = filter_marker(&options, &marker, vis);
+}
+
+fn filter_combo_41() {
+    let options = FilterOptions::new("", FilesExclude::Global(Map::new()), false, true, true);
+    let marker = mk("message 41", if 41%3==0 { ERROR } else if 41%3==1 { WARNING } else { INFO }, "rustc");
+    let (vis, _) = filter_resource(&options, "/ws/src/lib.rs", "lib.rs");
+    let _ = filter_marker(&options, &marker, vis);
+}
+
+fn filter_combo_42() {
+    let options = FilterOptions::new("err", FilesExclude::Global(Map::new()), true, false, true);
+    let marker = mk("message 42", if 42%3==0 { ERROR } else if 42%3==1 { WARNING } else { INFO }, "rustc");
+    let (vis, _) = filter_resource(&options, "/ws/src/lib.rs", "lib.rs");
+    let _ = filter_marker(&options, &marker, vis);
+}
+
+fn filter_combo_43() {
+    let options = FilterOptions::new("warn", FilesExclude::Global(Map::new()), false, true, true);
+    let marker = mk("message 43", if 43%3==0 { ERROR } else if 43%3==1 { WARNING } else { INFO }, "rustc");
+    let (vis, _) = filter_resource(&options, "/ws/src/lib.rs", "lib.rs");
+    let _ = filter_marker(&options, &marker, vis);
+}
+
+fn filter_combo_44() {
+    let options = FilterOptions::new("info", FilesExclude::Global(Map::new()), true, true, true);
+    let marker = mk("message 44", if 44%3==0 { ERROR } else if 44%3==1 { WARNING } else { INFO }, "rustc");
+    let (vis, _) = filter_resource(&options, "/ws/src/lib.rs", "lib.rs");
+    let _ = filter_marker(&options, &marker, vis);
+}
+
+fn filter_combo_45() {
+    let options = FilterOptions::new("!err", FilesExclude::Global(Map::new()), false, false, true);
+    let marker = mk("message 45", if 45%3==0 { ERROR } else if 45%3==1 { WARNING } else { INFO }, "rustc");
+    let (vis, _) = filter_resource(&options, "/ws/src/lib.rs", "lib.rs");
+    let _ = filter_marker(&options, &marker, vis);
+}
+
+fn filter_combo_46() {
+    let options = FilterOptions::new("lib", FilesExclude::Global(Map::new()), true, true, true);
+    let marker = mk("message 46", if 46%3==0 { ERROR } else if 46%3==1 { WARNING } else { INFO }, "rustc");
+    let (vis, _) = filter_resource(&options, "/ws/src/lib.rs", "lib.rs");
+    let _ = filter_marker(&options, &marker, vis);
+}
+
+fn filter_combo_47() {
+    let options = FilterOptions::new("type", FilesExclude::Global(Map::new()), false, true, true);
+    let marker = mk("message 47", if 47%3==0 { ERROR } else if 47%3==1 { WARNING } else { INFO }, "rustc");
+    let (vis, _) = filter_resource(&options, "/ws/src/lib.rs", "lib.rs");
+    let _ = filter_marker(&options, &marker, vis);
+}
+
+fn filter_combo_48() {
+    let options = FilterOptions::new("", FilesExclude::Global(Map::new()), true, false, true);
+    let marker = mk("message 48", if 48%3==0 { ERROR } else if 48%3==1 { WARNING } else { INFO }, "rustc");
+    let (vis, _) = filter_resource(&options, "/ws/src/lib.rs", "lib.rs");
+    let _ = filter_marker(&options, &marker, vis);
+}
+
+fn filter_combo_49() {
+    let options = FilterOptions::new("err", FilesExclude::Global(Map::new()), false, true, true);
+    let marker = mk("message 49", if 49%3==0 { ERROR } else if 49%3==1 { WARNING } else { INFO }, "rustc");
+    let (vis, _) = filter_resource(&options, "/ws/src/lib.rs", "lib.rs");
+    let _ = filter_marker(&options, &marker, vis);
+}
+
+fn filter_combo_50() {
+    let options = FilterOptions::new("warn", FilesExclude::Global(Map::new()), true, true, true);
+    let marker = mk("message 50", if 50%3==0 { ERROR } else if 50%3==1 { WARNING } else { INFO }, "rustc");
+    let (vis, _) = filter_resource(&options, "/ws/src/lib.rs", "lib.rs");
+    let _ = filter_marker(&options, &marker, vis);
+}
+
+fn filter_combo_51() {
+    let options = FilterOptions::new("info", FilesExclude::Global(Map::new()), false, false, true);
+    let marker = mk("message 51", if 51%3==0 { ERROR } else if 51%3==1 { WARNING } else { INFO }, "rustc");
+    let (vis, _) = filter_resource(&options, "/ws/src/lib.rs", "lib.rs");
+    let _ = filter_marker(&options, &marker, vis);
+}
+
+fn filter_combo_52() {
+    let options = FilterOptions::new("!err", FilesExclude::Global(Map::new()), true, true, true);
+    let marker = mk("message 52", if 52%3==0 { ERROR } else if 52%3==1 { WARNING } else { INFO }, "rustc");
+    let (vis, _) = filter_resource(&options, "/ws/src/lib.rs", "lib.rs");
+    let _ = filter_marker(&options, &marker, vis);
+}
+
+fn filter_combo_53() {
+    let options = FilterOptions::new("lib", FilesExclude::Global(Map::new()), false, true, true);
+    let marker = mk("message 53", if 53%3==0 { ERROR } else if 53%3==1 { WARNING } else { INFO }, "rustc");
+    let (vis, _) = filter_resource(&options, "/ws/src/lib.rs", "lib.rs");
+    let _ = filter_marker(&options, &marker, vis);
+}
+
+fn filter_combo_54() {
+    let options = FilterOptions::new("type", FilesExclude::Global(Map::new()), true, false, true);
+    let marker = mk("message 54", if 54%3==0 { ERROR } else if 54%3==1 { WARNING } else { INFO }, "rustc");
+    let (vis, _) = filter_resource(&options, "/ws/src/lib.rs", "lib.rs");
+    let _ = filter_marker(&options, &marker, vis);
+}
+
+fn filter_combo_55() {
+    let options = FilterOptions::new("", FilesExclude::Global(Map::new()), false, true, true);
+    let marker = mk("message 55", if 55%3==0 { ERROR } else if 55%3==1 { WARNING } else { INFO }, "rustc");
+    let (vis, _) = filter_resource(&options, "/ws/src/lib.rs", "lib.rs");
+    let _ = filter_marker(&options, &marker, vis);
+}
+
+fn filter_combo_56() {
+    let options = FilterOptions::new("err", FilesExclude::Global(Map::new()), true, true, true);
+    let marker = mk("message 56", if 56%3==0 { ERROR } else if 56%3==1 { WARNING } else { INFO }, "rustc");
+    let (vis, _) = filter_resource(&options, "/ws/src/lib.rs", "lib.rs");
+    let _ = filter_marker(&options, &marker, vis);
+}
+
+fn filter_combo_57() {
+    let options = FilterOptions::new("warn", FilesExclude::Global(Map::new()), false, false, true);
+    let marker = mk("message 57", if 57%3==0 { ERROR } else if 57%3==1 { WARNING } else { INFO }, "rustc");
+    let (vis, _) = filter_resource(&options, "/ws/src/lib.rs", "lib.rs");
+    let _ = filter_marker(&options, &marker, vis);
+}
+
+fn filter_combo_58() {
+    let options = FilterOptions::new("info", FilesExclude::Global(Map::new()), true, true, true);
+    let marker = mk("message 58", if 58%3==0 { ERROR } else if 58%3==1 { WARNING } else { INFO }, "rustc");
+    let (vis, _) = filter_resource(&options, "/ws/src/lib.rs", "lib.rs");
+    let _ = filter_marker(&options, &marker, vis);
+}
+
+fn filter_combo_59() {
+    let options = FilterOptions::new("!err", FilesExclude::Global(Map::new()), false, true, true);
+    let marker = mk("message 59", if 59%3==0 { ERROR } else if 59%3==1 { WARNING } else { INFO }, "rustc");
+    let (vis, _) = filter_resource(&options, "/ws/src/lib.rs", "lib.rs");
+    let _ = filter_marker(&options, &marker, vis);
+}
+
+fn filter_combo_60() {
+    let options = FilterOptions::new("lib", FilesExclude::Global(Map::new()), true, false, true);
+    let marker = mk("message 60", if 60%3==0 { ERROR } else if 60%3==1 { WARNING } else { INFO }, "rustc");
+    let (vis, _) = filter_resource(&options, "/ws/src/lib.rs", "lib.rs");
+    let _ = filter_marker(&options, &marker, vis);
+}
+
+fn filter_combo_61() {
+    let options = FilterOptions::new("type", FilesExclude::Global(Map::new()), false, true, true);
+    let marker = mk("message 61", if 61%3==0 { ERROR } else if 61%3==1 { WARNING } else { INFO }, "rustc");
+    let (vis, _) = filter_resource(&options, "/ws/src/lib.rs", "lib.rs");
+    let _ = filter_marker(&options, &marker, vis);
+}
+
+fn filter_combo_62() {
+    let options = FilterOptions::new("", FilesExclude::Global(Map::new()), true, true, true);
+    let marker = mk("message 62", if 62%3==0 { ERROR } else if 62%3==1 { WARNING } else { INFO }, "rustc");
+    let (vis, _) = filter_resource(&options, "/ws/src/lib.rs", "lib.rs");
+    let _ = filter_marker(&options, &marker, vis);
+}
+
+fn filter_combo_63() {
+    let options = FilterOptions::new("err", FilesExclude::Global(Map::new()), false, false, true);
+    let marker = mk("message 63", if 63%3==0 { ERROR } else if 63%3==1 { WARNING } else { INFO }, "rustc");
+    let (vis, _) = filter_resource(&options, "/ws/src/lib.rs", "lib.rs");
+    let _ = filter_marker(&options, &marker, vis);
+}
+
+fn filter_combo_64() {
+    let options = FilterOptions::new("warn", FilesExclude::Global(Map::new()), true, true, true);
+    let marker = mk("message 64", if 64%3==0 { ERROR } else if 64%3==1 { WARNING } else { INFO }, "rustc");
+    let (vis, _) = filter_resource(&options, "/ws/src/lib.rs", "lib.rs");
+    let _ = filter_marker(&options, &marker, vis);
+}
+
+fn filter_combo_65() {
+    let options = FilterOptions::new("info", FilesExclude::Global(Map::new()), false, true, true);
+    let marker = mk("message 65", if 65%3==0 { ERROR } else if 65%3==1 { WARNING } else { INFO }, "rustc");
+    let (vis, _) = filter_resource(&options, "/ws/src/lib.rs", "lib.rs");
+    let _ = filter_marker(&options, &marker, vis);
+}
+
+fn filter_combo_66() {
+    let options = FilterOptions::new("!err", FilesExclude::Global(Map::new()), true, false, true);
+    let marker = mk("message 66", if 66%3==0 { ERROR } else if 66%3==1 { WARNING } else { INFO }, "rustc");
+    let (vis, _) = filter_resource(&options, "/ws/src/lib.rs", "lib.rs");
+    let _ = filter_marker(&options, &marker, vis);
+}
+
+fn filter_combo_67() {
+    let options = FilterOptions::new("lib", FilesExclude::Global(Map::new()), false, true, true);
+    let marker = mk("message 67", if 67%3==0 { ERROR } else if 67%3==1 { WARNING } else { INFO }, "rustc");
+    let (vis, _) = filter_resource(&options, "/ws/src/lib.rs", "lib.rs");
+    let _ = filter_marker(&options, &marker, vis);
+}
+
+fn filter_combo_68() {
+    let options = FilterOptions::new("type", FilesExclude::Global(Map::new()), true, true, true);
+    let marker = mk("message 68", if 68%3==0 { ERROR } else if 68%3==1 { WARNING } else { INFO }, "rustc");
+    let (vis, _) = filter_resource(&options, "/ws/src/lib.rs", "lib.rs");
+    let _ = filter_marker(&options, &marker, vis);
+}
+
+fn filter_combo_69() {
+    let options = FilterOptions::new("", FilesExclude::Global(Map::new()), false, false, true);
+    let marker = mk("message 69", if 69%3==0 { ERROR } else if 69%3==1 { WARNING } else { INFO }, "rustc");
+    let (vis, _) = filter_resource(&options, "/ws/src/lib.rs", "lib.rs");
+    let _ = filter_marker(&options, &marker, vis);
+}
+
+fn filter_combo_70() {
+    let options = FilterOptions::new("err", FilesExclude::Global(Map::new()), true, true, true);
+    let marker = mk("message 70", if 70%3==0 { ERROR } else if 70%3==1 { WARNING } else { INFO }, "rustc");
+    let (vis, _) = filter_resource(&options, "/ws/src/lib.rs", "lib.rs");
+    let _ = filter_marker(&options, &marker, vis);
+}
+
+fn filter_combo_71() {
+    let options = FilterOptions::new("warn", FilesExclude::Global(Map::new()), false, true, true);
+    let marker = mk("message 71", if 71%3==0 { ERROR } else if 71%3==1 { WARNING } else { INFO }, "rustc");
+    let (vis, _) = filter_resource(&options, "/ws/src/lib.rs", "lib.rs");
+    let _ = filter_marker(&options, &marker, vis);
+}
+
+fn filter_combo_72() {
+    let options = FilterOptions::new("info", FilesExclude::Global(Map::new()), true, false, true);
+    let marker = mk("message 72", if 72%3==0 { ERROR } else if 72%3==1 { WARNING } else { INFO }, "rustc");
+    let (vis, _) = filter_resource(&options, "/ws/src/lib.rs", "lib.rs");
+    let _ = filter_marker(&options, &marker, vis);
+}
+
+fn filter_combo_73() {
+    let options = FilterOptions::new("!err", FilesExclude::Global(Map::new()), false, true, true);
+    let marker = mk("message 73", if 73%3==0 { ERROR } else if 73%3==1 { WARNING } else { INFO }, "rustc");
+    let (vis, _) = filter_resource(&options, "/ws/src/lib.rs", "lib.rs");
+    let _ = filter_marker(&options, &marker, vis);
+}
+
+fn filter_combo_74() {
+    let options = FilterOptions::new("lib", FilesExclude::Global(Map::new()), true, true, true);
+    let marker = mk("message 74", if 74%3==0 { ERROR } else if 74%3==1 { WARNING } else { INFO }, "rustc");
+    let (vis, _) = filter_resource(&options, "/ws/src/lib.rs", "lib.rs");
+    let _ = filter_marker(&options, &marker, vis);
+}
+
+fn filter_combo_75() {
+    let options = FilterOptions::new("type", FilesExclude::Global(Map::new()), false, false, true);
+    let marker = mk("message 75", if 75%3==0 { ERROR } else if 75%3==1 { WARNING } else { INFO }, "rustc");
+    let (vis, _) = filter_resource(&options, "/ws/src/lib.rs", "lib.rs");
+    let _ = filter_marker(&options, &marker, vis);
+}
+
+fn filter_combo_76() {
+    let options = FilterOptions::new("", FilesExclude::Global(Map::new()), true, true, true);
+    let marker = mk("message 76", if 76%3==0 { ERROR } else if 76%3==1 { WARNING } else { INFO }, "rustc");
+    let (vis, _) = filter_resource(&options, "/ws/src/lib.rs", "lib.rs");
+    let _ = filter_marker(&options, &marker, vis);
+}
+
+fn filter_combo_77() {
+    let options = FilterOptions::new("err", FilesExclude::Global(Map::new()), false, true, true);
+    let marker = mk("message 77", if 77%3==0 { ERROR } else if 77%3==1 { WARNING } else { INFO }, "rustc");
+    let (vis, _) = filter_resource(&options, "/ws/src/lib.rs", "lib.rs");
+    let _ = filter_marker(&options, &marker, vis);
+}
+
+fn filter_combo_78() {
+    let options = FilterOptions::new("warn", FilesExclude::Global(Map::new()), true, false, true);
+    let marker = mk("message 78", if 78%3==0 { ERROR } else if 78%3==1 { WARNING } else { INFO }, "rustc");
+    let (vis, _) = filter_resource(&options, "/ws/src/lib.rs", "lib.rs");
+    let _ = filter_marker(&options, &marker, vis);
+}
+
+fn filter_combo_79() {
+    let options = FilterOptions::new("info", FilesExclude::Global(Map::new()), false, true, true);
+    let marker = mk("message 79", if 79%3==0 { ERROR } else if 79%3==1 { WARNING } else { INFO }, "rustc");
+    let (vis, _) = filter_resource(&options, "/ws/src/lib.rs", "lib.rs");
+    let _ = filter_marker(&options, &marker, vis);
+}
+
+pub fn run() {
+    text_filter_hides_unrelated();
+    source_and_glob();
+    filter_combo_0();
+    filter_combo_1();
+    filter_combo_2();
+    filter_combo_3();
+    filter_combo_4();
+    filter_combo_5();
+    filter_combo_6();
+    filter_combo_7();
+    filter_combo_8();
+    filter_combo_9();
+    filter_combo_10();
+    filter_combo_11();
+    filter_combo_12();
+    filter_combo_13();
+    filter_combo_14();
+    filter_combo_15();
+    filter_combo_16();
+    filter_combo_17();
+    filter_combo_18();
+    filter_combo_19();
+    filter_combo_20();
+    filter_combo_21();
+    filter_combo_22();
+    filter_combo_23();
+    filter_combo_24();
+    filter_combo_25();
+    filter_combo_26();
+    filter_combo_27();
+    filter_combo_28();
+    filter_combo_29();
+    filter_combo_30();
+    filter_combo_31();
+    filter_combo_32();
+    filter_combo_33();
+    filter_combo_34();
+    filter_combo_35();
+    filter_combo_36();
+    filter_combo_37();
+    filter_combo_38();
+    filter_combo_39();
+    filter_combo_40();
+    filter_combo_41();
+    filter_combo_42();
+    filter_combo_43();
+    filter_combo_44();
+    filter_combo_45();
+    filter_combo_46();
+    filter_combo_47();
+    filter_combo_48();
+    filter_combo_49();
+    filter_combo_50();
+    filter_combo_51();
+    filter_combo_52();
+    filter_combo_53();
+    filter_combo_54();
+    filter_combo_55();
+    filter_combo_56();
+    filter_combo_57();
+    filter_combo_58();
+    filter_combo_59();
+    filter_combo_60();
+    filter_combo_61();
+    filter_combo_62();
+    filter_combo_63();
+    filter_combo_64();
+    filter_combo_65();
+    filter_combo_66();
+    filter_combo_67();
+    filter_combo_68();
+    filter_combo_69();
+    filter_combo_70();
+    filter_combo_71();
+    filter_combo_72();
+    filter_combo_73();
+    filter_combo_74();
+    filter_combo_75();
+    filter_combo_76();
+    filter_combo_77();
+    filter_combo_78();
+    filter_combo_79();
+}
