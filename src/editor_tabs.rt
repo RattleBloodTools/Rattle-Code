@@ -99,3 +99,55 @@ fn fit_width(tab: &EditorTab) -> f32 {
     let width = PADDING_X * 2.0 + ICON_SIZE + 4.0 + chars * 6.0 + CLOSE_BUTTON;
     width.clamp(if tab.pinned { PINNED_MIN_WIDTH } else { TAB_MIN_WIDTH }, TAB_MAX_WIDTH)
 }
+
+fn shrink_widths(tabs: &[EditorTab], bar_width: f32) -> Vec<f32> {
+    let mut widths: Vec<f32> = tabs.iter().map(fit_width).collect();
+    let mut total: f32 = widths.iter().sum();
+    if total <= bar_width {
+        return widths;
+    }
+    let pinned: Vec<usize> = tabs.iter().enumerate().filter(|(_, tab)| tab.pinned).map(|(i, _)| i).collect();
+    let unpinned: Vec<usize> = tabs.iter().enumerate().filter(|(_, tab)| !tab.pinned).map(|(i, _)| i).collect();
+    let pinned_total: f32 = pinned.iter().map(|&i| widths[i]).sum();
+    let remaining = (bar_width - pinned_total).max(0.0);
+    if !unpinned.is_empty() && remaining < unpinned.len() as f32 * TAB_MIN_WIDTH {
+        let each = remaining / unpinned.len() as f32;
+        for &i in &unpinned {
+            widths[i] = each.max(TAB_MIN_WIDTH * 0.5);
+        }
+    } else if !unpinned.is_empty() {
+        let scale = remaining / unpinned.iter().map(|&i| widths[i]).sum::<f32>().max(1.0);
+        for &i in &unpinned {
+            widths[i] = (widths[i] * scale).max(TAB_MIN_WIDTH);
+        }
+    }
+    let _ = total;
+    widths
+}
+
+pub fn tab_layouts(tabs: &[EditorTab], bar_width: f32, sizing: TabSizing, scroll: f32) -> Vec<TabLayout> {
+    let widths = tab_widths(tabs, bar_width, sizing);
+    let mut x = -scroll.max(0.0);
+    let mut layouts = Vec::new();
+    for width in widths {
+        let close_x = x + width - CLOSE_BUTTON - 4.0;
+        layouts.push(TabLayout { x, width, close_x });
+        x += width;
+    }
+    layouts
+}
+
+pub fn hit_tab(layouts: &[TabLayout], x: f32) -> Option<usize> {
+    layouts.iter().position(|layout| x >= layout.x && x < layout.x + layout.width)
+}
+
+pub fn hit_close(layouts: &[TabLayout], x: f32) -> Option<usize> {
+    layouts
+        .iter()
+        .position(|layout| x >= layout.close_x && x < layout.close_x + CLOSE_BUTTON && x < layout.x + layout.width)
+}
+
+pub fn overflow_scroll(total_width: f32, bar_width: f32, scroll: f32) -> f32 {
+    let max = (total_width - bar_width).max(0.0);
+    scroll.clamp(0.0, max)
+}
