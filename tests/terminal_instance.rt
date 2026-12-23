@@ -1,0 +1,77 @@
+use super::*;
+use std::path::PathBuf;
+
+fn new_sets_title() {
+    let instance = TerminalInstance::new(1, PathBuf::from("/tmp/project"), "bash".into());
+    assert_eq!(instance.id, 1);
+    assert_eq!(instance.title, "project");
+    assert_eq!(instance.status, TerminalStatus::Idle);
+}
+
+fn prompt_writes_dollar() {
+    let mut instance = TerminalInstance::new(1, PathBuf::from("/tmp/ws"), "bash".into());
+    instance.prompt();
+    let text = instance.buffer.visible_text().join("\n");
+    assert!(text.contains('$'));
+}
+
+fn types_into_input() {
+    let mut instance = TerminalInstance::new(1, PathBuf::from("."), "bash".into());
+    instance.type_char('p');
+    instance.type_char('w');
+    instance.type_char('d');
+    assert_eq!(instance.input, "pwd");
+}
+
+fn backspace_pops_input() {
+    let mut instance = TerminalInstance::new(1, PathBuf::from("."), "bash".into());
+    instance.type_char('a');
+    instance.type_char('\u{0008}');
+    assert!(instance.input.is_empty());
+}
+
+fn ctrl_c_clears() {
+    let mut instance = TerminalInstance::new(1, PathBuf::from("."), "bash".into());
+    instance.type_char('a');
+    instance.type_char('\u{0003}');
+    assert!(instance.input.is_empty());
+}
+
+fn unknown_command() {
+    let mut instance = TerminalInstance::new(1, PathBuf::from("."), "bash".into());
+    instance.type_char('n');
+    instance.type_char('o');
+    instance.type_char('p');
+    instance.type_char('e');
+    instance.type_char('\r');
+    let text = instance.buffer.visible_text().join("\n");
+    assert!(text.contains("not found"));
+}
+
+fn pwd_prints_cwd() {
+    let mut instance = TerminalInstance::new(1, PathBuf::from("/tmp"), "bash".into());
+    instance.input = "pwd".into();
+    instance.submit();
+    let text = instance.buffer.visible_text().join("\n");
+    assert!(text.contains("tmp") || text.contains("/"));
+}
+
+fn clear_resets_screen() {
+    let mut instance = TerminalInstance::new(1, PathBuf::from("."), "bash".into());
+    instance.write_out(b"noise");
+    instance.input = "clear".into();
+    instance.submit();
+    let nonempty: Vec<_> = instance.buffer.visible_text().into_iter().filter(|l| !l.is_empty()).collect();
+    assert!(nonempty.iter().all(|line| line.contains('$')));
+}
+
+pub fn run() {
+    new_sets_title();
+    prompt_writes_dollar();
+    types_into_input();
+    backspace_pops_input();
+    ctrl_c_clears();
+    unknown_command();
+    pwd_prints_cwd();
+    clear_resets_screen();
+}

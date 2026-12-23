@@ -1,0 +1,74 @@
+use super::*;
+use std::path::PathBuf;
+
+fn create_and_active() {
+    let mut group = TerminalGroup::new();
+    let id = group.create(PathBuf::from("/tmp"), "bash".into());
+    assert_eq!(id, 1);
+    assert_eq!(group.instances.len(), 1);
+    assert_eq!(group.active().map(|t| t.id), Some(1));
+}
+
+fn next_cycles() {
+    let mut group = TerminalGroup::new();
+    group.create(PathBuf::from("/a"), "bash".into());
+    group.create(PathBuf::from("/b"), "bash".into());
+    assert_eq!(group.active, 1);
+    group.next();
+    assert_eq!(group.active, 0);
+    group.previous();
+    assert_eq!(group.active, 1);
+}
+
+fn kill_last_resets() {
+    let mut group = TerminalGroup::new();
+    group.create(PathBuf::from("/a"), "bash".into());
+    group.kill_active();
+    assert!(group.instances.is_empty());
+    assert_eq!(group.active, 0);
+}
+
+fn ensure_creates_once() {
+    let mut group = TerminalGroup::new();
+    group.ensure(PathBuf::from("."));
+    group.ensure(PathBuf::from("."));
+    assert_eq!(group.instances.len(), 1);
+}
+
+fn titles_mark_active() {
+    let mut group = TerminalGroup::new();
+    group.create(PathBuf::from("/one"), "bash".into());
+    group.create(PathBuf::from("/two"), "bash".into());
+    let titles = group.titles();
+    assert_eq!(titles.len(), 2);
+    assert!(titles[1].2);
+}
+
+fn type_char_reaches_buffer() {
+    let mut group = TerminalGroup::new();
+    group.create(PathBuf::from("."), "bash".into());
+    group.type_char('x');
+    assert_eq!(group.active().unwrap().input, "x");
+}
+
+fn set_active_clamps() {
+    let mut group = TerminalGroup::new();
+    group.create(PathBuf::from("/a"), "bash".into());
+    group.set_active(9);
+    assert_eq!(group.active, 0);
+}
+
+fn panel_tab_constant() {
+    assert_eq!(PANEL_TAB_TERMINAL, 3);
+}
+
+pub fn run() {
+    create_and_active();
+    next_cycles();
+    kill_last_resets();
+    ensure_creates_once();
+    titles_mark_active();
+    type_char_reaches_buffer();
+    set_active_clamps();
+    panel_tab_constant();
+}
