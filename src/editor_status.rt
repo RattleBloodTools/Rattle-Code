@@ -1,0 +1,283 @@
+//! The editor status bar's pickers (editorStatus.ts) and the indentation actions they run.
+//!
+//! Adapted from RSCode `native/crates/app/src/workbench/editor_status.rs`. Dialogs are QuickInput
+//! rows; the caller shows them. The active editor is passed in so this module never owns the window.
+
+use std::path::Path;
+
+use crate::document_editor::Editor;
+use crate::json_value::Value;
+use crate::language_registry::{Languages, PLAINTEXT};
+use crate::nls;
+use crate::quick_input::{Entry, Item, Kind, QuickInput};
+use crate::snippet_parser::Indentation;
+use crate::text_encoding::{SUPPORTED_ENCODINGS, SupportedEncoding};
+
+pub const CHANGE_INDENTATION: &str = "changeEditorIndentation1";
+pub const NO_EDITOR: &str = "No text editor active at this time";
+pub const NOT_WRITABLE: &str = "The active code editor is read-only.";
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum StatusPick {
+    Command(&'static str),
+    ExtensionCommand(String, Vec<Value>),
+    TabSize { size: usize, insert_spaces: bool, display_only: bool },
+    Eol(u64),
+    AutoDetectLanguage,
+    ConfigureFileAssociation,
+    ConfigureLanguageSettings,
+    Language(String),
+    CellLanguage { notebook: String, handle: u64, language: Option<String> },
+    Associate(String),
+    EncodingAction { reopen: bool },
+    Encoding { id: String, reopen: bool },
+    UserSetting { key: &'static str, value: Value },
+    PasteEdit(usize),
+    Nothing,
+}
+
+const INDENTATION_ACTIONS: [(&str, &str, &str); 7] = [
+    ("editor.action.indentUsingSpaces", "Indent Using Spaces", "vs/editor/contrib/indentation/browser/indentation#indentUsingSpaces"),
+    ("editor.action.indentUsingTabs", "Indent Using Tabs", "vs/editor/contrib/indentation/browser/indentation#indentUsingTabs"),
+    ("editor.action.changeTabDisplaySize", "Change Tab Display Size", "vs/editor/contrib/indentation/browser/indentation#changeTabDisplaySize"),
+    ("editor.action.detectIndentation", "Detect Indentation from Content", "vs/editor/contrib/indentation/browser/indentation#detectIndentation"),
+    ("editor.action.indentationToSpaces", "Convert Indentation to Spaces", "vs/editor/contrib/indentation/browser/indentation#indentationToSpaces"),
+    ("editor.action.indentationToTabs", "Convert Indentation to Tabs", "vs/editor/contrib/indentation/browser/indentation#indentationToTabs"),
+    ("editor.action.trimTrailingWhitespace", "Trim Trailing Whitespace", "vs/editor/contrib/linesOperations/browser/linesOperations#lines.trimTrailingWhitespace"),
+];
+
+fn label_item(label: &str) -> Item {
+    Item { label: label.to_string(), ..Item::default() }
+}
+
+fn localize(key: &str, default: &str) -> String {
+    nls::localize_key(Some(key), default).into_owned()
+}
+
+pub struct StatusPicker {
+    pub input: QuickInput,
+    pub picks: Vec<StatusPick>,
+}
+
+impl StatusPicker {
+    pub fn from_rows(mut input: QuickInput, rows: Vec<(Entry, StatusPick)>) -> Self {
+        let mut entries = Vec::new();
+        let mut picks = Vec::new();
+        for (entry, pick) in rows {
+            if let Entry::Item(mut item) = entry {
+                item.handle = picks.len() as i64;
+                entries.push(Entry::Item(item));
+                picks.push(pick);
+            } else {
+                entries.push(entry);
+            }
+        }
+        input.set_items(entries);
+        StatusPicker { input, picks }
+    }
+
+    pub fn pick_at(&self, handle: usize) -> Option<&StatusPick> {
+        self.picks.get(handle)
+    }
+}
+
+pub fn no_editor_picker() -> StatusPicker {
+    let input = QuickInput::new(0, Kind::QuickPick);
+    StatusPicker::from_rows(input, vec![(Entry::Item(label_item(&localize("vs/workbench/browser/parts/editor/editorStatus#noEditor", NO_EDITOR))), StatusPick::Nothing)])
+}
+
+pub fn readonly_picker() -> StatusPicker {
+    let input = QuickInput::new(0, Kind::QuickPick);
+    StatusPicker::from_rows(
+        input,
+        vec![(Entry::Item(label_item(&localize("vs/workbench/browser/parts/editor/editorStatus#noWritableCodeEditor", NOT_WRITABLE))), StatusPick::Nothing)],
+    )
+}
+
+pub fn indentation_picker() -> StatusPicker {
+    let mut rows: Vec<(Entry, StatusPick)> = INDENTATION_ACTIONS
+        .iter()
+        .map(|(id, label, key)| (Entry::Item(label_item(&localize(key, label))), StatusPick::Command(id)))
+        .collect();
+    rows.insert(3, (Entry::Separator(Some(localize("vs/workbench/browser/parts/editor/editorStatus#indentConvert", "convert file"))), StatusPick::Nothing));
+    rows.insert(0, (Entry::Separator(Some(localize("vs/workbench/browser/parts/editor/editorStatus#indentView", "change view"))), StatusPick::Nothing));
+    let mut input = QuickInput::new(0, Kind::QuickPick);
+    input.placeholder = Some(localize("vs/workbench/browser/parts/editor/editorStatus#pickAction", "Select Action"));
+    input.match_on_detail = true;
+    StatusPicker::from_rows(input, rows)
+}
+
+pub fn tab_size_picker(current: usize, configured: usize, insert_spaces: bool, display_only: bool) -> (StatusPicker, usize) {
+    let rows = (1..=8)
+        .map(|size| {
+            let description = match (size == configured, size == current) {
+                (true, true) => Some(localize("vs/editor/contrib/indentation/browser/indentation#configuredTabSize", "Configured Tab Size")),
+                (true, false) => Some(localize("vs/editor/contrib/indentation/browser/indentation#defaultTabSize", "Default Tab Size")),
+                (false, true) => Some(localize("vs/editor/contrib/indentation/browser/indentation#currentTabSize", "Current Tab Size")),
+                (false, false) => None,
+            };
+            let item = Item { description, ..label_item(&size.to_string()) };
+            (Entry::Item(item), StatusPick::TabSize { size, insert_spaces, display_only })
+        })
+        .collect();
+    let mut input = QuickInput::new(0, Kind::QuickPick);
+    input.placeholder = Some(localize("vs/editor/contrib/indentation/browser/indentation#selectTabWidth", "Select Tab Size for Current File"));
+    (StatusPicker::from_rows(input, rows), current.min(8).saturating_sub(1))
+}
+
+pub fn eol_picker(is_lf: bool) -> (StatusPicker, usize) {
+    let rows = vec![
+        (Entry::Item(label_item(&localize("vs/workbench/browser/parts/editor/editorStatus#endOfLineLineFeed", "LF"))), StatusPick::Eol(0)),
+        (Entry::Item(label_item(&localize("vs/workbench/browser/parts/editor/editorStatus#endOfLineCarriageReturnLineFeed", "CRLF"))), StatusPick::Eol(1)),
+    ];
+    let mut input = QuickInput::new(0, Kind::QuickPick);
+    input.placeholder = Some(localize("vs/workbench/browser/parts/editor/editorStatus#pickEndOfLine", "Select End of Line Sequence"));
+    (StatusPicker::from_rows(input, rows), if is_lf { 0 } else { 1 })
+}
+
+pub fn language_picker(languages: &Languages, language_id: &str, path: &Path, untitled_without_file: bool, has_text: bool) -> StatusPicker {
+    let current_name = languages.name(language_id);
+    let mut rows = Vec::new();
+    if has_text {
+        rows.push((Entry::Item(label_item(&localize("vs/workbench/browser/parts/editor/editorStatus#autoDetect", "Auto Detect"))), StatusPick::AutoDetectLanguage));
+    }
+    if !untitled_without_file {
+        let assoc = association_name(path);
+        rows.push((
+            Entry::Item(label_item(&nls::localize_args(
+                "vs/workbench/browser/parts/editor/editorStatus#configureAssociationsExt",
+                "Configure File Association for '{0}'...",
+                &[&assoc],
+            ))),
+            StatusPick::ConfigureFileAssociation,
+        ));
+        rows.push((
+            Entry::Item(label_item(&nls::localize_args(
+                "vs/workbench/browser/parts/editor/editorStatus#configureModeSettings",
+                "Configure '{0}' language based settings...",
+                &[current_name],
+            ))),
+            StatusPick::ConfigureLanguageSettings,
+        ));
+    }
+    rows.push((
+        Entry::Separator(Some(localize("vs/workbench/browser/parts/editor/editorStatus#languagesPicks", "languages (identifier)"))),
+        StatusPick::Nothing,
+    ));
+    for (name, id) in languages.sorted_names() {
+        let description = if name == current_name {
+            nls::localize_args("vs/workbench/browser/parts/editor/editorStatus#languageDescription", "({0}) - Configured Language", &[id])
+        } else {
+            nls::localize_args("vs/workbench/browser/parts/editor/editorStatus#languageDescriptionConfigured", "({0})", &[id])
+        };
+        let item = Item { description: Some(description), language_icon: Some(id.to_string()), ..label_item(name) };
+        rows.push((Entry::Item(item), StatusPick::Language(id.to_string())));
+    }
+    let mut input = QuickInput::new(0, Kind::QuickPick);
+    input.placeholder = Some(localize("vs/workbench/browser/parts/editor/editorStatus#pickLanguage", "Select Language Mode"));
+    input.match_on_description = true;
+    StatusPicker::from_rows(input, rows)
+}
+
+pub fn encoding_action_picker(untitled: bool) -> StatusPicker {
+    if untitled {
+        return encoding_picker("utf8", "utf8", None, false);
+    }
+    let rows = vec![
+        (Entry::Item(label_item(&localize("vs/workbench/browser/parts/editor/editorStatus#reopenWithEncoding", "Reopen with Encoding"))), StatusPick::EncodingAction { reopen: true }),
+        (Entry::Item(label_item(&localize("vs/workbench/browser/parts/editor/editorStatus#saveWithEncoding", "Save with Encoding"))), StatusPick::EncodingAction { reopen: false }),
+    ];
+    let mut input = QuickInput::new(0, Kind::QuickPick);
+    input.placeholder = Some(localize("vs/workbench/browser/parts/editor/editorStatus#pickAction", "Select Action"));
+    input.match_on_detail = true;
+    StatusPicker::from_rows(input, rows)
+}
+
+pub fn encoding_picker(current: &str, configured: &str, guessed: Option<&str>, reopen: bool) -> StatusPicker {
+    let mut sorted: Vec<&SupportedEncoding> = SUPPORTED_ENCODINGS.iter().collect();
+    sorted.sort_by_key(|supported| supported.id != configured);
+    sorted.retain(|supported| !(guessed == Some(supported.id) && supported.id != configured) && !(reopen && supported.encode_only));
+    let mut rows: Vec<(Entry, StatusPick)> = sorted
+        .iter()
+        .map(|supported| {
+            let item = Item { description: Some(supported.id.to_string()), ..label_item(supported.label_long) };
+            (Entry::Item(item), StatusPick::Encoding { id: supported.id.to_string(), reopen })
+        })
+        .collect();
+    if let Some(guessed) = guessed.filter(|guessed| *guessed != configured).and_then(|guessed| SUPPORTED_ENCODINGS.iter().find(|supported| supported.id == guessed)) {
+        let item = Item {
+            description: Some(localize("vs/workbench/browser/parts/editor/editorStatus#guessedEncoding", "Guessed from content")),
+            ..label_item(guessed.label_long)
+        };
+        rows.insert(0, (Entry::Separator(None), StatusPick::Nothing));
+        rows.insert(0, (Entry::Item(item), StatusPick::Encoding { id: guessed.id.to_string(), reopen }));
+    }
+    let _ = current;
+    let mut input = QuickInput::new(0, Kind::QuickPick);
+    input.placeholder = Some(if reopen {
+        localize("vs/workbench/browser/parts/editor/editorStatus#pickEncodingForReopen", "Select File Encoding to Reopen File")
+    } else {
+        localize("vs/workbench/browser/parts/editor/editorStatus#pickEncodingForSave", "Select File Encoding to Save with")
+    });
+    StatusPicker::from_rows(input, rows)
+}
+
+pub fn association_name(path: &Path) -> String {
+    path.file_name().map(|name| name.to_string_lossy().into_owned()).filter(|name| !name.is_empty()).unwrap_or_else(|| path.to_string_lossy().into_owned())
+}
+
+pub fn apply_tab_size(editor: &mut Editor, size: usize, insert_spaces: bool, display_only: bool) {
+    let indentation = editor.document().indentation();
+    if display_only {
+        editor.set_indentation(Indentation { tab_size: size.max(1), ..indentation });
+    } else {
+        editor.set_indentation(Indentation { tab_size: size.max(1), insert_spaces, indent_size: Some(size.max(1)) });
+    }
+}
+
+pub fn apply_eol(editor: &mut Editor, crlf: bool) {
+    let eol = if crlf { "\r\n" } else { "\n" };
+    let _ = editor.set_eol(eol);
+}
+
+pub fn apply_language(editor: &mut Editor, id: &str) {
+    editor.set_language(id);
+}
+
+pub fn detect_or_plaintext(languages: &Languages, path: &Path, text: &str) -> String {
+    languages.guess_language(path, text).unwrap_or(PLAINTEXT).to_string()
+}
+
+pub fn status_indent_label(indentation: Indentation) -> String {
+    if indentation.insert_spaces {
+        format!("Spaces: {}", indentation.tab_size)
+    } else {
+        format!("Tab Size: {}", indentation.tab_size)
+    }
+}
+
+pub fn status_eol_label(eol: &str) -> &'static str {
+    if eol == "\r\n" { "CRLF" } else { "LF" }
+}
+
+pub fn status_encoding_label(id: &str) -> String {
+    SUPPORTED_ENCODINGS
+        .iter()
+        .find(|encoding| encoding.id == id || encoding.alias == Some(id))
+        .map(|encoding| encoding.label_short.to_string())
+        .unwrap_or_else(|| id.to_uppercase())
+}
+
+pub fn run_indent_command(editor: &mut Editor, id: &str) -> bool {
+    match id {
+        "editor.action.detectIndentation" => {
+            let created = editor.document().indentation();
+            editor.detect_indentation(created.insert_spaces, created.tab_size);
+            true
+        }
+        "editor.action.indentationToSpaces" => editor.convert_indentation(true).is_some(),
+        "editor.action.indentationToTabs" => editor.convert_indentation(false).is_some(),
+        "editor.action.trimTrailingWhitespace" => editor.trim_trailing_whitespace(true, |_, _| false).is_some(),
+        _ => false,
+    }
+}

@@ -1,0 +1,274 @@
+//! suggestWidget.ts and suggestWidgetRenderer.ts: the list of completions under (or above) the cursor.
+//!
+//! Adapted from RSCode `native/crates/app/src/workbench/suggest_widget.rs`. Layout, loading delay and
+//! sash persistence are numbers and flags. Resolve of the focused item is a callback the host runs.
+
+use crate::editor_coords::Position;
+use crate::suggest::CompletionItem;
+
+pub const VISIBLE_ITEMS: usize = 12;
+pub const DEFAULT_WIDTH: f32 = 430.0;
+pub const VERTICAL_PADDING: f32 = 22.0;
+pub const HORIZONTAL_PADDING: f32 = 14.0;
+pub const MIN_WIDTH: f32 = 220.0;
+pub const DETAILS_WIDTH: f32 = 330.0;
+pub const SASH_SIZE: f32 = 4.0;
+pub const RADIUS: f32 = 8.0;
+pub const LOADING_DELAY_MS: u64 = 50;
+pub const EXPAND_DOCS_KEY: &str = "expandSuggestionDocs";
+pub const SIZE_KEY: &str = "suggestWidget.size/vs.editor.ICodeEditor/false";
+
+#[derive(Clone, Copy, Default, PartialEq, Eq, Debug)]
+pub enum SuggestWidgetState {
+    #[default]
+    Hidden,
+    Loading,
+    Empty,
+    Open,
+    Frozen,
+}
+
+impl SuggestWidgetState {
+    pub fn message(self) -> Option<&'static str> {
+        match self {
+            Self::Loading => Some("Loading..."),
+            Self::Empty => Some("No suggestions."),
+            _ => None,
+        }
+    }
+
+    pub fn is_visible(self) -> bool {
+        self != Self::Hidden
+    }
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct SuggestLayout {
+    pub x: f32,
+    pub y: f32,
+    pub width: f32,
+    pub height: f32,
+    pub above: bool,
+}
+
+#[derive(Clone, Debug)]
+pub struct SuggestWidget {
+    pub state: SuggestWidgetState,
+    pub focused: Option<usize>,
+    top: usize,
+    is_auto: bool,
+    position: Option<Position>,
+    pub details: bool,
+    details_read: bool,
+    size: Option<(f32, f32)>,
+    details_size: Option<(f32, f32)>,
+}
+
+impl Default for SuggestWidget {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl SuggestWidget {
+    pub fn new() -> Self {
+        SuggestWidget {
+            state: SuggestWidgetState::Hidden,
+            focused: None,
+            top: 0,
+            is_auto: false,
+            position: None,
+            details: false,
+            details_read: false,
+            size: None,
+            details_size: None,
+        }
+    }
+
+    pub fn visible(&self) -> bool {
+        self.state.is_visible()
+    }
+
+    pub fn frozen(&self) -> bool {
+        self.state == SuggestWidgetState::Frozen
+    }
+
+    pub fn top(&self) -> usize {
+        self.top
+    }
+
+    pub fn position(&self) -> Option<Position> {
+        self.position
+    }
+
+    pub fn set_caret(&mut self, caret: Position) {
+        self.position = Some(caret);
+    }
+
+    pub fn is_auto(&self) -> bool {
+        self.is_auto
+    }
+
+    /// `showTriggered`: a manual trigger shows "Loading..." after the delay; auto stays hidden until items arrive.
+    pub fn show_triggered(&mut self, auto: bool, caret: Option<Position>) {
+        if self.state != SuggestWidgetState::Hidden {
+            return;
+        }
+        self.position = caret;
+        self.is_auto = auto;
+        if !auto {
+            self.set_state(SuggestWidgetState::Loading);
+        }
+    }
+
+    /// `showSuggestions`.
+    pub fn show_suggestions(&mut self, count: usize, index: usize, frozen: bool, auto: bool, no_focus: bool) {
+        self.is_auto = auto;
+        if frozen && self.state != SuggestWidgetState::Empty && self.state != SuggestWidgetState::Hidden {
+            self.set_state(SuggestWidgetState::Frozen);
+            return;
+        }
+        if count == 0 {
+            self.set_state(if auto { SuggestWidgetState::Hidden } else { SuggestWidgetState::Empty });
+            return;
+        }
+        self.set_state(if frozen { SuggestWidgetState::Frozen } else { SuggestWidgetState::Open });
+        self.top = 0;
+        self.focus_index(if no_focus { None } else { Some(index) }, count);
+    }
+
+    pub fn hide(&mut self) {
+        self.set_state(SuggestWidgetState::Hidden);
+    }
+
+    pub fn set_state(&mut self, state: SuggestWidgetState) {
+        if self.state == state {
+            return;
+        }
+        self.state = state;
+        if matches!(state, SuggestWidgetState::Hidden | SuggestWidgetState::Loading | SuggestWidgetState::Empty) {
+            self.focused = None;
+            self.top = 0;
+        }
+        if state == SuggestWidgetState::Hidden {
+            self.details_size = None;
+        }
+    }
+
+    pub fn focus_index(&mut self, index: Option<usize>, count: usize) {
+        let index = index.filter(|index| *index < count);
+        if self.focused == index && index.is_some() {
+            return;
+        }
+        self.focused = index;
+        let Some(index) = index else { return };
+        let visible = count.min(VISIBLE_ITEMS);
+        if index < self.top {
+            self.top = index;
+        } else if index >= self.top + visible {
+            self.top = index + 1 - visible;
+        }
+    }
+
+    pub fn move_focus(&mut self, delta: isize, count: usize) {
+        if count == 0 {
+            return;
+        }
+        let current = self.focused.unwrap_or(0) as isize;
+        let next = (current + delta).rem_euclid(count as isize) as usize;
+        self.focus_index(Some(next), count);
+    }
+
+    pub fn page(&mut self, down: bool, count: usize) {
+        let step = VISIBLE_ITEMS.saturating_sub(1).max(1) as isize;
+        self.move_focus(if down { step } else { -step }, count);
+    }
+
+    pub fn visible_slice<'a, T>(&self, items: &'a [T]) -> &'a [T] {
+        let end = (self.top + VISIBLE_ITEMS).min(items.len());
+        if self.top >= items.len() {
+            &[]
+        } else {
+            &items[self.top..end]
+        }
+    }
+
+    pub fn toggle_details(&mut self) {
+        self.details = !self.details;
+        self.details_read = true;
+    }
+
+    pub fn restore_details(&mut self, stored: Option<&str>) {
+        if self.details_read {
+            return;
+        }
+        self.details_read = true;
+        self.details = stored == Some("true");
+    }
+
+    pub fn persist_size(&mut self, width: f32, height: f32) {
+        self.size = Some((width.max(MIN_WIDTH), height.max(ROW_HEIGHT * 4.3)));
+    }
+
+    pub fn size(&self) -> (f32, f32) {
+        self.size.unwrap_or((DEFAULT_WIDTH, ROW_HEIGHT * VISIBLE_ITEMS as f32))
+    }
+
+    pub fn layout_at(&self, caret_x: f32, caret_y: f32, editor: (f32, f32, f32, f32), line_height: f32) -> SuggestLayout {
+        let (width, height) = self.size();
+        let (ex, ey, ew, eh) = editor;
+        let mut x = (caret_x - HORIZONTAL_PADDING).max(ex + HORIZONTAL_PADDING);
+        if x + width > ex + ew - HORIZONTAL_PADDING {
+            x = (ex + ew - HORIZONTAL_PADDING - width).max(ex + HORIZONTAL_PADDING);
+        }
+        let below = caret_y + line_height;
+        let above = caret_y - height - VERTICAL_PADDING;
+        let fits_below = below + height + VERTICAL_PADDING <= ey + eh;
+        let (y, above_flag) = if fits_below { (below, false) } else { (above.max(ey + VERTICAL_PADDING), true) };
+        SuggestLayout { x, y, width, height, above: above_flag }
+    }
+
+    pub fn focused_item<'a>(&self, items: &'a [CompletionItem]) -> Option<&'a CompletionItem> {
+        self.focused.and_then(|index| items.get(index))
+    }
+
+    pub fn status_label(&self, count: usize) -> String {
+        match self.state {
+            SuggestWidgetState::Loading => "Loading suggestions".to_string(),
+            SuggestWidgetState::Empty => "No suggestions".to_string(),
+            SuggestWidgetState::Hidden => String::new(),
+            SuggestWidgetState::Open | SuggestWidgetState::Frozen => {
+                let focused = self.focused.map(|index| index + 1).unwrap_or(0);
+                format!("{focused} of {count}")
+            }
+        }
+    }
+}
+
+const ROW_HEIGHT: f32 = 22.0;
+
+pub fn kind_label(kind: u64) -> &'static str {
+    match kind {
+        0 => "Method",
+        1 => "Function",
+        2 => "Constructor",
+        3 => "Field",
+        4 => "Variable",
+        5 => "Class",
+        6 => "Struct",
+        7 => "Interface",
+        8 => "Module",
+        9 => "Property",
+        17 => "Keyword",
+        18 => "Text",
+        28 => "Snippet",
+        _ => "Item",
+    }
+}
+
+pub fn row_label(item: &CompletionItem) -> String {
+    match &item.label_detail {
+        Some(detail) if !detail.is_empty() => format!("{} {}", item.label, detail),
+        _ => item.label.clone(),
+    }
+}

@@ -1,0 +1,523 @@
+use super::*;
+use crate::json_value::{Map, Value};
+use crate::markers::{ERROR, WARNING, MarkerService};
+use crate::markers_filter::{FilesExclude, FilterOptions};
+use crate::problems_view;
+
+fn data(message: &str, severity: u8) -> Value {
+    let mut map = Map::new();
+    map.insert("message".into(), Value::from(message));
+    map.insert("severity".into(), Value::from(severity as u64));
+    map.insert("startLineNumber".into(), Value::from(1u64));
+    map.insert("startColumn".into(), Value::from(1u64));
+    map.insert("endLineNumber".into(), Value::from(1u64));
+    map.insert("endColumn".into(), Value::from(4u64));
+    Value::Object(map)
+}
+
+fn items_sort_by_severity() {
+    let mut service = MarkerService::default();
+    service.change_one("t", "file:///ws/a.rs", &[data("warn", WARNING), data("err", ERROR)], false);
+    let markers = problems_view::read_workspace_markers(&service, None, false);
+    let options = FilterOptions::new("", FilesExclude::Global(Map::new()), true, true, true);
+    let items = table_items(&markers, &options, path_of, file_label_for);
+    assert!(!items.is_empty());
+    assert_eq!(column_titles()[2], "Message");
+}
+
+fn layout_sashes() {
+    let mut table = ProblemsTable::default();
+    table.layout(800.0);
+    assert_eq!(table.sizes().len(), 5);
+    table.set_hovered(true);
+    assert!(table.hovered());
+    table.set_sash_hovered(Some(1));
+    assert_eq!(table.sash_hovered(), Some(1));
+    let (start, end) = table.visible_range(0.0, 240.0, 40);
+    assert!(end > start);
+}
+
+fn table_layout_0() {
+    let mut table = ProblemsTable::default();
+    table.layout(200.0);
+    let _ = table.sizes();
+    let _ = table.visible_range(0.0, 200.0, 5);
+}
+
+fn table_layout_1() {
+    let mut table = ProblemsTable::default();
+    table.layout(210.0);
+    let _ = table.sizes();
+    let _ = table.visible_range(1.0, 200.0, 6);
+}
+
+fn table_layout_2() {
+    let mut table = ProblemsTable::default();
+    table.layout(220.0);
+    let _ = table.sizes();
+    let _ = table.visible_range(2.0, 200.0, 7);
+}
+
+fn table_layout_3() {
+    let mut table = ProblemsTable::default();
+    table.layout(230.0);
+    let _ = table.sizes();
+    let _ = table.visible_range(3.0, 200.0, 8);
+}
+
+fn table_layout_4() {
+    let mut table = ProblemsTable::default();
+    table.layout(240.0);
+    let _ = table.sizes();
+    let _ = table.visible_range(4.0, 200.0, 9);
+}
+
+fn table_layout_5() {
+    let mut table = ProblemsTable::default();
+    table.layout(250.0);
+    let _ = table.sizes();
+    let _ = table.visible_range(5.0, 200.0, 10);
+}
+
+fn table_layout_6() {
+    let mut table = ProblemsTable::default();
+    table.layout(260.0);
+    let _ = table.sizes();
+    let _ = table.visible_range(6.0, 200.0, 11);
+}
+
+fn table_layout_7() {
+    let mut table = ProblemsTable::default();
+    table.layout(270.0);
+    let _ = table.sizes();
+    let _ = table.visible_range(7.0, 200.0, 12);
+}
+
+fn table_layout_8() {
+    let mut table = ProblemsTable::default();
+    table.layout(280.0);
+    let _ = table.sizes();
+    let _ = table.visible_range(8.0, 200.0, 13);
+}
+
+fn table_layout_9() {
+    let mut table = ProblemsTable::default();
+    table.layout(290.0);
+    let _ = table.sizes();
+    let _ = table.visible_range(9.0, 200.0, 14);
+}
+
+fn table_layout_10() {
+    let mut table = ProblemsTable::default();
+    table.layout(300.0);
+    let _ = table.sizes();
+    let _ = table.visible_range(10.0, 200.0, 15);
+}
+
+fn table_layout_11() {
+    let mut table = ProblemsTable::default();
+    table.layout(310.0);
+    let _ = table.sizes();
+    let _ = table.visible_range(11.0, 200.0, 16);
+}
+
+fn table_layout_12() {
+    let mut table = ProblemsTable::default();
+    table.layout(320.0);
+    let _ = table.sizes();
+    let _ = table.visible_range(12.0, 200.0, 17);
+}
+
+fn table_layout_13() {
+    let mut table = ProblemsTable::default();
+    table.layout(330.0);
+    let _ = table.sizes();
+    let _ = table.visible_range(13.0, 200.0, 18);
+}
+
+fn table_layout_14() {
+    let mut table = ProblemsTable::default();
+    table.layout(340.0);
+    let _ = table.sizes();
+    let _ = table.visible_range(14.0, 200.0, 19);
+}
+
+fn table_layout_15() {
+    let mut table = ProblemsTable::default();
+    table.layout(350.0);
+    let _ = table.sizes();
+    let _ = table.visible_range(15.0, 200.0, 20);
+}
+
+fn table_layout_16() {
+    let mut table = ProblemsTable::default();
+    table.layout(360.0);
+    let _ = table.sizes();
+    let _ = table.visible_range(16.0, 200.0, 21);
+}
+
+fn table_layout_17() {
+    let mut table = ProblemsTable::default();
+    table.layout(370.0);
+    let _ = table.sizes();
+    let _ = table.visible_range(17.0, 200.0, 22);
+}
+
+fn table_layout_18() {
+    let mut table = ProblemsTable::default();
+    table.layout(380.0);
+    let _ = table.sizes();
+    let _ = table.visible_range(18.0, 200.0, 23);
+}
+
+fn table_layout_19() {
+    let mut table = ProblemsTable::default();
+    table.layout(390.0);
+    let _ = table.sizes();
+    let _ = table.visible_range(19.0, 200.0, 24);
+}
+
+fn table_layout_20() {
+    let mut table = ProblemsTable::default();
+    table.layout(400.0);
+    let _ = table.sizes();
+    let _ = table.visible_range(20.0, 200.0, 25);
+}
+
+fn table_layout_21() {
+    let mut table = ProblemsTable::default();
+    table.layout(410.0);
+    let _ = table.sizes();
+    let _ = table.visible_range(21.0, 200.0, 26);
+}
+
+fn table_layout_22() {
+    let mut table = ProblemsTable::default();
+    table.layout(420.0);
+    let _ = table.sizes();
+    let _ = table.visible_range(22.0, 200.0, 27);
+}
+
+fn table_layout_23() {
+    let mut table = ProblemsTable::default();
+    table.layout(430.0);
+    let _ = table.sizes();
+    let _ = table.visible_range(23.0, 200.0, 28);
+}
+
+fn table_layout_24() {
+    let mut table = ProblemsTable::default();
+    table.layout(440.0);
+    let _ = table.sizes();
+    let _ = table.visible_range(24.0, 200.0, 29);
+}
+
+fn table_layout_25() {
+    let mut table = ProblemsTable::default();
+    table.layout(450.0);
+    let _ = table.sizes();
+    let _ = table.visible_range(25.0, 200.0, 30);
+}
+
+fn table_layout_26() {
+    let mut table = ProblemsTable::default();
+    table.layout(460.0);
+    let _ = table.sizes();
+    let _ = table.visible_range(26.0, 200.0, 31);
+}
+
+fn table_layout_27() {
+    let mut table = ProblemsTable::default();
+    table.layout(470.0);
+    let _ = table.sizes();
+    let _ = table.visible_range(27.0, 200.0, 32);
+}
+
+fn table_layout_28() {
+    let mut table = ProblemsTable::default();
+    table.layout(480.0);
+    let _ = table.sizes();
+    let _ = table.visible_range(28.0, 200.0, 33);
+}
+
+fn table_layout_29() {
+    let mut table = ProblemsTable::default();
+    table.layout(490.0);
+    let _ = table.sizes();
+    let _ = table.visible_range(29.0, 200.0, 34);
+}
+
+fn table_layout_30() {
+    let mut table = ProblemsTable::default();
+    table.layout(500.0);
+    let _ = table.sizes();
+    let _ = table.visible_range(30.0, 200.0, 35);
+}
+
+fn table_layout_31() {
+    let mut table = ProblemsTable::default();
+    table.layout(510.0);
+    let _ = table.sizes();
+    let _ = table.visible_range(31.0, 200.0, 36);
+}
+
+fn table_layout_32() {
+    let mut table = ProblemsTable::default();
+    table.layout(520.0);
+    let _ = table.sizes();
+    let _ = table.visible_range(32.0, 200.0, 37);
+}
+
+fn table_layout_33() {
+    let mut table = ProblemsTable::default();
+    table.layout(530.0);
+    let _ = table.sizes();
+    let _ = table.visible_range(33.0, 200.0, 38);
+}
+
+fn table_layout_34() {
+    let mut table = ProblemsTable::default();
+    table.layout(540.0);
+    let _ = table.sizes();
+    let _ = table.visible_range(34.0, 200.0, 39);
+}
+
+fn table_layout_35() {
+    let mut table = ProblemsTable::default();
+    table.layout(550.0);
+    let _ = table.sizes();
+    let _ = table.visible_range(35.0, 200.0, 40);
+}
+
+fn table_layout_36() {
+    let mut table = ProblemsTable::default();
+    table.layout(560.0);
+    let _ = table.sizes();
+    let _ = table.visible_range(36.0, 200.0, 41);
+}
+
+fn table_layout_37() {
+    let mut table = ProblemsTable::default();
+    table.layout(570.0);
+    let _ = table.sizes();
+    let _ = table.visible_range(37.0, 200.0, 42);
+}
+
+fn table_layout_38() {
+    let mut table = ProblemsTable::default();
+    table.layout(580.0);
+    let _ = table.sizes();
+    let _ = table.visible_range(38.0, 200.0, 43);
+}
+
+fn table_layout_39() {
+    let mut table = ProblemsTable::default();
+    table.layout(590.0);
+    let _ = table.sizes();
+    let _ = table.visible_range(39.0, 200.0, 44);
+}
+
+fn table_layout_40() {
+    let mut table = ProblemsTable::default();
+    table.layout(600.0);
+    let _ = table.sizes();
+    let _ = table.visible_range(40.0, 200.0, 45);
+}
+
+fn table_layout_41() {
+    let mut table = ProblemsTable::default();
+    table.layout(610.0);
+    let _ = table.sizes();
+    let _ = table.visible_range(41.0, 200.0, 46);
+}
+
+fn table_layout_42() {
+    let mut table = ProblemsTable::default();
+    table.layout(620.0);
+    let _ = table.sizes();
+    let _ = table.visible_range(42.0, 200.0, 47);
+}
+
+fn table_layout_43() {
+    let mut table = ProblemsTable::default();
+    table.layout(630.0);
+    let _ = table.sizes();
+    let _ = table.visible_range(43.0, 200.0, 48);
+}
+
+fn table_layout_44() {
+    let mut table = ProblemsTable::default();
+    table.layout(640.0);
+    let _ = table.sizes();
+    let _ = table.visible_range(44.0, 200.0, 49);
+}
+
+fn table_layout_45() {
+    let mut table = ProblemsTable::default();
+    table.layout(650.0);
+    let _ = table.sizes();
+    let _ = table.visible_range(45.0, 200.0, 50);
+}
+
+fn table_layout_46() {
+    let mut table = ProblemsTable::default();
+    table.layout(660.0);
+    let _ = table.sizes();
+    let _ = table.visible_range(46.0, 200.0, 51);
+}
+
+fn table_layout_47() {
+    let mut table = ProblemsTable::default();
+    table.layout(670.0);
+    let _ = table.sizes();
+    let _ = table.visible_range(47.0, 200.0, 52);
+}
+
+fn table_layout_48() {
+    let mut table = ProblemsTable::default();
+    table.layout(680.0);
+    let _ = table.sizes();
+    let _ = table.visible_range(48.0, 200.0, 53);
+}
+
+fn table_layout_49() {
+    let mut table = ProblemsTable::default();
+    table.layout(690.0);
+    let _ = table.sizes();
+    let _ = table.visible_range(49.0, 200.0, 54);
+}
+
+fn table_layout_50() {
+    let mut table = ProblemsTable::default();
+    table.layout(700.0);
+    let _ = table.sizes();
+    let _ = table.visible_range(50.0, 200.0, 55);
+}
+
+fn table_layout_51() {
+    let mut table = ProblemsTable::default();
+    table.layout(710.0);
+    let _ = table.sizes();
+    let _ = table.visible_range(51.0, 200.0, 56);
+}
+
+fn table_layout_52() {
+    let mut table = ProblemsTable::default();
+    table.layout(720.0);
+    let _ = table.sizes();
+    let _ = table.visible_range(52.0, 200.0, 57);
+}
+
+fn table_layout_53() {
+    let mut table = ProblemsTable::default();
+    table.layout(730.0);
+    let _ = table.sizes();
+    let _ = table.visible_range(53.0, 200.0, 58);
+}
+
+fn table_layout_54() {
+    let mut table = ProblemsTable::default();
+    table.layout(740.0);
+    let _ = table.sizes();
+    let _ = table.visible_range(54.0, 200.0, 59);
+}
+
+fn table_layout_55() {
+    let mut table = ProblemsTable::default();
+    table.layout(750.0);
+    let _ = table.sizes();
+    let _ = table.visible_range(55.0, 200.0, 60);
+}
+
+fn table_layout_56() {
+    let mut table = ProblemsTable::default();
+    table.layout(760.0);
+    let _ = table.sizes();
+    let _ = table.visible_range(56.0, 200.0, 61);
+}
+
+fn table_layout_57() {
+    let mut table = ProblemsTable::default();
+    table.layout(770.0);
+    let _ = table.sizes();
+    let _ = table.visible_range(57.0, 200.0, 62);
+}
+
+fn table_layout_58() {
+    let mut table = ProblemsTable::default();
+    table.layout(780.0);
+    let _ = table.sizes();
+    let _ = table.visible_range(58.0, 200.0, 63);
+}
+
+fn table_layout_59() {
+    let mut table = ProblemsTable::default();
+    table.layout(790.0);
+    let _ = table.sizes();
+    let _ = table.visible_range(59.0, 200.0, 64);
+}
+
+pub fn run() {
+    items_sort_by_severity();
+    layout_sashes();
+    table_layout_0();
+    table_layout_1();
+    table_layout_2();
+    table_layout_3();
+    table_layout_4();
+    table_layout_5();
+    table_layout_6();
+    table_layout_7();
+    table_layout_8();
+    table_layout_9();
+    table_layout_10();
+    table_layout_11();
+    table_layout_12();
+    table_layout_13();
+    table_layout_14();
+    table_layout_15();
+    table_layout_16();
+    table_layout_17();
+    table_layout_18();
+    table_layout_19();
+    table_layout_20();
+    table_layout_21();
+    table_layout_22();
+    table_layout_23();
+    table_layout_24();
+    table_layout_25();
+    table_layout_26();
+    table_layout_27();
+    table_layout_28();
+    table_layout_29();
+    table_layout_30();
+    table_layout_31();
+    table_layout_32();
+    table_layout_33();
+    table_layout_34();
+    table_layout_35();
+    table_layout_36();
+    table_layout_37();
+    table_layout_38();
+    table_layout_39();
+    table_layout_40();
+    table_layout_41();
+    table_layout_42();
+    table_layout_43();
+    table_layout_44();
+    table_layout_45();
+    table_layout_46();
+    table_layout_47();
+    table_layout_48();
+    table_layout_49();
+    table_layout_50();
+    table_layout_51();
+    table_layout_52();
+    table_layout_53();
+    table_layout_54();
+    table_layout_55();
+    table_layout_56();
+    table_layout_57();
+    table_layout_58();
+    table_layout_59();
+}

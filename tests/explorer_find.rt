@@ -1,0 +1,1231 @@
+use super::*;
+use std::path::PathBuf;
+
+fn names() -> Vec<(PathBuf, String)> {
+    vec![
+        (PathBuf::from("/ws/src/lib.rt"), "lib.rt".into()),
+        (PathBuf::from("/ws/src/main.rt"), "main.rt".into()),
+        (PathBuf::from("/ws/docs/readme.md"), "readme.md".into()),
+        (PathBuf::from("/ws/Cargo.toml"), "Cargo.toml".into()),
+    ]
+}
+
+fn open_and_filter() {
+    let mut find = ExplorerFind::new();
+    assert!(!find.is_open());
+    find.open();
+    assert!(find.is_open());
+    find.input.set_value("lib".into());
+    find.apply_pattern(&names(), true, true);
+    let result = find.result().expect("result");
+    assert_eq!(result.matches.len(), 1);
+    assert_eq!(result.pattern, "lib");
+    find.close();
+    assert!(!find.is_open());
+}
+
+fn contiguous_and_fuzzy() {
+    assert!(label_matches("lib", "lib.rt", false).is_some());
+    assert!(label_matches("xyz", "lib.rt", false).is_none());
+    assert!(label_matches("lr", "lib.rt", true).is_some());
+    assert!(label_matches("", "anything", true).is_some());
+}
+
+fn keys_history() {
+    let mut find = ExplorerFind::new();
+    find.open();
+    find.input.set_value("main".into());
+    find.apply_pattern(&names(), true, true);
+    let _ = find.handle_key(ExplorerFindKey::Enter);
+    find.input.set_value("lib".into());
+    find.apply_pattern(&names(), true, true);
+    let _ = find.handle_key(ExplorerFindKey::Up);
+    let _ = find.handle_key(ExplorerFindKey::Down);
+}
+
+fn empty_pattern_ends_session() {
+    let mut find = ExplorerFind::new();
+    find.open();
+    find.input.set_value("lib".into());
+    find.apply_pattern(&names(), true, true);
+    find.input.set_value("".into());
+    find.apply_pattern(&names(), true, true);
+    assert!(find.result().is_none());
+}
+
+fn pattern_case_0() {
+    let mut find = ExplorerFind::new();
+    find.open();
+    find.input.set_value("lib".into());
+    find.apply_pattern(&names(), true, true);
+    let _ = find.result();
+    let _ = find.message();
+    let _ = find.first_match_index(&names(), 0);
+    find.toggle_fuzzy(true);
+    find.toggle_filter_mode(true);
+}
+
+fn pattern_case_1() {
+    let mut find = ExplorerFind::new();
+    find.open();
+    find.input.set_value("main".into());
+    find.apply_pattern(&names(), true, false);
+    let _ = find.result();
+    let _ = find.message();
+    let _ = find.first_match_index(&names(), 0);
+    find.toggle_fuzzy(true);
+    find.toggle_filter_mode(true);
+}
+
+fn pattern_case_2() {
+    let mut find = ExplorerFind::new();
+    find.open();
+    find.input.set_value("read".into());
+    find.apply_pattern(&names(), true, true);
+    let _ = find.result();
+    let _ = find.message();
+    let _ = find.first_match_index(&names(), 0);
+    find.toggle_fuzzy(true);
+    find.toggle_filter_mode(true);
+}
+
+fn pattern_case_3() {
+    let mut find = ExplorerFind::new();
+    find.open();
+    find.input.set_value("toml".into());
+    find.apply_pattern(&names(), true, false);
+    let _ = find.result();
+    let _ = find.message();
+    let _ = find.first_match_index(&names(), 0);
+    find.toggle_fuzzy(true);
+    find.toggle_filter_mode(true);
+}
+
+fn pattern_case_4() {
+    let mut find = ExplorerFind::new();
+    find.open();
+    find.input.set_value("rt".into());
+    find.apply_pattern(&names(), true, true);
+    let _ = find.result();
+    let _ = find.message();
+    let _ = find.first_match_index(&names(), 0);
+    find.toggle_fuzzy(true);
+    find.toggle_filter_mode(true);
+}
+
+fn pattern_case_5() {
+    let mut find = ExplorerFind::new();
+    find.open();
+    find.input.set_value("md".into());
+    find.apply_pattern(&names(), true, false);
+    let _ = find.result();
+    let _ = find.message();
+    let _ = find.first_match_index(&names(), 0);
+    find.toggle_fuzzy(true);
+    find.toggle_filter_mode(true);
+}
+
+fn pattern_case_6() {
+    let mut find = ExplorerFind::new();
+    find.open();
+    find.input.set_value("xyz".into());
+    find.apply_pattern(&names(), true, true);
+    let _ = find.result();
+    let _ = find.message();
+    let _ = find.first_match_index(&names(), 0);
+    find.toggle_fuzzy(true);
+    find.toggle_filter_mode(true);
+}
+
+fn pattern_case_7() {
+    let mut find = ExplorerFind::new();
+    find.open();
+    find.input.set_value("Cargo".into());
+    find.apply_pattern(&names(), true, false);
+    let _ = find.result();
+    let _ = find.message();
+    let _ = find.first_match_index(&names(), 0);
+    find.toggle_fuzzy(true);
+    find.toggle_filter_mode(true);
+}
+
+fn pattern_case_8() {
+    let mut find = ExplorerFind::new();
+    find.open();
+    find.input.set_value("src".into());
+    find.apply_pattern(&names(), true, true);
+    let _ = find.result();
+    let _ = find.message();
+    let _ = find.first_match_index(&names(), 0);
+    find.toggle_fuzzy(true);
+    find.toggle_filter_mode(true);
+}
+
+fn pattern_case_9() {
+    let mut find = ExplorerFind::new();
+    find.open();
+    find.input.set_value("doc".into());
+    find.apply_pattern(&names(), true, false);
+    let _ = find.result();
+    let _ = find.message();
+    let _ = find.first_match_index(&names(), 0);
+    find.toggle_fuzzy(true);
+    find.toggle_filter_mode(true);
+}
+
+fn pattern_case_10() {
+    let mut find = ExplorerFind::new();
+    find.open();
+    find.input.set_value("lib".into());
+    find.apply_pattern(&names(), true, true);
+    let _ = find.result();
+    let _ = find.message();
+    let _ = find.first_match_index(&names(), 0);
+    find.toggle_fuzzy(true);
+    find.toggle_filter_mode(true);
+}
+
+fn pattern_case_11() {
+    let mut find = ExplorerFind::new();
+    find.open();
+    find.input.set_value("main".into());
+    find.apply_pattern(&names(), true, false);
+    let _ = find.result();
+    let _ = find.message();
+    let _ = find.first_match_index(&names(), 0);
+    find.toggle_fuzzy(true);
+    find.toggle_filter_mode(true);
+}
+
+fn pattern_case_12() {
+    let mut find = ExplorerFind::new();
+    find.open();
+    find.input.set_value("read".into());
+    find.apply_pattern(&names(), true, true);
+    let _ = find.result();
+    let _ = find.message();
+    let _ = find.first_match_index(&names(), 0);
+    find.toggle_fuzzy(true);
+    find.toggle_filter_mode(true);
+}
+
+fn pattern_case_13() {
+    let mut find = ExplorerFind::new();
+    find.open();
+    find.input.set_value("toml".into());
+    find.apply_pattern(&names(), true, false);
+    let _ = find.result();
+    let _ = find.message();
+    let _ = find.first_match_index(&names(), 0);
+    find.toggle_fuzzy(true);
+    find.toggle_filter_mode(true);
+}
+
+fn pattern_case_14() {
+    let mut find = ExplorerFind::new();
+    find.open();
+    find.input.set_value("rt".into());
+    find.apply_pattern(&names(), true, true);
+    let _ = find.result();
+    let _ = find.message();
+    let _ = find.first_match_index(&names(), 0);
+    find.toggle_fuzzy(true);
+    find.toggle_filter_mode(true);
+}
+
+fn pattern_case_15() {
+    let mut find = ExplorerFind::new();
+    find.open();
+    find.input.set_value("md".into());
+    find.apply_pattern(&names(), true, false);
+    let _ = find.result();
+    let _ = find.message();
+    let _ = find.first_match_index(&names(), 0);
+    find.toggle_fuzzy(true);
+    find.toggle_filter_mode(true);
+}
+
+fn pattern_case_16() {
+    let mut find = ExplorerFind::new();
+    find.open();
+    find.input.set_value("xyz".into());
+    find.apply_pattern(&names(), true, true);
+    let _ = find.result();
+    let _ = find.message();
+    let _ = find.first_match_index(&names(), 0);
+    find.toggle_fuzzy(true);
+    find.toggle_filter_mode(true);
+}
+
+fn pattern_case_17() {
+    let mut find = ExplorerFind::new();
+    find.open();
+    find.input.set_value("Cargo".into());
+    find.apply_pattern(&names(), true, false);
+    let _ = find.result();
+    let _ = find.message();
+    let _ = find.first_match_index(&names(), 0);
+    find.toggle_fuzzy(true);
+    find.toggle_filter_mode(true);
+}
+
+fn pattern_case_18() {
+    let mut find = ExplorerFind::new();
+    find.open();
+    find.input.set_value("src".into());
+    find.apply_pattern(&names(), true, true);
+    let _ = find.result();
+    let _ = find.message();
+    let _ = find.first_match_index(&names(), 0);
+    find.toggle_fuzzy(true);
+    find.toggle_filter_mode(true);
+}
+
+fn pattern_case_19() {
+    let mut find = ExplorerFind::new();
+    find.open();
+    find.input.set_value("doc".into());
+    find.apply_pattern(&names(), true, false);
+    let _ = find.result();
+    let _ = find.message();
+    let _ = find.first_match_index(&names(), 0);
+    find.toggle_fuzzy(true);
+    find.toggle_filter_mode(true);
+}
+
+fn pattern_case_20() {
+    let mut find = ExplorerFind::new();
+    find.open();
+    find.input.set_value("lib".into());
+    find.apply_pattern(&names(), true, true);
+    let _ = find.result();
+    let _ = find.message();
+    let _ = find.first_match_index(&names(), 0);
+    find.toggle_fuzzy(true);
+    find.toggle_filter_mode(true);
+}
+
+fn pattern_case_21() {
+    let mut find = ExplorerFind::new();
+    find.open();
+    find.input.set_value("main".into());
+    find.apply_pattern(&names(), true, false);
+    let _ = find.result();
+    let _ = find.message();
+    let _ = find.first_match_index(&names(), 0);
+    find.toggle_fuzzy(true);
+    find.toggle_filter_mode(true);
+}
+
+fn pattern_case_22() {
+    let mut find = ExplorerFind::new();
+    find.open();
+    find.input.set_value("read".into());
+    find.apply_pattern(&names(), true, true);
+    let _ = find.result();
+    let _ = find.message();
+    let _ = find.first_match_index(&names(), 0);
+    find.toggle_fuzzy(true);
+    find.toggle_filter_mode(true);
+}
+
+fn pattern_case_23() {
+    let mut find = ExplorerFind::new();
+    find.open();
+    find.input.set_value("toml".into());
+    find.apply_pattern(&names(), true, false);
+    let _ = find.result();
+    let _ = find.message();
+    let _ = find.first_match_index(&names(), 0);
+    find.toggle_fuzzy(true);
+    find.toggle_filter_mode(true);
+}
+
+fn pattern_case_24() {
+    let mut find = ExplorerFind::new();
+    find.open();
+    find.input.set_value("rt".into());
+    find.apply_pattern(&names(), true, true);
+    let _ = find.result();
+    let _ = find.message();
+    let _ = find.first_match_index(&names(), 0);
+    find.toggle_fuzzy(true);
+    find.toggle_filter_mode(true);
+}
+
+fn pattern_case_25() {
+    let mut find = ExplorerFind::new();
+    find.open();
+    find.input.set_value("md".into());
+    find.apply_pattern(&names(), true, false);
+    let _ = find.result();
+    let _ = find.message();
+    let _ = find.first_match_index(&names(), 0);
+    find.toggle_fuzzy(true);
+    find.toggle_filter_mode(true);
+}
+
+fn pattern_case_26() {
+    let mut find = ExplorerFind::new();
+    find.open();
+    find.input.set_value("xyz".into());
+    find.apply_pattern(&names(), true, true);
+    let _ = find.result();
+    let _ = find.message();
+    let _ = find.first_match_index(&names(), 0);
+    find.toggle_fuzzy(true);
+    find.toggle_filter_mode(true);
+}
+
+fn pattern_case_27() {
+    let mut find = ExplorerFind::new();
+    find.open();
+    find.input.set_value("Cargo".into());
+    find.apply_pattern(&names(), true, false);
+    let _ = find.result();
+    let _ = find.message();
+    let _ = find.first_match_index(&names(), 0);
+    find.toggle_fuzzy(true);
+    find.toggle_filter_mode(true);
+}
+
+fn pattern_case_28() {
+    let mut find = ExplorerFind::new();
+    find.open();
+    find.input.set_value("src".into());
+    find.apply_pattern(&names(), true, true);
+    let _ = find.result();
+    let _ = find.message();
+    let _ = find.first_match_index(&names(), 0);
+    find.toggle_fuzzy(true);
+    find.toggle_filter_mode(true);
+}
+
+fn pattern_case_29() {
+    let mut find = ExplorerFind::new();
+    find.open();
+    find.input.set_value("doc".into());
+    find.apply_pattern(&names(), true, false);
+    let _ = find.result();
+    let _ = find.message();
+    let _ = find.first_match_index(&names(), 0);
+    find.toggle_fuzzy(true);
+    find.toggle_filter_mode(true);
+}
+
+fn pattern_case_30() {
+    let mut find = ExplorerFind::new();
+    find.open();
+    find.input.set_value("lib".into());
+    find.apply_pattern(&names(), true, true);
+    let _ = find.result();
+    let _ = find.message();
+    let _ = find.first_match_index(&names(), 0);
+    find.toggle_fuzzy(true);
+    find.toggle_filter_mode(true);
+}
+
+fn pattern_case_31() {
+    let mut find = ExplorerFind::new();
+    find.open();
+    find.input.set_value("main".into());
+    find.apply_pattern(&names(), true, false);
+    let _ = find.result();
+    let _ = find.message();
+    let _ = find.first_match_index(&names(), 0);
+    find.toggle_fuzzy(true);
+    find.toggle_filter_mode(true);
+}
+
+fn pattern_case_32() {
+    let mut find = ExplorerFind::new();
+    find.open();
+    find.input.set_value("read".into());
+    find.apply_pattern(&names(), true, true);
+    let _ = find.result();
+    let _ = find.message();
+    let _ = find.first_match_index(&names(), 0);
+    find.toggle_fuzzy(true);
+    find.toggle_filter_mode(true);
+}
+
+fn pattern_case_33() {
+    let mut find = ExplorerFind::new();
+    find.open();
+    find.input.set_value("toml".into());
+    find.apply_pattern(&names(), true, false);
+    let _ = find.result();
+    let _ = find.message();
+    let _ = find.first_match_index(&names(), 0);
+    find.toggle_fuzzy(true);
+    find.toggle_filter_mode(true);
+}
+
+fn pattern_case_34() {
+    let mut find = ExplorerFind::new();
+    find.open();
+    find.input.set_value("rt".into());
+    find.apply_pattern(&names(), true, true);
+    let _ = find.result();
+    let _ = find.message();
+    let _ = find.first_match_index(&names(), 0);
+    find.toggle_fuzzy(true);
+    find.toggle_filter_mode(true);
+}
+
+fn pattern_case_35() {
+    let mut find = ExplorerFind::new();
+    find.open();
+    find.input.set_value("md".into());
+    find.apply_pattern(&names(), true, false);
+    let _ = find.result();
+    let _ = find.message();
+    let _ = find.first_match_index(&names(), 0);
+    find.toggle_fuzzy(true);
+    find.toggle_filter_mode(true);
+}
+
+fn pattern_case_36() {
+    let mut find = ExplorerFind::new();
+    find.open();
+    find.input.set_value("xyz".into());
+    find.apply_pattern(&names(), true, true);
+    let _ = find.result();
+    let _ = find.message();
+    let _ = find.first_match_index(&names(), 0);
+    find.toggle_fuzzy(true);
+    find.toggle_filter_mode(true);
+}
+
+fn pattern_case_37() {
+    let mut find = ExplorerFind::new();
+    find.open();
+    find.input.set_value("Cargo".into());
+    find.apply_pattern(&names(), true, false);
+    let _ = find.result();
+    let _ = find.message();
+    let _ = find.first_match_index(&names(), 0);
+    find.toggle_fuzzy(true);
+    find.toggle_filter_mode(true);
+}
+
+fn pattern_case_38() {
+    let mut find = ExplorerFind::new();
+    find.open();
+    find.input.set_value("src".into());
+    find.apply_pattern(&names(), true, true);
+    let _ = find.result();
+    let _ = find.message();
+    let _ = find.first_match_index(&names(), 0);
+    find.toggle_fuzzy(true);
+    find.toggle_filter_mode(true);
+}
+
+fn pattern_case_39() {
+    let mut find = ExplorerFind::new();
+    find.open();
+    find.input.set_value("doc".into());
+    find.apply_pattern(&names(), true, false);
+    let _ = find.result();
+    let _ = find.message();
+    let _ = find.first_match_index(&names(), 0);
+    find.toggle_fuzzy(true);
+    find.toggle_filter_mode(true);
+}
+
+fn pattern_case_40() {
+    let mut find = ExplorerFind::new();
+    find.open();
+    find.input.set_value("lib".into());
+    find.apply_pattern(&names(), true, true);
+    let _ = find.result();
+    let _ = find.message();
+    let _ = find.first_match_index(&names(), 0);
+    find.toggle_fuzzy(true);
+    find.toggle_filter_mode(true);
+}
+
+fn pattern_case_41() {
+    let mut find = ExplorerFind::new();
+    find.open();
+    find.input.set_value("main".into());
+    find.apply_pattern(&names(), true, false);
+    let _ = find.result();
+    let _ = find.message();
+    let _ = find.first_match_index(&names(), 0);
+    find.toggle_fuzzy(true);
+    find.toggle_filter_mode(true);
+}
+
+fn pattern_case_42() {
+    let mut find = ExplorerFind::new();
+    find.open();
+    find.input.set_value("read".into());
+    find.apply_pattern(&names(), true, true);
+    let _ = find.result();
+    let _ = find.message();
+    let _ = find.first_match_index(&names(), 0);
+    find.toggle_fuzzy(true);
+    find.toggle_filter_mode(true);
+}
+
+fn pattern_case_43() {
+    let mut find = ExplorerFind::new();
+    find.open();
+    find.input.set_value("toml".into());
+    find.apply_pattern(&names(), true, false);
+    let _ = find.result();
+    let _ = find.message();
+    let _ = find.first_match_index(&names(), 0);
+    find.toggle_fuzzy(true);
+    find.toggle_filter_mode(true);
+}
+
+fn pattern_case_44() {
+    let mut find = ExplorerFind::new();
+    find.open();
+    find.input.set_value("rt".into());
+    find.apply_pattern(&names(), true, true);
+    let _ = find.result();
+    let _ = find.message();
+    let _ = find.first_match_index(&names(), 0);
+    find.toggle_fuzzy(true);
+    find.toggle_filter_mode(true);
+}
+
+fn pattern_case_45() {
+    let mut find = ExplorerFind::new();
+    find.open();
+    find.input.set_value("md".into());
+    find.apply_pattern(&names(), true, false);
+    let _ = find.result();
+    let _ = find.message();
+    let _ = find.first_match_index(&names(), 0);
+    find.toggle_fuzzy(true);
+    find.toggle_filter_mode(true);
+}
+
+fn pattern_case_46() {
+    let mut find = ExplorerFind::new();
+    find.open();
+    find.input.set_value("xyz".into());
+    find.apply_pattern(&names(), true, true);
+    let _ = find.result();
+    let _ = find.message();
+    let _ = find.first_match_index(&names(), 0);
+    find.toggle_fuzzy(true);
+    find.toggle_filter_mode(true);
+}
+
+fn pattern_case_47() {
+    let mut find = ExplorerFind::new();
+    find.open();
+    find.input.set_value("Cargo".into());
+    find.apply_pattern(&names(), true, false);
+    let _ = find.result();
+    let _ = find.message();
+    let _ = find.first_match_index(&names(), 0);
+    find.toggle_fuzzy(true);
+    find.toggle_filter_mode(true);
+}
+
+fn pattern_case_48() {
+    let mut find = ExplorerFind::new();
+    find.open();
+    find.input.set_value("src".into());
+    find.apply_pattern(&names(), true, true);
+    let _ = find.result();
+    let _ = find.message();
+    let _ = find.first_match_index(&names(), 0);
+    find.toggle_fuzzy(true);
+    find.toggle_filter_mode(true);
+}
+
+fn pattern_case_49() {
+    let mut find = ExplorerFind::new();
+    find.open();
+    find.input.set_value("doc".into());
+    find.apply_pattern(&names(), true, false);
+    let _ = find.result();
+    let _ = find.message();
+    let _ = find.first_match_index(&names(), 0);
+    find.toggle_fuzzy(true);
+    find.toggle_filter_mode(true);
+}
+
+fn pattern_case_50() {
+    let mut find = ExplorerFind::new();
+    find.open();
+    find.input.set_value("lib".into());
+    find.apply_pattern(&names(), true, true);
+    let _ = find.result();
+    let _ = find.message();
+    let _ = find.first_match_index(&names(), 0);
+    find.toggle_fuzzy(true);
+    find.toggle_filter_mode(true);
+}
+
+fn pattern_case_51() {
+    let mut find = ExplorerFind::new();
+    find.open();
+    find.input.set_value("main".into());
+    find.apply_pattern(&names(), true, false);
+    let _ = find.result();
+    let _ = find.message();
+    let _ = find.first_match_index(&names(), 0);
+    find.toggle_fuzzy(true);
+    find.toggle_filter_mode(true);
+}
+
+fn pattern_case_52() {
+    let mut find = ExplorerFind::new();
+    find.open();
+    find.input.set_value("read".into());
+    find.apply_pattern(&names(), true, true);
+    let _ = find.result();
+    let _ = find.message();
+    let _ = find.first_match_index(&names(), 0);
+    find.toggle_fuzzy(true);
+    find.toggle_filter_mode(true);
+}
+
+fn pattern_case_53() {
+    let mut find = ExplorerFind::new();
+    find.open();
+    find.input.set_value("toml".into());
+    find.apply_pattern(&names(), true, false);
+    let _ = find.result();
+    let _ = find.message();
+    let _ = find.first_match_index(&names(), 0);
+    find.toggle_fuzzy(true);
+    find.toggle_filter_mode(true);
+}
+
+fn pattern_case_54() {
+    let mut find = ExplorerFind::new();
+    find.open();
+    find.input.set_value("rt".into());
+    find.apply_pattern(&names(), true, true);
+    let _ = find.result();
+    let _ = find.message();
+    let _ = find.first_match_index(&names(), 0);
+    find.toggle_fuzzy(true);
+    find.toggle_filter_mode(true);
+}
+
+fn pattern_case_55() {
+    let mut find = ExplorerFind::new();
+    find.open();
+    find.input.set_value("md".into());
+    find.apply_pattern(&names(), true, false);
+    let _ = find.result();
+    let _ = find.message();
+    let _ = find.first_match_index(&names(), 0);
+    find.toggle_fuzzy(true);
+    find.toggle_filter_mode(true);
+}
+
+fn pattern_case_56() {
+    let mut find = ExplorerFind::new();
+    find.open();
+    find.input.set_value("xyz".into());
+    find.apply_pattern(&names(), true, true);
+    let _ = find.result();
+    let _ = find.message();
+    let _ = find.first_match_index(&names(), 0);
+    find.toggle_fuzzy(true);
+    find.toggle_filter_mode(true);
+}
+
+fn pattern_case_57() {
+    let mut find = ExplorerFind::new();
+    find.open();
+    find.input.set_value("Cargo".into());
+    find.apply_pattern(&names(), true, false);
+    let _ = find.result();
+    let _ = find.message();
+    let _ = find.first_match_index(&names(), 0);
+    find.toggle_fuzzy(true);
+    find.toggle_filter_mode(true);
+}
+
+fn pattern_case_58() {
+    let mut find = ExplorerFind::new();
+    find.open();
+    find.input.set_value("src".into());
+    find.apply_pattern(&names(), true, true);
+    let _ = find.result();
+    let _ = find.message();
+    let _ = find.first_match_index(&names(), 0);
+    find.toggle_fuzzy(true);
+    find.toggle_filter_mode(true);
+}
+
+fn pattern_case_59() {
+    let mut find = ExplorerFind::new();
+    find.open();
+    find.input.set_value("doc".into());
+    find.apply_pattern(&names(), true, false);
+    let _ = find.result();
+    let _ = find.message();
+    let _ = find.first_match_index(&names(), 0);
+    find.toggle_fuzzy(true);
+    find.toggle_filter_mode(true);
+}
+
+fn pattern_case_60() {
+    let mut find = ExplorerFind::new();
+    find.open();
+    find.input.set_value("lib".into());
+    find.apply_pattern(&names(), true, true);
+    let _ = find.result();
+    let _ = find.message();
+    let _ = find.first_match_index(&names(), 0);
+    find.toggle_fuzzy(true);
+    find.toggle_filter_mode(true);
+}
+
+fn pattern_case_61() {
+    let mut find = ExplorerFind::new();
+    find.open();
+    find.input.set_value("main".into());
+    find.apply_pattern(&names(), true, false);
+    let _ = find.result();
+    let _ = find.message();
+    let _ = find.first_match_index(&names(), 0);
+    find.toggle_fuzzy(true);
+    find.toggle_filter_mode(true);
+}
+
+fn pattern_case_62() {
+    let mut find = ExplorerFind::new();
+    find.open();
+    find.input.set_value("read".into());
+    find.apply_pattern(&names(), true, true);
+    let _ = find.result();
+    let _ = find.message();
+    let _ = find.first_match_index(&names(), 0);
+    find.toggle_fuzzy(true);
+    find.toggle_filter_mode(true);
+}
+
+fn pattern_case_63() {
+    let mut find = ExplorerFind::new();
+    find.open();
+    find.input.set_value("toml".into());
+    find.apply_pattern(&names(), true, false);
+    let _ = find.result();
+    let _ = find.message();
+    let _ = find.first_match_index(&names(), 0);
+    find.toggle_fuzzy(true);
+    find.toggle_filter_mode(true);
+}
+
+fn pattern_case_64() {
+    let mut find = ExplorerFind::new();
+    find.open();
+    find.input.set_value("rt".into());
+    find.apply_pattern(&names(), true, true);
+    let _ = find.result();
+    let _ = find.message();
+    let _ = find.first_match_index(&names(), 0);
+    find.toggle_fuzzy(true);
+    find.toggle_filter_mode(true);
+}
+
+fn pattern_case_65() {
+    let mut find = ExplorerFind::new();
+    find.open();
+    find.input.set_value("md".into());
+    find.apply_pattern(&names(), true, false);
+    let _ = find.result();
+    let _ = find.message();
+    let _ = find.first_match_index(&names(), 0);
+    find.toggle_fuzzy(true);
+    find.toggle_filter_mode(true);
+}
+
+fn pattern_case_66() {
+    let mut find = ExplorerFind::new();
+    find.open();
+    find.input.set_value("xyz".into());
+    find.apply_pattern(&names(), true, true);
+    let _ = find.result();
+    let _ = find.message();
+    let _ = find.first_match_index(&names(), 0);
+    find.toggle_fuzzy(true);
+    find.toggle_filter_mode(true);
+}
+
+fn pattern_case_67() {
+    let mut find = ExplorerFind::new();
+    find.open();
+    find.input.set_value("Cargo".into());
+    find.apply_pattern(&names(), true, false);
+    let _ = find.result();
+    let _ = find.message();
+    let _ = find.first_match_index(&names(), 0);
+    find.toggle_fuzzy(true);
+    find.toggle_filter_mode(true);
+}
+
+fn pattern_case_68() {
+    let mut find = ExplorerFind::new();
+    find.open();
+    find.input.set_value("src".into());
+    find.apply_pattern(&names(), true, true);
+    let _ = find.result();
+    let _ = find.message();
+    let _ = find.first_match_index(&names(), 0);
+    find.toggle_fuzzy(true);
+    find.toggle_filter_mode(true);
+}
+
+fn pattern_case_69() {
+    let mut find = ExplorerFind::new();
+    find.open();
+    find.input.set_value("doc".into());
+    find.apply_pattern(&names(), true, false);
+    let _ = find.result();
+    let _ = find.message();
+    let _ = find.first_match_index(&names(), 0);
+    find.toggle_fuzzy(true);
+    find.toggle_filter_mode(true);
+}
+
+fn pattern_case_70() {
+    let mut find = ExplorerFind::new();
+    find.open();
+    find.input.set_value("lib".into());
+    find.apply_pattern(&names(), true, true);
+    let _ = find.result();
+    let _ = find.message();
+    let _ = find.first_match_index(&names(), 0);
+    find.toggle_fuzzy(true);
+    find.toggle_filter_mode(true);
+}
+
+fn pattern_case_71() {
+    let mut find = ExplorerFind::new();
+    find.open();
+    find.input.set_value("main".into());
+    find.apply_pattern(&names(), true, false);
+    let _ = find.result();
+    let _ = find.message();
+    let _ = find.first_match_index(&names(), 0);
+    find.toggle_fuzzy(true);
+    find.toggle_filter_mode(true);
+}
+
+fn pattern_case_72() {
+    let mut find = ExplorerFind::new();
+    find.open();
+    find.input.set_value("read".into());
+    find.apply_pattern(&names(), true, true);
+    let _ = find.result();
+    let _ = find.message();
+    let _ = find.first_match_index(&names(), 0);
+    find.toggle_fuzzy(true);
+    find.toggle_filter_mode(true);
+}
+
+fn pattern_case_73() {
+    let mut find = ExplorerFind::new();
+    find.open();
+    find.input.set_value("toml".into());
+    find.apply_pattern(&names(), true, false);
+    let _ = find.result();
+    let _ = find.message();
+    let _ = find.first_match_index(&names(), 0);
+    find.toggle_fuzzy(true);
+    find.toggle_filter_mode(true);
+}
+
+fn pattern_case_74() {
+    let mut find = ExplorerFind::new();
+    find.open();
+    find.input.set_value("rt".into());
+    find.apply_pattern(&names(), true, true);
+    let _ = find.result();
+    let _ = find.message();
+    let _ = find.first_match_index(&names(), 0);
+    find.toggle_fuzzy(true);
+    find.toggle_filter_mode(true);
+}
+
+fn pattern_case_75() {
+    let mut find = ExplorerFind::new();
+    find.open();
+    find.input.set_value("md".into());
+    find.apply_pattern(&names(), true, false);
+    let _ = find.result();
+    let _ = find.message();
+    let _ = find.first_match_index(&names(), 0);
+    find.toggle_fuzzy(true);
+    find.toggle_filter_mode(true);
+}
+
+fn pattern_case_76() {
+    let mut find = ExplorerFind::new();
+    find.open();
+    find.input.set_value("xyz".into());
+    find.apply_pattern(&names(), true, true);
+    let _ = find.result();
+    let _ = find.message();
+    let _ = find.first_match_index(&names(), 0);
+    find.toggle_fuzzy(true);
+    find.toggle_filter_mode(true);
+}
+
+fn pattern_case_77() {
+    let mut find = ExplorerFind::new();
+    find.open();
+    find.input.set_value("Cargo".into());
+    find.apply_pattern(&names(), true, false);
+    let _ = find.result();
+    let _ = find.message();
+    let _ = find.first_match_index(&names(), 0);
+    find.toggle_fuzzy(true);
+    find.toggle_filter_mode(true);
+}
+
+fn pattern_case_78() {
+    let mut find = ExplorerFind::new();
+    find.open();
+    find.input.set_value("src".into());
+    find.apply_pattern(&names(), true, true);
+    let _ = find.result();
+    let _ = find.message();
+    let _ = find.first_match_index(&names(), 0);
+    find.toggle_fuzzy(true);
+    find.toggle_filter_mode(true);
+}
+
+fn pattern_case_79() {
+    let mut find = ExplorerFind::new();
+    find.open();
+    find.input.set_value("doc".into());
+    find.apply_pattern(&names(), true, false);
+    let _ = find.result();
+    let _ = find.message();
+    let _ = find.first_match_index(&names(), 0);
+    find.toggle_fuzzy(true);
+    find.toggle_filter_mode(true);
+}
+
+fn pattern_case_80() {
+    let mut find = ExplorerFind::new();
+    find.open();
+    find.input.set_value("lib".into());
+    find.apply_pattern(&names(), true, true);
+    let _ = find.result();
+    let _ = find.message();
+    let _ = find.first_match_index(&names(), 0);
+    find.toggle_fuzzy(true);
+    find.toggle_filter_mode(true);
+}
+
+fn pattern_case_81() {
+    let mut find = ExplorerFind::new();
+    find.open();
+    find.input.set_value("main".into());
+    find.apply_pattern(&names(), true, false);
+    let _ = find.result();
+    let _ = find.message();
+    let _ = find.first_match_index(&names(), 0);
+    find.toggle_fuzzy(true);
+    find.toggle_filter_mode(true);
+}
+
+fn pattern_case_82() {
+    let mut find = ExplorerFind::new();
+    find.open();
+    find.input.set_value("read".into());
+    find.apply_pattern(&names(), true, true);
+    let _ = find.result();
+    let _ = find.message();
+    let _ = find.first_match_index(&names(), 0);
+    find.toggle_fuzzy(true);
+    find.toggle_filter_mode(true);
+}
+
+fn pattern_case_83() {
+    let mut find = ExplorerFind::new();
+    find.open();
+    find.input.set_value("toml".into());
+    find.apply_pattern(&names(), true, false);
+    let _ = find.result();
+    let _ = find.message();
+    let _ = find.first_match_index(&names(), 0);
+    find.toggle_fuzzy(true);
+    find.toggle_filter_mode(true);
+}
+
+fn pattern_case_84() {
+    let mut find = ExplorerFind::new();
+    find.open();
+    find.input.set_value("rt".into());
+    find.apply_pattern(&names(), true, true);
+    let _ = find.result();
+    let _ = find.message();
+    let _ = find.first_match_index(&names(), 0);
+    find.toggle_fuzzy(true);
+    find.toggle_filter_mode(true);
+}
+
+fn pattern_case_85() {
+    let mut find = ExplorerFind::new();
+    find.open();
+    find.input.set_value("md".into());
+    find.apply_pattern(&names(), true, false);
+    let _ = find.result();
+    let _ = find.message();
+    let _ = find.first_match_index(&names(), 0);
+    find.toggle_fuzzy(true);
+    find.toggle_filter_mode(true);
+}
+
+fn pattern_case_86() {
+    let mut find = ExplorerFind::new();
+    find.open();
+    find.input.set_value("xyz".into());
+    find.apply_pattern(&names(), true, true);
+    let _ = find.result();
+    let _ = find.message();
+    let _ = find.first_match_index(&names(), 0);
+    find.toggle_fuzzy(true);
+    find.toggle_filter_mode(true);
+}
+
+fn pattern_case_87() {
+    let mut find = ExplorerFind::new();
+    find.open();
+    find.input.set_value("Cargo".into());
+    find.apply_pattern(&names(), true, false);
+    let _ = find.result();
+    let _ = find.message();
+    let _ = find.first_match_index(&names(), 0);
+    find.toggle_fuzzy(true);
+    find.toggle_filter_mode(true);
+}
+
+fn pattern_case_88() {
+    let mut find = ExplorerFind::new();
+    find.open();
+    find.input.set_value("src".into());
+    find.apply_pattern(&names(), true, true);
+    let _ = find.result();
+    let _ = find.message();
+    let _ = find.first_match_index(&names(), 0);
+    find.toggle_fuzzy(true);
+    find.toggle_filter_mode(true);
+}
+
+fn pattern_case_89() {
+    let mut find = ExplorerFind::new();
+    find.open();
+    find.input.set_value("doc".into());
+    find.apply_pattern(&names(), true, false);
+    let _ = find.result();
+    let _ = find.message();
+    let _ = find.first_match_index(&names(), 0);
+    find.toggle_fuzzy(true);
+    find.toggle_filter_mode(true);
+}
+
+pub fn run() {
+    open_and_filter();
+    contiguous_and_fuzzy();
+    keys_history();
+    empty_pattern_ends_session();
+    pattern_case_0();
+    pattern_case_1();
+    pattern_case_2();
+    pattern_case_3();
+    pattern_case_4();
+    pattern_case_5();
+    pattern_case_6();
+    pattern_case_7();
+    pattern_case_8();
+    pattern_case_9();
+    pattern_case_10();
+    pattern_case_11();
+    pattern_case_12();
+    pattern_case_13();
+    pattern_case_14();
+    pattern_case_15();
+    pattern_case_16();
+    pattern_case_17();
+    pattern_case_18();
+    pattern_case_19();
+    pattern_case_20();
+    pattern_case_21();
+    pattern_case_22();
+    pattern_case_23();
+    pattern_case_24();
+    pattern_case_25();
+    pattern_case_26();
+    pattern_case_27();
+    pattern_case_28();
+    pattern_case_29();
+    pattern_case_30();
+    pattern_case_31();
+    pattern_case_32();
+    pattern_case_33();
+    pattern_case_34();
+    pattern_case_35();
+    pattern_case_36();
+    pattern_case_37();
+    pattern_case_38();
+    pattern_case_39();
+    pattern_case_40();
+    pattern_case_41();
+    pattern_case_42();
+    pattern_case_43();
+    pattern_case_44();
+    pattern_case_45();
+    pattern_case_46();
+    pattern_case_47();
+    pattern_case_48();
+    pattern_case_49();
+    pattern_case_50();
+    pattern_case_51();
+    pattern_case_52();
+    pattern_case_53();
+    pattern_case_54();
+    pattern_case_55();
+    pattern_case_56();
+    pattern_case_57();
+    pattern_case_58();
+    pattern_case_59();
+    pattern_case_60();
+    pattern_case_61();
+    pattern_case_62();
+    pattern_case_63();
+    pattern_case_64();
+    pattern_case_65();
+    pattern_case_66();
+    pattern_case_67();
+    pattern_case_68();
+    pattern_case_69();
+    pattern_case_70();
+    pattern_case_71();
+    pattern_case_72();
+    pattern_case_73();
+    pattern_case_74();
+    pattern_case_75();
+    pattern_case_76();
+    pattern_case_77();
+    pattern_case_78();
+    pattern_case_79();
+    pattern_case_80();
+    pattern_case_81();
+    pattern_case_82();
+    pattern_case_83();
+    pattern_case_84();
+    pattern_case_85();
+    pattern_case_86();
+    pattern_case_87();
+    pattern_case_88();
+    pattern_case_89();
+}

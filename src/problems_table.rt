@@ -1,0 +1,166 @@
+//! markersTable.ts: the Problems view as a table of every marker the filter keeps.
+//!
+//! Adapted from RSCode `native/crates/app/src/workbench/problems_table.rs`. Column sash geometry is
+//! kept as numbers so the X11 panel can draw it; GPUI split views are not ported.
+
+use std::sync::Arc;
+
+use crate::filters::{Matches, matches_fuzzy};
+use crate::markers::{ERROR, INFO, Marker, WARNING};
+use crate::markers_filter::{FilterOptions, marker_code, matches_fuzzy2};
+use crate::split_view::{SplitView, View};
+
+pub const HEADER_HEIGHT: f32 = 24.0;
+pub const ROW_HEIGHT: f32 = 24.0;
+pub const SASH_SIZE: f32 = 4.0;
+
+type Column = (&'static str, f32, f32, f32);
+const COLUMNS: [Column; 5] = [
+    ("", 0.0, 36.0, 36.0),
+    ("Code", 1.0, 100.0, 300.0),
+    ("Message", 4.0, 120.0, f32::INFINITY),
+    ("File", 2.0, 120.0, f32::INFINITY),
+    ("Source", 1.0, 100.0, 300.0),
+];
+
+pub fn column_titles() -> [&'static str; 5] {
+    ["", "Code", "Message", "File", "Source"]
+}
+
+pub struct TableItem {
+    pub marker: Arc<Marker>,
+    pub file: String,
+    pub source: Matches,
+    pub code: Matches,
+    pub message: Matches,
+    pub file_matches: Matches,
+}
+
+pub fn table_items(
+    markers: &[Arc<Marker>],
+    options: &FilterOptions,
+    path_of: impl Fn(&Marker) -> String,
+    file_label: impl Fn(&Marker) -> String,
+) -> Vec<TableItem> {
+    let mut items = Vec::new();
+    for marker in markers {
+        let path = path_of(marker);
+        let item = |source, code, message, file_matches| TableItem {
+            marker: marker.clone(),
+            file: file_label(marker),
+            source,
+            code,
+            message,
+            file_matches,
+        };
+        if options.excludes.matches(&path) {
+            continue;
+        }
+        if options.includes.matches(&path) {
+            items.push(item(vec![], vec![], vec![], vec![]));
+            continue;
+        }
+        let severity = match marker.severity {
+            ERROR => options.show_errors,
+            WARNING => options.show_warnings,
+            INFO => options.show_infos,
+            _ => false,
+        };
+        if !severity || !options.matches_source_filters(marker.source.as_deref()) {
+            continue;
+        }
+        if options.text.is_empty() {
+            items.push(item(vec![], vec![], vec![], vec![]));
+            continue;
+        }
+        let source = marker.source.as_deref().and_then(|source| matches_fuzzy2(&options.text, source));
+        let code = marker_code(marker).and_then(|code| matches_fuzzy2(&options.text, &code));
+        let message = matches_fuzzy(&options.text, &marker.message);
+        let file = matches_fuzzy(&options.text, &file_label(marker));
+        let matched = source.is_some() || code.is_some() || message.is_some() || file.is_some();
+        if matched != options.negate {
+            items.push(item(
+                source.unwrap_or_default(),
+                code.unwrap_or_default(),
+                message.unwrap_or_default(),
+                file.unwrap_or_default(),
+            ));
+        }
+    }
+    items.sort_by(|a, b| {
+        let (a, b) = (&a.marker, &b.marker);
+        b.severity
+            .cmp(&a.severity)
+            .then_with(|| a.resource.cmp(&b.resource))
+            .then((a.start_line, a.start_column, a.end_line, a.end_column).cmp(&(b.start_line, b.start_column, b.end_line, b.end_column)))
+    });
+    items
+}
+
+pub struct ProblemsTable {
+    columns: SplitView,
+    hovered: bool,
+    sash_hovered: Option<usize>,
+}
+
+impl Default for ProblemsTable {
+    fn default() -> Self {
+        let views = COLUMNS.iter().map(|(_, weight, minimum, maximum)| View::new(*weight, *minimum, *maximum)).collect();
+        Self {
+            columns: SplitView::new(COLUMNS.iter().map(|column| column.1).sum(), views),
+            hovered: false,
+            sash_hovered: None,
+        }
+    }
+}
+
+impl ProblemsTable {
+    pub fn layout(&mut self, width: f32) {
+        if width > 0.0 && self.columns.size() != width {
+            self.columns.layout(width);
+        }
+    }
+
+    pub fn sizes(&self) -> Vec<f32> {
+        self.columns.sizes()
+    }
+
+    pub fn set_hovered(&mut self, hovered: bool) {
+        self.hovered = hovered;
+    }
+
+    pub fn hovered(&self) -> bool {
+        self.hovered
+    }
+
+    pub fn set_sash_hovered(&mut self, sash: Option<usize>) {
+        self.sash_hovered = sash;
+    }
+
+    pub fn sash_hovered(&self) -> Option<usize> {
+        self.sash_hovered
+    }
+
+    pub fn visible_range(&self, scroll_top: f32, viewport: f32, count: usize) -> (usize, usize) {
+        if count == 0 {
+            return (0, 0);
+        }
+        let first = ((scroll_top / ROW_HEIGHT).floor().max(0.0) as usize).min(count);
+        let end = (((scroll_top + viewport) / ROW_HEIGHT).ceil().max(0.0) as usize).clamp(first, count);
+        (first, end)
+    }
+}
+
+pub fn file_label_for(marker: &Marker) -> String {
+    let path = crate::uri::Uri::parse(&marker.resource)
+        .map(|uri| uri.path)
+        .unwrap_or_else(|_| marker.resource.clone());
+    let name = path.rsplit(['/', '\\']).next().unwrap_or(path.as_str());
+    format!("{name}:{line}", line = marker.start_line)
+}
+
+pub fn path_of(marker: &Marker) -> String {
+    crate::uri::Uri::parse(&marker.resource)
+        .map(|uri| uri.path)
+        .unwrap_or_else(|_| marker.resource.clone())
+}
