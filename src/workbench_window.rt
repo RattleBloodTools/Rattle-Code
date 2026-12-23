@@ -2432,31 +2432,37 @@ fn draw_editor_part(
     fill_rgb(frame, fw, fh, rect.x, rect.y, rect.w, TAB_H, pal.shell_bg);
     fill_rgb(frame, fw, fh, rect.x, rect.y + TAB_H - 1, rect.w, 1, pal.border);
 
-    let tab_w = 126u32.min(rect.w);
-    fill_rgb(frame, fw, fh, rect.x, rect.y, tab_w, TAB_H, pal.editor_bg);
-    fill_rgb(frame, fw, fh, rect.x, rect.y, tab_w, 2, pal.accent);
-    fill_rgb(frame, fw, fh, rect.x + tab_w.saturating_sub(1), rect.y, 1, TAB_H, pal.border);
-    if let Some(path) = state.open_file.as_deref() {
-        draw_file_icon(frame, fw, fh, rect.x + 14, rect.y + 11, file_color(path, pal));
-    } else if logo_w > 0 && logo_h > 0 {
-        blit_scaled(frame, fw, fh, logo, logo_w, logo_h, rect.x + 12, rect.y + 10, 14, 14);
-    } else {
-        draw_logo_mark(frame, fw, fh, rect.x + 12, rect.y + 10, 14, pal);
-    }
-    let tab_title = match &state.session {
-        Some(session) => {
-            let mut title = session.title();
-            if session.is_dirty() {
-                title.push('*');
-            }
-            title
+    if state.tab_bar.tabs.is_empty() {
+        let tab_w = 126u32.min(rect.w);
+        fill_rgb(frame, fw, fh, rect.x, rect.y, tab_w, TAB_H, pal.editor_bg);
+        fill_rgb(frame, fw, fh, rect.x, rect.y, tab_w, 2, pal.accent);
+        if logo_w > 0 && logo_h > 0 {
+            blit_scaled(frame, fw, fh, logo, logo_w, logo_h, rect.x + 12, rect.y + 10, 14, 14);
+        } else {
+            draw_logo_mark(frame, fw, fh, rect.x + 12, rect.y + 10, 14, pal);
         }
-        None => state.open_file.as_deref().and_then(|path| path.rsplit('/').next()).unwrap_or("Welcome").to_string(),
-    };
-    text_rgb(frame, fw, fh, &clip_label(&tab_title, tab_w.saturating_sub(42) as usize / 6), rect.x + 34, rect.y + 13, 1, pal.fg_primary);
-    if state.session.is_some() && !state.breadcrumbs.items.is_empty() {
-        let crumb = state.breadcrumbs.trail_label();
-        text_rgb(frame, fw, fh, &clip_label(&crumb, rect.w.saturating_sub(tab_w + 24) as usize / 6), rect.x + tab_w + 10, rect.y + 13, 1, pal.fg_muted);
+        text_rgb(frame, fw, fh, "Welcome", rect.x + 34, rect.y + 13, 1, pal.fg_primary);
+    } else {
+        let layouts = state.tab_bar.layouts();
+        for (index, layout) in layouts.iter().enumerate() {
+            if layout.x + layout.width <= 0.0 || layout.x >= rect.w as f32 {
+                continue;
+            }
+            let x = rect.x + layout.x.max(0.0) as u32;
+            let w = layout.width.max(1.0) as u32;
+            let tab = &state.tab_bar.tabs[index];
+            let bg = if tab.active { pal.editor_bg } else { pal.shell_bg };
+            fill_rgb(frame, fw, fh, x, rect.y, w.min(rect.w.saturating_sub(x.saturating_sub(rect.x))), TAB_H, bg);
+            if tab.active {
+                fill_rgb(frame, fw, fh, x, rect.y, w.min(rect.w.saturating_sub(x.saturating_sub(rect.x))), 2, pal.accent);
+            }
+            draw_file_icon(frame, fw, fh, x + 8, rect.y + 11, file_color(&tab.uri, pal));
+            let label = clip_label(&tab.label(), w.saturating_sub(36) as usize / 6);
+            text_rgb(frame, fw, fh, &label, x + 26, rect.y + 13, 1, if tab.active { pal.fg_primary } else { pal.fg_muted });
+            if w > 40 {
+                text_rgb(frame, fw, fh, "x", x + w.saturating_sub(14), rect.y + 13, 1, pal.fg_dim);
+            }
+        }
     }
 
     // Editor canvas
@@ -2634,12 +2640,64 @@ fn draw_bottom_panel(frame: &mut [u8], fw: u32, fh: u32, rect: Rect, pal: &Palet
         draw_problems_panel(frame, fw, fh, rect, pal, state);
         return;
     }
-    let message = match state.panel_tab {
-        1 => "Rattle Code output channel ready.",
-        2 => "Debug console is ready.",
-        _ => "Terminal host is not attached yet.",
-    };
-    text_rgb(frame, fw, fh, message, rect.x + 16, rect.y + 44, 1, pal.fg_muted);
+    if state.panel_tab == 1 {
+        draw_output_panel(frame, fw, fh, rect, pal, state);
+        return;
+    }
+    if state.panel_tab == 3 {
+        draw_terminal_panel(frame, fw, fh, rect, pal, state);
+        return;
+    }
+    text_rgb(frame, fw, fh, "Debug console is ready.", rect.x + 16, rect.y + 44, 1, pal.fg_muted);
+}
+
+fn draw_output_panel(frame: &mut [u8], fw: u32, fh: u32, rect: Rect, pal: &Palette, state: &WelcomeState) {
+    let labels = state.output_panel.channel_labels();
+    let mut x = rect.x + 16;
+    for (id, label, active) in labels {
+        let color = if active { pal.fg_primary } else { pal.fg_muted };
+        text_rgb(frame, fw, fh, &label, x, rect.y + 36, 1, color);
+        let _ = id;
+        x += text_width(&label, 1) + 16;
+    }
+    let lines = state.output_panel.visible_lines();
+    if lines.is_empty() {
+        text_rgb(frame, fw, fh, "Rattle Code output channel ready.", rect.x + 16, rect.y + 56, 1, pal.fg_muted);
+        return;
+    }
+    let mut y = rect.y + 54;
+    let max_y = rect.y + rect.h.saturating_sub(8);
+    for line in lines.iter().take(24) {
+        if y + 14 > max_y {
+            break;
+        }
+        text_rgb(frame, fw, fh, &clip_label(line, rect.w.saturating_sub(28) as usize / 6), rect.x + 16, y, 1, pal.fg_text);
+        y += 14;
+    }
+}
+
+fn draw_terminal_panel(frame: &mut [u8], fw: u32, fh: u32, rect: Rect, pal: &Palette, state: &WelcomeState) {
+    let titles = state.terminals.titles();
+    let mut x = rect.x + 16;
+    for (_id, title, active) in titles {
+        let color = if active { pal.fg_primary } else { pal.fg_muted };
+        text_rgb(frame, fw, fh, &title, x, rect.y + 36, 1, color);
+        x += text_width(&title, 1) + 16;
+    }
+    let lines = state.terminals.visible_text();
+    let mut y = rect.y + 54;
+    let max_y = rect.y + rect.h.saturating_sub(8);
+    if lines.is_empty() {
+        text_rgb(frame, fw, fh, "bash", rect.x + 16, y, 1, pal.fg_muted);
+        return;
+    }
+    for line in lines.iter() {
+        if y + 14 > max_y {
+            break;
+        }
+        text_rgb(frame, fw, fh, &clip_label(line, rect.w.saturating_sub(28) as usize / 6), rect.x + 16, y, 1, pal.green);
+        y += 14;
+    }
 }
 
 fn draw_problems_panel(frame: &mut [u8], fw: u32, fh: u32, rect: Rect, pal: &Palette, state: &WelcomeState) {
