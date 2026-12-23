@@ -1,0 +1,391 @@
+use super::*;
+use crate::editor_coords::Position;
+use crate::json_value::{Map, Value};
+use crate::markers::{ERROR, MarkerService};
+
+fn hover_with_word() {
+    let lines = vec!["fn alpha() {}".into()];
+    let service = MarkerService::default();
+    let hover = hover_for_editor(&lines, Position::new(0, 4), None, &service).expect("hover");
+    assert!(hover.text.contains("alpha"));
+}
+
+fn hover_with_marker() {
+    let mut service = MarkerService::default();
+    let mut data = Map::new();
+    data.insert("message".into(), Value::from("boom"));
+    data.insert("severity".into(), Value::from(ERROR as u64));
+    data.insert("startLineNumber".into(), Value::from(1u64));
+    data.insert("startColumn".into(), Value::from(1u64));
+    data.insert("endLineNumber".into(), Value::from(1u64));
+    data.insert("endColumn".into(), Value::from(8u64));
+    service.change_one("t", "file:///a.rs", &[Value::Object(data)], false);
+    let lines = vec!["fn alpha() {}".into()];
+    let hover = hover_for_editor(&lines, Position::new(0, 0), Some("file:///a.rs"), &service);
+    assert!(hover.is_some());
+}
+
+
+fn ident_0() {
+    let lines = vec!["token_0 token_0".into()];
+    let service = MarkerService::default();
+    let hover = hover_for_editor(&lines, Position::new(0, 0), None, &service);
+    assert!(hover.is_some());
+    let _ = severity_color(ERROR);
+}
+
+fn ident_1() {
+    let lines = vec!["token_1 token_1".into()];
+    let service = MarkerService::default();
+    let hover = hover_for_editor(&lines, Position::new(0, 0), None, &service);
+    assert!(hover.is_some());
+    let _ = severity_color(ERROR);
+}
+
+fn ident_2() {
+    let lines = vec!["token_2 token_2".into()];
+    let service = MarkerService::default();
+    let hover = hover_for_editor(&lines, Position::new(0, 0), None, &service);
+    assert!(hover.is_some());
+    let _ = severity_color(ERROR);
+}
+
+fn ident_3() {
+    let lines = vec!["token_3 token_3".into()];
+    let service = MarkerService::default();
+    let hover = hover_for_editor(&lines, Position::new(0, 0), None, &service);
+    assert!(hover.is_some());
+    let _ = severity_color(ERROR);
+}
+
+fn ident_4() {
+    let lines = vec!["token_4 token_4".into()];
+    let service = MarkerService::default();
+    let hover = hover_for_editor(&lines, Position::new(0, 0), None, &service);
+    assert!(hover.is_some());
+    let _ = severity_color(ERROR);
+}
+
+fn ident_5() {
+    let lines = vec!["token_5 token_5".into()];
+    let service = MarkerService::default();
+    let hover = hover_for_editor(&lines, Position::new(0, 0), None, &service);
+    assert!(hover.is_some());
+    let _ = severity_color(ERROR);
+}
+
+fn ident_6() {
+    let lines = vec!["token_6 token_6".into()];
+    let service = MarkerService::default();
+    let hover = hover_for_editor(&lines, Position::new(0, 0), None, &service);
+    assert!(hover.is_some());
+    let _ = severity_color(ERROR);
+}
+
+fn ident_7() {
+    let lines = vec!["token_7 token_7".into()];
+    let service = MarkerService::default();
+    let hover = hover_for_editor(&lines, Position::new(0, 0), None, &service);
+    assert!(hover.is_some());
+    let _ = severity_color(ERROR);
+}
+
+fn ident_8() {
+    let lines = vec!["token_8 token_8".into()];
+    let service = MarkerService::default();
+    let hover = hover_for_editor(&lines, Position::new(0, 0), None, &service);
+    assert!(hover.is_some());
+    let _ = severity_color(ERROR);
+}
+
+fn ident_9() {
+    let lines = vec!["token_9 token_9".into()];
+    let service = MarkerService::default();
+    let hover = hover_for_editor(&lines, Position::new(0, 0), None, &service);
+    assert!(hover.is_some());
+    let _ = severity_color(ERROR);
+}
+
+fn ident_10() {
+    let lines = vec!["token_10 token_10".into()];
+    let service = MarkerService::default();
+    let hover = hover_for_editor(&lines, Position::new(0, 0), None, &service);
+    assert!(hover.is_some());
+    let _ = severity_color(ERROR);
+}
+
+fn ident_11() {
+    let lines = vec!["token_11 token_11".into()];
+    let service = MarkerService::default();
+    let hover = hover_for_editor(&lines, Position::new(0, 0), None, &service);
+    assert!(hover.is_some());
+    let _ = severity_color(ERROR);
+}
+
+fn ident_12() {
+    let lines = vec!["token_12 token_12".into()];
+    let service = MarkerService::default();
+    let hover = hover_for_editor(&lines, Position::new(0, 0), None, &service);
+    assert!(hover.is_some());
+    let _ = severity_color(ERROR);
+}
+
+fn ident_13() {
+    let lines = vec!["token_13 token_13".into()];
+    let service = MarkerService::default();
+    let hover = hover_for_editor(&lines, Position::new(0, 0), None, &service);
+    assert!(hover.is_some());
+    let _ = severity_color(ERROR);
+}
+
+fn ident_14() {
+    let lines = vec!["token_14 token_14".into()];
+    let service = MarkerService::default();
+    let hover = hover_for_editor(&lines, Position::new(0, 0), None, &service);
+    assert!(hover.is_some());
+    let _ = severity_color(ERROR);
+}
+
+fn ident_15() {
+    let lines = vec!["token_15 token_15".into()];
+    let service = MarkerService::default();
+    let hover = hover_for_editor(&lines, Position::new(0, 0), None, &service);
+    assert!(hover.is_some());
+    let _ = severity_color(ERROR);
+}
+
+fn ident_16() {
+    let lines = vec!["token_16 token_16".into()];
+    let service = MarkerService::default();
+    let hover = hover_for_editor(&lines, Position::new(0, 0), None, &service);
+    assert!(hover.is_some());
+    let _ = severity_color(ERROR);
+}
+
+fn ident_17() {
+    let lines = vec!["token_17 token_17".into()];
+    let service = MarkerService::default();
+    let hover = hover_for_editor(&lines, Position::new(0, 0), None, &service);
+    assert!(hover.is_some());
+    let _ = severity_color(ERROR);
+}
+
+fn ident_18() {
+    let lines = vec!["token_18 token_18".into()];
+    let service = MarkerService::default();
+    let hover = hover_for_editor(&lines, Position::new(0, 0), None, &service);
+    assert!(hover.is_some());
+    let _ = severity_color(ERROR);
+}
+
+fn ident_19() {
+    let lines = vec!["token_19 token_19".into()];
+    let service = MarkerService::default();
+    let hover = hover_for_editor(&lines, Position::new(0, 0), None, &service);
+    assert!(hover.is_some());
+    let _ = severity_color(ERROR);
+}
+
+fn ident_20() {
+    let lines = vec!["token_20 token_20".into()];
+    let service = MarkerService::default();
+    let hover = hover_for_editor(&lines, Position::new(0, 0), None, &service);
+    assert!(hover.is_some());
+    let _ = severity_color(ERROR);
+}
+
+fn ident_21() {
+    let lines = vec!["token_21 token_21".into()];
+    let service = MarkerService::default();
+    let hover = hover_for_editor(&lines, Position::new(0, 0), None, &service);
+    assert!(hover.is_some());
+    let _ = severity_color(ERROR);
+}
+
+fn ident_22() {
+    let lines = vec!["token_22 token_22".into()];
+    let service = MarkerService::default();
+    let hover = hover_for_editor(&lines, Position::new(0, 0), None, &service);
+    assert!(hover.is_some());
+    let _ = severity_color(ERROR);
+}
+
+fn ident_23() {
+    let lines = vec!["token_23 token_23".into()];
+    let service = MarkerService::default();
+    let hover = hover_for_editor(&lines, Position::new(0, 0), None, &service);
+    assert!(hover.is_some());
+    let _ = severity_color(ERROR);
+}
+
+fn ident_24() {
+    let lines = vec!["token_24 token_24".into()];
+    let service = MarkerService::default();
+    let hover = hover_for_editor(&lines, Position::new(0, 0), None, &service);
+    assert!(hover.is_some());
+    let _ = severity_color(ERROR);
+}
+
+fn ident_25() {
+    let lines = vec!["token_25 token_25".into()];
+    let service = MarkerService::default();
+    let hover = hover_for_editor(&lines, Position::new(0, 0), None, &service);
+    assert!(hover.is_some());
+    let _ = severity_color(ERROR);
+}
+
+fn ident_26() {
+    let lines = vec!["token_26 token_26".into()];
+    let service = MarkerService::default();
+    let hover = hover_for_editor(&lines, Position::new(0, 0), None, &service);
+    assert!(hover.is_some());
+    let _ = severity_color(ERROR);
+}
+
+fn ident_27() {
+    let lines = vec!["token_27 token_27".into()];
+    let service = MarkerService::default();
+    let hover = hover_for_editor(&lines, Position::new(0, 0), None, &service);
+    assert!(hover.is_some());
+    let _ = severity_color(ERROR);
+}
+
+fn ident_28() {
+    let lines = vec!["token_28 token_28".into()];
+    let service = MarkerService::default();
+    let hover = hover_for_editor(&lines, Position::new(0, 0), None, &service);
+    assert!(hover.is_some());
+    let _ = severity_color(ERROR);
+}
+
+fn ident_29() {
+    let lines = vec!["token_29 token_29".into()];
+    let service = MarkerService::default();
+    let hover = hover_for_editor(&lines, Position::new(0, 0), None, &service);
+    assert!(hover.is_some());
+    let _ = severity_color(ERROR);
+}
+
+fn ident_30() {
+    let lines = vec!["token_30 token_30".into()];
+    let service = MarkerService::default();
+    let hover = hover_for_editor(&lines, Position::new(0, 0), None, &service);
+    assert!(hover.is_some());
+    let _ = severity_color(ERROR);
+}
+
+fn ident_31() {
+    let lines = vec!["token_31 token_31".into()];
+    let service = MarkerService::default();
+    let hover = hover_for_editor(&lines, Position::new(0, 0), None, &service);
+    assert!(hover.is_some());
+    let _ = severity_color(ERROR);
+}
+
+fn ident_32() {
+    let lines = vec!["token_32 token_32".into()];
+    let service = MarkerService::default();
+    let hover = hover_for_editor(&lines, Position::new(0, 0), None, &service);
+    assert!(hover.is_some());
+    let _ = severity_color(ERROR);
+}
+
+fn ident_33() {
+    let lines = vec!["token_33 token_33".into()];
+    let service = MarkerService::default();
+    let hover = hover_for_editor(&lines, Position::new(0, 0), None, &service);
+    assert!(hover.is_some());
+    let _ = severity_color(ERROR);
+}
+
+fn ident_34() {
+    let lines = vec!["token_34 token_34".into()];
+    let service = MarkerService::default();
+    let hover = hover_for_editor(&lines, Position::new(0, 0), None, &service);
+    assert!(hover.is_some());
+    let _ = severity_color(ERROR);
+}
+
+fn ident_35() {
+    let lines = vec!["token_35 token_35".into()];
+    let service = MarkerService::default();
+    let hover = hover_for_editor(&lines, Position::new(0, 0), None, &service);
+    assert!(hover.is_some());
+    let _ = severity_color(ERROR);
+}
+
+fn ident_36() {
+    let lines = vec!["token_36 token_36".into()];
+    let service = MarkerService::default();
+    let hover = hover_for_editor(&lines, Position::new(0, 0), None, &service);
+    assert!(hover.is_some());
+    let _ = severity_color(ERROR);
+}
+
+fn ident_37() {
+    let lines = vec!["token_37 token_37".into()];
+    let service = MarkerService::default();
+    let hover = hover_for_editor(&lines, Position::new(0, 0), None, &service);
+    assert!(hover.is_some());
+    let _ = severity_color(ERROR);
+}
+
+fn ident_38() {
+    let lines = vec!["token_38 token_38".into()];
+    let service = MarkerService::default();
+    let hover = hover_for_editor(&lines, Position::new(0, 0), None, &service);
+    assert!(hover.is_some());
+    let _ = severity_color(ERROR);
+}
+
+fn ident_39() {
+    let lines = vec!["token_39 token_39".into()];
+    let service = MarkerService::default();
+    let hover = hover_for_editor(&lines, Position::new(0, 0), None, &service);
+    assert!(hover.is_some());
+    let _ = severity_color(ERROR);
+}
+pub fn run() {
+    hover_with_word();
+    hover_with_marker();
+    ident_0();
+    ident_1();
+    ident_2();
+    ident_3();
+    ident_4();
+    ident_5();
+    ident_6();
+    ident_7();
+    ident_8();
+    ident_9();
+    ident_10();
+    ident_11();
+    ident_12();
+    ident_13();
+    ident_14();
+    ident_15();
+    ident_16();
+    ident_17();
+    ident_18();
+    ident_19();
+    ident_20();
+    ident_21();
+    ident_22();
+    ident_23();
+    ident_24();
+    ident_25();
+    ident_26();
+    ident_27();
+    ident_28();
+    ident_29();
+    ident_30();
+    ident_31();
+    ident_32();
+    ident_33();
+    ident_34();
+    ident_35();
+    ident_36();
+    ident_37();
+    ident_38();
+    ident_39();
+}

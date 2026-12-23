@@ -124,6 +124,11 @@ impl Editor {
     pub fn history_bytes(&self)->usize{self.history_bytes}
     pub fn last_error(&self)->Option<EditError>{self.last_error}
     pub fn set_language(&mut self,id:&str){self.document.language_id=id.to_owned();}
+    pub fn set_eol(&mut self,eol:&'static str)->bool{
+        if eol!="\n" && eol!="\r\n" { return false; }
+        self.document.eol=eol;
+        true
+    }
     pub fn set_indentation(&mut self,indentation:Indentation)->bool{
         if indentation.tab_size==0||indentation.indent_size==Some(0){return false;}
         self.document.indentation=indentation;true

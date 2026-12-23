@@ -1,0 +1,148 @@
+//! openEditorsView.ts: the Explorer's Open Editors view.
+//!
+//! Adapted from RSCode `native/crates/app/src/workbench/open_editors_view.rs`. Groups and dirty
+//! flags are data; the window draws 22px rows and routes clicks.
+
+use std::cmp::Ordering;
+use std::path::{Path, PathBuf};
+
+use crate::filters::compare_file_names;
+
+pub const ITEM_HEIGHT: f32 = 22.0;
+pub const DEFAULT_VISIBLE_OPEN_EDITORS: u64 = 9;
+pub const OPEN_EDITORS_VIEW: &str = "workbench.explorer.openEditorsView";
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum OpenEditorsRow {
+    Group(u32, usize),
+    Editor(u32, usize),
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct OpenEditor {
+    pub group: u32,
+    pub path: Option<PathBuf>,
+    pub title: String,
+    pub dirty: bool,
+    pub preview: bool,
+    pub pinned: bool,
+    pub scheme: String,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum OpenEditorsSort {
+    EditorOrder,
+    Alphabetical,
+    FullPath,
+}
+
+impl OpenEditorsSort {
+    pub fn from_setting(value: Option<&str>) -> Self {
+        match value {
+            Some("alphabetical") => Self::Alphabetical,
+            Some("fullPath") => Self::FullPath,
+            _ => Self::EditorOrder,
+        }
+    }
+}
+
+pub fn open_editors_rows(editors: &[OpenEditor], sort: OpenEditorsSort) -> Vec<OpenEditorsRow> {
+    let mut groups: Vec<u32> = Vec::new();
+    for editor in editors {
+        if !groups.contains(&editor.group) {
+            groups.push(editor.group);
+        }
+    }
+    let mut rows = Vec::new();
+    for (ordinal, &group) in groups.iter().enumerate() {
+        if groups.len() > 1 {
+            rows.push(OpenEditorsRow::Group(group, ordinal + 1));
+        }
+        let mut indices: Vec<usize> = editors.iter().enumerate().filter(|(_, editor)| editor.group == group).map(|(index, _)| index).collect();
+        match sort {
+            OpenEditorsSort::Alphabetical => indices.sort_by(|&a, &b| compare_file_names(&editors[a].title, &editors[b].title)),
+            OpenEditorsSort::FullPath => indices.sort_by(|&a, &b| compare_full_path(&editors[a], &editors[b])),
+            OpenEditorsSort::EditorOrder => {}
+        }
+        rows.extend(indices.into_iter().map(|index| OpenEditorsRow::Editor(group, index)));
+    }
+    rows
+}
+
+fn compare_full_path(a: &OpenEditor, b: &OpenEditor) -> Ordering {
+    let a_file = a.scheme == "file";
+    let b_file = b.scheme == "file";
+    a_file.cmp(&b_file).then_with(|| a.scheme.cmp(&b.scheme)).then_with(|| {
+        let a_path = a.path.as_ref().map(|path| path.to_string_lossy().to_lowercase()).unwrap_or_default();
+        let b_path = b.path.as_ref().map(|path| path.to_string_lossy().to_lowercase()).unwrap_or_default();
+        a_path.cmp(&b_path)
+    })
+}
+
+pub fn pane_limits(row_count: usize, visible: u64, min_visible: u64, other_views: bool) -> (f32, f32) {
+    let count = row_count as f32;
+    let visible = visible.max(1) as f32;
+    let min_visible = min_visible as f32;
+    let minimum = visible.min(count) * ITEM_HEIGHT;
+    let maximum = if other_views { count.max(min_visible) * ITEM_HEIGHT } else { f32::INFINITY };
+    (minimum, maximum)
+}
+
+pub fn dirty_indices(editors: &[OpenEditor]) -> Vec<usize> {
+    editors.iter().enumerate().filter(|(_, editor)| editor.dirty).map(|(index, _)| index).collect()
+}
+
+pub fn close_editor(editors: &mut Vec<OpenEditor>, group: u32, index: usize) -> Option<OpenEditor> {
+    let position = editors.iter().enumerate().filter(|(_, editor)| editor.group == group).nth(index).map(|(position, _)| position)?;
+    Some(editors.remove(position))
+}
+
+pub fn activate(editors: &[OpenEditor], group: u32, index: usize) -> Option<usize> {
+    editors.iter().enumerate().filter(|(_, editor)| editor.group == group).nth(index).map(|(position, _)| position)
+}
+
+pub fn group_label(ordinal: usize) -> String {
+    format!("Group {ordinal}")
+}
+
+pub fn row_title(editors: &[OpenEditor], row: OpenEditorsRow) -> String {
+    match row {
+        OpenEditorsRow::Group(_, ordinal) => group_label(ordinal),
+        OpenEditorsRow::Editor(group, index) => editors
+            .iter()
+            .filter(|editor| editor.group == group)
+            .nth(index)
+            .map(|editor| {
+                let mut title = editor.title.clone();
+                if editor.dirty {
+                    title.push('*');
+                }
+                title
+            })
+            .unwrap_or_default(),
+    }
+}
+
+pub fn from_path(path: &Path, dirty: bool) -> OpenEditor {
+    OpenEditor {
+        group: 1,
+        path: Some(path.to_path_buf()),
+        title: path.file_name().and_then(|name| name.to_str()).unwrap_or("Untitled").to_string(),
+        dirty,
+        preview: false,
+        pinned: true,
+        scheme: "file".to_string(),
+    }
+}
+
+pub fn untitled(dirty: bool) -> OpenEditor {
+    OpenEditor {
+        group: 1,
+        path: None,
+        title: "Untitled".to_string(),
+        dirty,
+        preview: false,
+        pinned: true,
+        scheme: "untitled".to_string(),
+    }
+}

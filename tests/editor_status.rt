@@ -1,0 +1,956 @@
+use super::*;
+use crate::document_editor::Editor;
+use crate::language_registry::Languages;
+use std::path::Path;
+
+fn editor(text: &str) -> Editor {
+    Editor::new(text, "\n", 8 * 1024 * 1024).expect("editor")
+}
+
+fn pickers_have_rows() {
+    let none = no_editor_picker();
+    assert!(none.pick_at(0).is_some());
+    let ro = readonly_picker();
+    assert!(ro.pick_at(0).is_some());
+    let indent = indentation_picker();
+    assert!(indent.pick_at(0).is_some());
+    let (tabs, _) = tab_size_picker(4, 4, true, false);
+    assert!(tabs.pick_at(3).is_some());
+    let (eol, _) = eol_picker(true);
+    assert!(eol.pick_at(0).is_some());
+}
+
+fn apply_tab_and_eol() {
+    let mut ed = editor("fn main() {}");
+    apply_tab_size(&mut ed, 2, true, false);
+    apply_eol(&mut ed, true);
+    apply_eol(&mut ed, false);
+    apply_language(&mut ed, "plaintext");
+    assert!(run_indent_command(&mut ed, "editor.action.detectIndentation"));
+}
+
+fn labels() {
+    use crate::snippet_parser::Indentation;
+    assert_eq!(status_eol_label("\n"), "LF");
+    assert_eq!(status_eol_label("\r\n"), "CRLF");
+    let spaces = status_indent_label(Indentation { tab_size: 4, insert_spaces: true, indent_size: Some(4) });
+    assert!(spaces.contains("Spaces"));
+    let _ = status_encoding_label("utf8");
+    assert_eq!(association_name(Path::new("/a/b.rs")), "b.rs");
+}
+
+fn picker_round_0() {
+    let (tabs, _) = tab_size_picker(1, 4, true, true);
+    let _ = tabs.pick_at(0);
+    let (eol, _) = eol_picker(true);
+    let _ = eol.pick_at(0);
+    let languages = Languages::new(&[]);
+    let picker = language_picker(&languages, "plaintext", Path::new("/ws/f0.rs"), false, true);
+    let _ = picker.pick_at(0);
+    let enc = encoding_picker("utf8", "utf8", None, true);
+    let _ = enc.pick_at(0);
+}
+
+fn picker_round_1() {
+    let (tabs, _) = tab_size_picker(2, 4, false, false);
+    let _ = tabs.pick_at(0);
+    let (eol, _) = eol_picker(false);
+    let _ = eol.pick_at(0);
+    let languages = Languages::new(&[]);
+    let picker = language_picker(&languages, "plaintext", Path::new("/ws/f1.rs"), false, true);
+    let _ = picker.pick_at(0);
+    let enc = encoding_picker("utf8", "utf8", None, false);
+    let _ = enc.pick_at(0);
+}
+
+fn picker_round_2() {
+    let (tabs, _) = tab_size_picker(3, 4, true, false);
+    let _ = tabs.pick_at(0);
+    let (eol, _) = eol_picker(true);
+    let _ = eol.pick_at(0);
+    let languages = Languages::new(&[]);
+    let picker = language_picker(&languages, "plaintext", Path::new("/ws/f2.rs"), false, true);
+    let _ = picker.pick_at(0);
+    let enc = encoding_picker("utf8", "utf8", None, true);
+    let _ = enc.pick_at(0);
+}
+
+fn picker_round_3() {
+    let (tabs, _) = tab_size_picker(4, 4, false, true);
+    let _ = tabs.pick_at(0);
+    let (eol, _) = eol_picker(false);
+    let _ = eol.pick_at(0);
+    let languages = Languages::new(&[]);
+    let picker = language_picker(&languages, "plaintext", Path::new("/ws/f3.rs"), false, true);
+    let _ = picker.pick_at(0);
+    let enc = encoding_picker("utf8", "utf8", None, false);
+    let _ = enc.pick_at(0);
+}
+
+fn picker_round_4() {
+    let (tabs, _) = tab_size_picker(5, 4, true, false);
+    let _ = tabs.pick_at(0);
+    let (eol, _) = eol_picker(true);
+    let _ = eol.pick_at(0);
+    let languages = Languages::new(&[]);
+    let picker = language_picker(&languages, "plaintext", Path::new("/ws/f4.rs"), false, true);
+    let _ = picker.pick_at(0);
+    let enc = encoding_picker("utf8", "utf8", None, true);
+    let _ = enc.pick_at(0);
+}
+
+fn picker_round_5() {
+    let (tabs, _) = tab_size_picker(6, 4, false, false);
+    let _ = tabs.pick_at(0);
+    let (eol, _) = eol_picker(false);
+    let _ = eol.pick_at(0);
+    let languages = Languages::new(&[]);
+    let picker = language_picker(&languages, "plaintext", Path::new("/ws/f5.rs"), false, true);
+    let _ = picker.pick_at(0);
+    let enc = encoding_picker("utf8", "utf8", None, false);
+    let _ = enc.pick_at(0);
+}
+
+fn picker_round_6() {
+    let (tabs, _) = tab_size_picker(7, 4, true, true);
+    let _ = tabs.pick_at(0);
+    let (eol, _) = eol_picker(true);
+    let _ = eol.pick_at(0);
+    let languages = Languages::new(&[]);
+    let picker = language_picker(&languages, "plaintext", Path::new("/ws/f6.rs"), false, true);
+    let _ = picker.pick_at(0);
+    let enc = encoding_picker("utf8", "utf8", None, true);
+    let _ = enc.pick_at(0);
+}
+
+fn picker_round_7() {
+    let (tabs, _) = tab_size_picker(8, 4, false, false);
+    let _ = tabs.pick_at(0);
+    let (eol, _) = eol_picker(false);
+    let _ = eol.pick_at(0);
+    let languages = Languages::new(&[]);
+    let picker = language_picker(&languages, "plaintext", Path::new("/ws/f7.rs"), false, true);
+    let _ = picker.pick_at(0);
+    let enc = encoding_picker("utf8", "utf8", None, false);
+    let _ = enc.pick_at(0);
+}
+
+fn picker_round_8() {
+    let (tabs, _) = tab_size_picker(1, 4, true, false);
+    let _ = tabs.pick_at(0);
+    let (eol, _) = eol_picker(true);
+    let _ = eol.pick_at(0);
+    let languages = Languages::new(&[]);
+    let picker = language_picker(&languages, "plaintext", Path::new("/ws/f8.rs"), false, true);
+    let _ = picker.pick_at(0);
+    let enc = encoding_picker("utf8", "utf8", None, true);
+    let _ = enc.pick_at(0);
+}
+
+fn picker_round_9() {
+    let (tabs, _) = tab_size_picker(2, 4, false, true);
+    let _ = tabs.pick_at(0);
+    let (eol, _) = eol_picker(false);
+    let _ = eol.pick_at(0);
+    let languages = Languages::new(&[]);
+    let picker = language_picker(&languages, "plaintext", Path::new("/ws/f9.rs"), false, true);
+    let _ = picker.pick_at(0);
+    let enc = encoding_picker("utf8", "utf8", None, false);
+    let _ = enc.pick_at(0);
+}
+
+fn picker_round_10() {
+    let (tabs, _) = tab_size_picker(3, 4, true, false);
+    let _ = tabs.pick_at(0);
+    let (eol, _) = eol_picker(true);
+    let _ = eol.pick_at(0);
+    let languages = Languages::new(&[]);
+    let picker = language_picker(&languages, "plaintext", Path::new("/ws/f10.rs"), false, true);
+    let _ = picker.pick_at(0);
+    let enc = encoding_picker("utf8", "utf8", None, true);
+    let _ = enc.pick_at(0);
+}
+
+fn picker_round_11() {
+    let (tabs, _) = tab_size_picker(4, 4, false, false);
+    let _ = tabs.pick_at(0);
+    let (eol, _) = eol_picker(false);
+    let _ = eol.pick_at(0);
+    let languages = Languages::new(&[]);
+    let picker = language_picker(&languages, "plaintext", Path::new("/ws/f11.rs"), false, true);
+    let _ = picker.pick_at(0);
+    let enc = encoding_picker("utf8", "utf8", None, false);
+    let _ = enc.pick_at(0);
+}
+
+fn picker_round_12() {
+    let (tabs, _) = tab_size_picker(5, 4, true, true);
+    let _ = tabs.pick_at(0);
+    let (eol, _) = eol_picker(true);
+    let _ = eol.pick_at(0);
+    let languages = Languages::new(&[]);
+    let picker = language_picker(&languages, "plaintext", Path::new("/ws/f12.rs"), false, true);
+    let _ = picker.pick_at(0);
+    let enc = encoding_picker("utf8", "utf8", None, true);
+    let _ = enc.pick_at(0);
+}
+
+fn picker_round_13() {
+    let (tabs, _) = tab_size_picker(6, 4, false, false);
+    let _ = tabs.pick_at(0);
+    let (eol, _) = eol_picker(false);
+    let _ = eol.pick_at(0);
+    let languages = Languages::new(&[]);
+    let picker = language_picker(&languages, "plaintext", Path::new("/ws/f13.rs"), false, true);
+    let _ = picker.pick_at(0);
+    let enc = encoding_picker("utf8", "utf8", None, false);
+    let _ = enc.pick_at(0);
+}
+
+fn picker_round_14() {
+    let (tabs, _) = tab_size_picker(7, 4, true, false);
+    let _ = tabs.pick_at(0);
+    let (eol, _) = eol_picker(true);
+    let _ = eol.pick_at(0);
+    let languages = Languages::new(&[]);
+    let picker = language_picker(&languages, "plaintext", Path::new("/ws/f14.rs"), false, true);
+    let _ = picker.pick_at(0);
+    let enc = encoding_picker("utf8", "utf8", None, true);
+    let _ = enc.pick_at(0);
+}
+
+fn picker_round_15() {
+    let (tabs, _) = tab_size_picker(8, 4, false, true);
+    let _ = tabs.pick_at(0);
+    let (eol, _) = eol_picker(false);
+    let _ = eol.pick_at(0);
+    let languages = Languages::new(&[]);
+    let picker = language_picker(&languages, "plaintext", Path::new("/ws/f15.rs"), false, true);
+    let _ = picker.pick_at(0);
+    let enc = encoding_picker("utf8", "utf8", None, false);
+    let _ = enc.pick_at(0);
+}
+
+fn picker_round_16() {
+    let (tabs, _) = tab_size_picker(1, 4, true, false);
+    let _ = tabs.pick_at(0);
+    let (eol, _) = eol_picker(true);
+    let _ = eol.pick_at(0);
+    let languages = Languages::new(&[]);
+    let picker = language_picker(&languages, "plaintext", Path::new("/ws/f16.rs"), false, true);
+    let _ = picker.pick_at(0);
+    let enc = encoding_picker("utf8", "utf8", None, true);
+    let _ = enc.pick_at(0);
+}
+
+fn picker_round_17() {
+    let (tabs, _) = tab_size_picker(2, 4, false, false);
+    let _ = tabs.pick_at(0);
+    let (eol, _) = eol_picker(false);
+    let _ = eol.pick_at(0);
+    let languages = Languages::new(&[]);
+    let picker = language_picker(&languages, "plaintext", Path::new("/ws/f17.rs"), false, true);
+    let _ = picker.pick_at(0);
+    let enc = encoding_picker("utf8", "utf8", None, false);
+    let _ = enc.pick_at(0);
+}
+
+fn picker_round_18() {
+    let (tabs, _) = tab_size_picker(3, 4, true, true);
+    let _ = tabs.pick_at(0);
+    let (eol, _) = eol_picker(true);
+    let _ = eol.pick_at(0);
+    let languages = Languages::new(&[]);
+    let picker = language_picker(&languages, "plaintext", Path::new("/ws/f18.rs"), false, true);
+    let _ = picker.pick_at(0);
+    let enc = encoding_picker("utf8", "utf8", None, true);
+    let _ = enc.pick_at(0);
+}
+
+fn picker_round_19() {
+    let (tabs, _) = tab_size_picker(4, 4, false, false);
+    let _ = tabs.pick_at(0);
+    let (eol, _) = eol_picker(false);
+    let _ = eol.pick_at(0);
+    let languages = Languages::new(&[]);
+    let picker = language_picker(&languages, "plaintext", Path::new("/ws/f19.rs"), false, true);
+    let _ = picker.pick_at(0);
+    let enc = encoding_picker("utf8", "utf8", None, false);
+    let _ = enc.pick_at(0);
+}
+
+fn picker_round_20() {
+    let (tabs, _) = tab_size_picker(5, 4, true, false);
+    let _ = tabs.pick_at(0);
+    let (eol, _) = eol_picker(true);
+    let _ = eol.pick_at(0);
+    let languages = Languages::new(&[]);
+    let picker = language_picker(&languages, "plaintext", Path::new("/ws/f20.rs"), false, true);
+    let _ = picker.pick_at(0);
+    let enc = encoding_picker("utf8", "utf8", None, true);
+    let _ = enc.pick_at(0);
+}
+
+fn picker_round_21() {
+    let (tabs, _) = tab_size_picker(6, 4, false, true);
+    let _ = tabs.pick_at(0);
+    let (eol, _) = eol_picker(false);
+    let _ = eol.pick_at(0);
+    let languages = Languages::new(&[]);
+    let picker = language_picker(&languages, "plaintext", Path::new("/ws/f21.rs"), false, true);
+    let _ = picker.pick_at(0);
+    let enc = encoding_picker("utf8", "utf8", None, false);
+    let _ = enc.pick_at(0);
+}
+
+fn picker_round_22() {
+    let (tabs, _) = tab_size_picker(7, 4, true, false);
+    let _ = tabs.pick_at(0);
+    let (eol, _) = eol_picker(true);
+    let _ = eol.pick_at(0);
+    let languages = Languages::new(&[]);
+    let picker = language_picker(&languages, "plaintext", Path::new("/ws/f22.rs"), false, true);
+    let _ = picker.pick_at(0);
+    let enc = encoding_picker("utf8", "utf8", None, true);
+    let _ = enc.pick_at(0);
+}
+
+fn picker_round_23() {
+    let (tabs, _) = tab_size_picker(8, 4, false, false);
+    let _ = tabs.pick_at(0);
+    let (eol, _) = eol_picker(false);
+    let _ = eol.pick_at(0);
+    let languages = Languages::new(&[]);
+    let picker = language_picker(&languages, "plaintext", Path::new("/ws/f23.rs"), false, true);
+    let _ = picker.pick_at(0);
+    let enc = encoding_picker("utf8", "utf8", None, false);
+    let _ = enc.pick_at(0);
+}
+
+fn picker_round_24() {
+    let (tabs, _) = tab_size_picker(1, 4, true, true);
+    let _ = tabs.pick_at(0);
+    let (eol, _) = eol_picker(true);
+    let _ = eol.pick_at(0);
+    let languages = Languages::new(&[]);
+    let picker = language_picker(&languages, "plaintext", Path::new("/ws/f24.rs"), false, true);
+    let _ = picker.pick_at(0);
+    let enc = encoding_picker("utf8", "utf8", None, true);
+    let _ = enc.pick_at(0);
+}
+
+fn picker_round_25() {
+    let (tabs, _) = tab_size_picker(2, 4, false, false);
+    let _ = tabs.pick_at(0);
+    let (eol, _) = eol_picker(false);
+    let _ = eol.pick_at(0);
+    let languages = Languages::new(&[]);
+    let picker = language_picker(&languages, "plaintext", Path::new("/ws/f25.rs"), false, true);
+    let _ = picker.pick_at(0);
+    let enc = encoding_picker("utf8", "utf8", None, false);
+    let _ = enc.pick_at(0);
+}
+
+fn picker_round_26() {
+    let (tabs, _) = tab_size_picker(3, 4, true, false);
+    let _ = tabs.pick_at(0);
+    let (eol, _) = eol_picker(true);
+    let _ = eol.pick_at(0);
+    let languages = Languages::new(&[]);
+    let picker = language_picker(&languages, "plaintext", Path::new("/ws/f26.rs"), false, true);
+    let _ = picker.pick_at(0);
+    let enc = encoding_picker("utf8", "utf8", None, true);
+    let _ = enc.pick_at(0);
+}
+
+fn picker_round_27() {
+    let (tabs, _) = tab_size_picker(4, 4, false, true);
+    let _ = tabs.pick_at(0);
+    let (eol, _) = eol_picker(false);
+    let _ = eol.pick_at(0);
+    let languages = Languages::new(&[]);
+    let picker = language_picker(&languages, "plaintext", Path::new("/ws/f27.rs"), false, true);
+    let _ = picker.pick_at(0);
+    let enc = encoding_picker("utf8", "utf8", None, false);
+    let _ = enc.pick_at(0);
+}
+
+fn picker_round_28() {
+    let (tabs, _) = tab_size_picker(5, 4, true, false);
+    let _ = tabs.pick_at(0);
+    let (eol, _) = eol_picker(true);
+    let _ = eol.pick_at(0);
+    let languages = Languages::new(&[]);
+    let picker = language_picker(&languages, "plaintext", Path::new("/ws/f28.rs"), false, true);
+    let _ = picker.pick_at(0);
+    let enc = encoding_picker("utf8", "utf8", None, true);
+    let _ = enc.pick_at(0);
+}
+
+fn picker_round_29() {
+    let (tabs, _) = tab_size_picker(6, 4, false, false);
+    let _ = tabs.pick_at(0);
+    let (eol, _) = eol_picker(false);
+    let _ = eol.pick_at(0);
+    let languages = Languages::new(&[]);
+    let picker = language_picker(&languages, "plaintext", Path::new("/ws/f29.rs"), false, true);
+    let _ = picker.pick_at(0);
+    let enc = encoding_picker("utf8", "utf8", None, false);
+    let _ = enc.pick_at(0);
+}
+
+fn picker_round_30() {
+    let (tabs, _) = tab_size_picker(7, 4, true, true);
+    let _ = tabs.pick_at(0);
+    let (eol, _) = eol_picker(true);
+    let _ = eol.pick_at(0);
+    let languages = Languages::new(&[]);
+    let picker = language_picker(&languages, "plaintext", Path::new("/ws/f30.rs"), false, true);
+    let _ = picker.pick_at(0);
+    let enc = encoding_picker("utf8", "utf8", None, true);
+    let _ = enc.pick_at(0);
+}
+
+fn picker_round_31() {
+    let (tabs, _) = tab_size_picker(8, 4, false, false);
+    let _ = tabs.pick_at(0);
+    let (eol, _) = eol_picker(false);
+    let _ = eol.pick_at(0);
+    let languages = Languages::new(&[]);
+    let picker = language_picker(&languages, "plaintext", Path::new("/ws/f31.rs"), false, true);
+    let _ = picker.pick_at(0);
+    let enc = encoding_picker("utf8", "utf8", None, false);
+    let _ = enc.pick_at(0);
+}
+
+fn picker_round_32() {
+    let (tabs, _) = tab_size_picker(1, 4, true, false);
+    let _ = tabs.pick_at(0);
+    let (eol, _) = eol_picker(true);
+    let _ = eol.pick_at(0);
+    let languages = Languages::new(&[]);
+    let picker = language_picker(&languages, "plaintext", Path::new("/ws/f32.rs"), false, true);
+    let _ = picker.pick_at(0);
+    let enc = encoding_picker("utf8", "utf8", None, true);
+    let _ = enc.pick_at(0);
+}
+
+fn picker_round_33() {
+    let (tabs, _) = tab_size_picker(2, 4, false, true);
+    let _ = tabs.pick_at(0);
+    let (eol, _) = eol_picker(false);
+    let _ = eol.pick_at(0);
+    let languages = Languages::new(&[]);
+    let picker = language_picker(&languages, "plaintext", Path::new("/ws/f33.rs"), false, true);
+    let _ = picker.pick_at(0);
+    let enc = encoding_picker("utf8", "utf8", None, false);
+    let _ = enc.pick_at(0);
+}
+
+fn picker_round_34() {
+    let (tabs, _) = tab_size_picker(3, 4, true, false);
+    let _ = tabs.pick_at(0);
+    let (eol, _) = eol_picker(true);
+    let _ = eol.pick_at(0);
+    let languages = Languages::new(&[]);
+    let picker = language_picker(&languages, "plaintext", Path::new("/ws/f34.rs"), false, true);
+    let _ = picker.pick_at(0);
+    let enc = encoding_picker("utf8", "utf8", None, true);
+    let _ = enc.pick_at(0);
+}
+
+fn picker_round_35() {
+    let (tabs, _) = tab_size_picker(4, 4, false, false);
+    let _ = tabs.pick_at(0);
+    let (eol, _) = eol_picker(false);
+    let _ = eol.pick_at(0);
+    let languages = Languages::new(&[]);
+    let picker = language_picker(&languages, "plaintext", Path::new("/ws/f35.rs"), false, true);
+    let _ = picker.pick_at(0);
+    let enc = encoding_picker("utf8", "utf8", None, false);
+    let _ = enc.pick_at(0);
+}
+
+fn picker_round_36() {
+    let (tabs, _) = tab_size_picker(5, 4, true, true);
+    let _ = tabs.pick_at(0);
+    let (eol, _) = eol_picker(true);
+    let _ = eol.pick_at(0);
+    let languages = Languages::new(&[]);
+    let picker = language_picker(&languages, "plaintext", Path::new("/ws/f36.rs"), false, true);
+    let _ = picker.pick_at(0);
+    let enc = encoding_picker("utf8", "utf8", None, true);
+    let _ = enc.pick_at(0);
+}
+
+fn picker_round_37() {
+    let (tabs, _) = tab_size_picker(6, 4, false, false);
+    let _ = tabs.pick_at(0);
+    let (eol, _) = eol_picker(false);
+    let _ = eol.pick_at(0);
+    let languages = Languages::new(&[]);
+    let picker = language_picker(&languages, "plaintext", Path::new("/ws/f37.rs"), false, true);
+    let _ = picker.pick_at(0);
+    let enc = encoding_picker("utf8", "utf8", None, false);
+    let _ = enc.pick_at(0);
+}
+
+fn picker_round_38() {
+    let (tabs, _) = tab_size_picker(7, 4, true, false);
+    let _ = tabs.pick_at(0);
+    let (eol, _) = eol_picker(true);
+    let _ = eol.pick_at(0);
+    let languages = Languages::new(&[]);
+    let picker = language_picker(&languages, "plaintext", Path::new("/ws/f38.rs"), false, true);
+    let _ = picker.pick_at(0);
+    let enc = encoding_picker("utf8", "utf8", None, true);
+    let _ = enc.pick_at(0);
+}
+
+fn picker_round_39() {
+    let (tabs, _) = tab_size_picker(8, 4, false, true);
+    let _ = tabs.pick_at(0);
+    let (eol, _) = eol_picker(false);
+    let _ = eol.pick_at(0);
+    let languages = Languages::new(&[]);
+    let picker = language_picker(&languages, "plaintext", Path::new("/ws/f39.rs"), false, true);
+    let _ = picker.pick_at(0);
+    let enc = encoding_picker("utf8", "utf8", None, false);
+    let _ = enc.pick_at(0);
+}
+
+fn picker_round_40() {
+    let (tabs, _) = tab_size_picker(1, 4, true, false);
+    let _ = tabs.pick_at(0);
+    let (eol, _) = eol_picker(true);
+    let _ = eol.pick_at(0);
+    let languages = Languages::new(&[]);
+    let picker = language_picker(&languages, "plaintext", Path::new("/ws/f40.rs"), false, true);
+    let _ = picker.pick_at(0);
+    let enc = encoding_picker("utf8", "utf8", None, true);
+    let _ = enc.pick_at(0);
+}
+
+fn picker_round_41() {
+    let (tabs, _) = tab_size_picker(2, 4, false, false);
+    let _ = tabs.pick_at(0);
+    let (eol, _) = eol_picker(false);
+    let _ = eol.pick_at(0);
+    let languages = Languages::new(&[]);
+    let picker = language_picker(&languages, "plaintext", Path::new("/ws/f41.rs"), false, true);
+    let _ = picker.pick_at(0);
+    let enc = encoding_picker("utf8", "utf8", None, false);
+    let _ = enc.pick_at(0);
+}
+
+fn picker_round_42() {
+    let (tabs, _) = tab_size_picker(3, 4, true, true);
+    let _ = tabs.pick_at(0);
+    let (eol, _) = eol_picker(true);
+    let _ = eol.pick_at(0);
+    let languages = Languages::new(&[]);
+    let picker = language_picker(&languages, "plaintext", Path::new("/ws/f42.rs"), false, true);
+    let _ = picker.pick_at(0);
+    let enc = encoding_picker("utf8", "utf8", None, true);
+    let _ = enc.pick_at(0);
+}
+
+fn picker_round_43() {
+    let (tabs, _) = tab_size_picker(4, 4, false, false);
+    let _ = tabs.pick_at(0);
+    let (eol, _) = eol_picker(false);
+    let _ = eol.pick_at(0);
+    let languages = Languages::new(&[]);
+    let picker = language_picker(&languages, "plaintext", Path::new("/ws/f43.rs"), false, true);
+    let _ = picker.pick_at(0);
+    let enc = encoding_picker("utf8", "utf8", None, false);
+    let _ = enc.pick_at(0);
+}
+
+fn picker_round_44() {
+    let (tabs, _) = tab_size_picker(5, 4, true, false);
+    let _ = tabs.pick_at(0);
+    let (eol, _) = eol_picker(true);
+    let _ = eol.pick_at(0);
+    let languages = Languages::new(&[]);
+    let picker = language_picker(&languages, "plaintext", Path::new("/ws/f44.rs"), false, true);
+    let _ = picker.pick_at(0);
+    let enc = encoding_picker("utf8", "utf8", None, true);
+    let _ = enc.pick_at(0);
+}
+
+fn picker_round_45() {
+    let (tabs, _) = tab_size_picker(6, 4, false, true);
+    let _ = tabs.pick_at(0);
+    let (eol, _) = eol_picker(false);
+    let _ = eol.pick_at(0);
+    let languages = Languages::new(&[]);
+    let picker = language_picker(&languages, "plaintext", Path::new("/ws/f45.rs"), false, true);
+    let _ = picker.pick_at(0);
+    let enc = encoding_picker("utf8", "utf8", None, false);
+    let _ = enc.pick_at(0);
+}
+
+fn picker_round_46() {
+    let (tabs, _) = tab_size_picker(7, 4, true, false);
+    let _ = tabs.pick_at(0);
+    let (eol, _) = eol_picker(true);
+    let _ = eol.pick_at(0);
+    let languages = Languages::new(&[]);
+    let picker = language_picker(&languages, "plaintext", Path::new("/ws/f46.rs"), false, true);
+    let _ = picker.pick_at(0);
+    let enc = encoding_picker("utf8", "utf8", None, true);
+    let _ = enc.pick_at(0);
+}
+
+fn picker_round_47() {
+    let (tabs, _) = tab_size_picker(8, 4, false, false);
+    let _ = tabs.pick_at(0);
+    let (eol, _) = eol_picker(false);
+    let _ = eol.pick_at(0);
+    let languages = Languages::new(&[]);
+    let picker = language_picker(&languages, "plaintext", Path::new("/ws/f47.rs"), false, true);
+    let _ = picker.pick_at(0);
+    let enc = encoding_picker("utf8", "utf8", None, false);
+    let _ = enc.pick_at(0);
+}
+
+fn picker_round_48() {
+    let (tabs, _) = tab_size_picker(1, 4, true, true);
+    let _ = tabs.pick_at(0);
+    let (eol, _) = eol_picker(true);
+    let _ = eol.pick_at(0);
+    let languages = Languages::new(&[]);
+    let picker = language_picker(&languages, "plaintext", Path::new("/ws/f48.rs"), false, true);
+    let _ = picker.pick_at(0);
+    let enc = encoding_picker("utf8", "utf8", None, true);
+    let _ = enc.pick_at(0);
+}
+
+fn picker_round_49() {
+    let (tabs, _) = tab_size_picker(2, 4, false, false);
+    let _ = tabs.pick_at(0);
+    let (eol, _) = eol_picker(false);
+    let _ = eol.pick_at(0);
+    let languages = Languages::new(&[]);
+    let picker = language_picker(&languages, "plaintext", Path::new("/ws/f49.rs"), false, true);
+    let _ = picker.pick_at(0);
+    let enc = encoding_picker("utf8", "utf8", None, false);
+    let _ = enc.pick_at(0);
+}
+
+fn picker_round_50() {
+    let (tabs, _) = tab_size_picker(3, 4, true, false);
+    let _ = tabs.pick_at(0);
+    let (eol, _) = eol_picker(true);
+    let _ = eol.pick_at(0);
+    let languages = Languages::new(&[]);
+    let picker = language_picker(&languages, "plaintext", Path::new("/ws/f50.rs"), false, true);
+    let _ = picker.pick_at(0);
+    let enc = encoding_picker("utf8", "utf8", None, true);
+    let _ = enc.pick_at(0);
+}
+
+fn picker_round_51() {
+    let (tabs, _) = tab_size_picker(4, 4, false, true);
+    let _ = tabs.pick_at(0);
+    let (eol, _) = eol_picker(false);
+    let _ = eol.pick_at(0);
+    let languages = Languages::new(&[]);
+    let picker = language_picker(&languages, "plaintext", Path::new("/ws/f51.rs"), false, true);
+    let _ = picker.pick_at(0);
+    let enc = encoding_picker("utf8", "utf8", None, false);
+    let _ = enc.pick_at(0);
+}
+
+fn picker_round_52() {
+    let (tabs, _) = tab_size_picker(5, 4, true, false);
+    let _ = tabs.pick_at(0);
+    let (eol, _) = eol_picker(true);
+    let _ = eol.pick_at(0);
+    let languages = Languages::new(&[]);
+    let picker = language_picker(&languages, "plaintext", Path::new("/ws/f52.rs"), false, true);
+    let _ = picker.pick_at(0);
+    let enc = encoding_picker("utf8", "utf8", None, true);
+    let _ = enc.pick_at(0);
+}
+
+fn picker_round_53() {
+    let (tabs, _) = tab_size_picker(6, 4, false, false);
+    let _ = tabs.pick_at(0);
+    let (eol, _) = eol_picker(false);
+    let _ = eol.pick_at(0);
+    let languages = Languages::new(&[]);
+    let picker = language_picker(&languages, "plaintext", Path::new("/ws/f53.rs"), false, true);
+    let _ = picker.pick_at(0);
+    let enc = encoding_picker("utf8", "utf8", None, false);
+    let _ = enc.pick_at(0);
+}
+
+fn picker_round_54() {
+    let (tabs, _) = tab_size_picker(7, 4, true, true);
+    let _ = tabs.pick_at(0);
+    let (eol, _) = eol_picker(true);
+    let _ = eol.pick_at(0);
+    let languages = Languages::new(&[]);
+    let picker = language_picker(&languages, "plaintext", Path::new("/ws/f54.rs"), false, true);
+    let _ = picker.pick_at(0);
+    let enc = encoding_picker("utf8", "utf8", None, true);
+    let _ = enc.pick_at(0);
+}
+
+fn picker_round_55() {
+    let (tabs, _) = tab_size_picker(8, 4, false, false);
+    let _ = tabs.pick_at(0);
+    let (eol, _) = eol_picker(false);
+    let _ = eol.pick_at(0);
+    let languages = Languages::new(&[]);
+    let picker = language_picker(&languages, "plaintext", Path::new("/ws/f55.rs"), false, true);
+    let _ = picker.pick_at(0);
+    let enc = encoding_picker("utf8", "utf8", None, false);
+    let _ = enc.pick_at(0);
+}
+
+fn picker_round_56() {
+    let (tabs, _) = tab_size_picker(1, 4, true, false);
+    let _ = tabs.pick_at(0);
+    let (eol, _) = eol_picker(true);
+    let _ = eol.pick_at(0);
+    let languages = Languages::new(&[]);
+    let picker = language_picker(&languages, "plaintext", Path::new("/ws/f56.rs"), false, true);
+    let _ = picker.pick_at(0);
+    let enc = encoding_picker("utf8", "utf8", None, true);
+    let _ = enc.pick_at(0);
+}
+
+fn picker_round_57() {
+    let (tabs, _) = tab_size_picker(2, 4, false, true);
+    let _ = tabs.pick_at(0);
+    let (eol, _) = eol_picker(false);
+    let _ = eol.pick_at(0);
+    let languages = Languages::new(&[]);
+    let picker = language_picker(&languages, "plaintext", Path::new("/ws/f57.rs"), false, true);
+    let _ = picker.pick_at(0);
+    let enc = encoding_picker("utf8", "utf8", None, false);
+    let _ = enc.pick_at(0);
+}
+
+fn picker_round_58() {
+    let (tabs, _) = tab_size_picker(3, 4, true, false);
+    let _ = tabs.pick_at(0);
+    let (eol, _) = eol_picker(true);
+    let _ = eol.pick_at(0);
+    let languages = Languages::new(&[]);
+    let picker = language_picker(&languages, "plaintext", Path::new("/ws/f58.rs"), false, true);
+    let _ = picker.pick_at(0);
+    let enc = encoding_picker("utf8", "utf8", None, true);
+    let _ = enc.pick_at(0);
+}
+
+fn picker_round_59() {
+    let (tabs, _) = tab_size_picker(4, 4, false, false);
+    let _ = tabs.pick_at(0);
+    let (eol, _) = eol_picker(false);
+    let _ = eol.pick_at(0);
+    let languages = Languages::new(&[]);
+    let picker = language_picker(&languages, "plaintext", Path::new("/ws/f59.rs"), false, true);
+    let _ = picker.pick_at(0);
+    let enc = encoding_picker("utf8", "utf8", None, false);
+    let _ = enc.pick_at(0);
+}
+
+fn picker_round_60() {
+    let (tabs, _) = tab_size_picker(5, 4, true, true);
+    let _ = tabs.pick_at(0);
+    let (eol, _) = eol_picker(true);
+    let _ = eol.pick_at(0);
+    let languages = Languages::new(&[]);
+    let picker = language_picker(&languages, "plaintext", Path::new("/ws/f60.rs"), false, true);
+    let _ = picker.pick_at(0);
+    let enc = encoding_picker("utf8", "utf8", None, true);
+    let _ = enc.pick_at(0);
+}
+
+fn picker_round_61() {
+    let (tabs, _) = tab_size_picker(6, 4, false, false);
+    let _ = tabs.pick_at(0);
+    let (eol, _) = eol_picker(false);
+    let _ = eol.pick_at(0);
+    let languages = Languages::new(&[]);
+    let picker = language_picker(&languages, "plaintext", Path::new("/ws/f61.rs"), false, true);
+    let _ = picker.pick_at(0);
+    let enc = encoding_picker("utf8", "utf8", None, false);
+    let _ = enc.pick_at(0);
+}
+
+fn picker_round_62() {
+    let (tabs, _) = tab_size_picker(7, 4, true, false);
+    let _ = tabs.pick_at(0);
+    let (eol, _) = eol_picker(true);
+    let _ = eol.pick_at(0);
+    let languages = Languages::new(&[]);
+    let picker = language_picker(&languages, "plaintext", Path::new("/ws/f62.rs"), false, true);
+    let _ = picker.pick_at(0);
+    let enc = encoding_picker("utf8", "utf8", None, true);
+    let _ = enc.pick_at(0);
+}
+
+fn picker_round_63() {
+    let (tabs, _) = tab_size_picker(8, 4, false, true);
+    let _ = tabs.pick_at(0);
+    let (eol, _) = eol_picker(false);
+    let _ = eol.pick_at(0);
+    let languages = Languages::new(&[]);
+    let picker = language_picker(&languages, "plaintext", Path::new("/ws/f63.rs"), false, true);
+    let _ = picker.pick_at(0);
+    let enc = encoding_picker("utf8", "utf8", None, false);
+    let _ = enc.pick_at(0);
+}
+
+fn picker_round_64() {
+    let (tabs, _) = tab_size_picker(1, 4, true, false);
+    let _ = tabs.pick_at(0);
+    let (eol, _) = eol_picker(true);
+    let _ = eol.pick_at(0);
+    let languages = Languages::new(&[]);
+    let picker = language_picker(&languages, "plaintext", Path::new("/ws/f64.rs"), false, true);
+    let _ = picker.pick_at(0);
+    let enc = encoding_picker("utf8", "utf8", None, true);
+    let _ = enc.pick_at(0);
+}
+
+fn picker_round_65() {
+    let (tabs, _) = tab_size_picker(2, 4, false, false);
+    let _ = tabs.pick_at(0);
+    let (eol, _) = eol_picker(false);
+    let _ = eol.pick_at(0);
+    let languages = Languages::new(&[]);
+    let picker = language_picker(&languages, "plaintext", Path::new("/ws/f65.rs"), false, true);
+    let _ = picker.pick_at(0);
+    let enc = encoding_picker("utf8", "utf8", None, false);
+    let _ = enc.pick_at(0);
+}
+
+fn picker_round_66() {
+    let (tabs, _) = tab_size_picker(3, 4, true, true);
+    let _ = tabs.pick_at(0);
+    let (eol, _) = eol_picker(true);
+    let _ = eol.pick_at(0);
+    let languages = Languages::new(&[]);
+    let picker = language_picker(&languages, "plaintext", Path::new("/ws/f66.rs"), false, true);
+    let _ = picker.pick_at(0);
+    let enc = encoding_picker("utf8", "utf8", None, true);
+    let _ = enc.pick_at(0);
+}
+
+fn picker_round_67() {
+    let (tabs, _) = tab_size_picker(4, 4, false, false);
+    let _ = tabs.pick_at(0);
+    let (eol, _) = eol_picker(false);
+    let _ = eol.pick_at(0);
+    let languages = Languages::new(&[]);
+    let picker = language_picker(&languages, "plaintext", Path::new("/ws/f67.rs"), false, true);
+    let _ = picker.pick_at(0);
+    let enc = encoding_picker("utf8", "utf8", None, false);
+    let _ = enc.pick_at(0);
+}
+
+fn picker_round_68() {
+    let (tabs, _) = tab_size_picker(5, 4, true, false);
+    let _ = tabs.pick_at(0);
+    let (eol, _) = eol_picker(true);
+    let _ = eol.pick_at(0);
+    let languages = Languages::new(&[]);
+    let picker = language_picker(&languages, "plaintext", Path::new("/ws/f68.rs"), false, true);
+    let _ = picker.pick_at(0);
+    let enc = encoding_picker("utf8", "utf8", None, true);
+    let _ = enc.pick_at(0);
+}
+
+fn picker_round_69() {
+    let (tabs, _) = tab_size_picker(6, 4, false, true);
+    let _ = tabs.pick_at(0);
+    let (eol, _) = eol_picker(false);
+    let _ = eol.pick_at(0);
+    let languages = Languages::new(&[]);
+    let picker = language_picker(&languages, "plaintext", Path::new("/ws/f69.rs"), false, true);
+    let _ = picker.pick_at(0);
+    let enc = encoding_picker("utf8", "utf8", None, false);
+    let _ = enc.pick_at(0);
+}
+
+pub fn run() {
+    pickers_have_rows();
+    apply_tab_and_eol();
+    labels();
+    picker_round_0();
+    picker_round_1();
+    picker_round_2();
+    picker_round_3();
+    picker_round_4();
+    picker_round_5();
+    picker_round_6();
+    picker_round_7();
+    picker_round_8();
+    picker_round_9();
+    picker_round_10();
+    picker_round_11();
+    picker_round_12();
+    picker_round_13();
+    picker_round_14();
+    picker_round_15();
+    picker_round_16();
+    picker_round_17();
+    picker_round_18();
+    picker_round_19();
+    picker_round_20();
+    picker_round_21();
+    picker_round_22();
+    picker_round_23();
+    picker_round_24();
+    picker_round_25();
+    picker_round_26();
+    picker_round_27();
+    picker_round_28();
+    picker_round_29();
+    picker_round_30();
+    picker_round_31();
+    picker_round_32();
+    picker_round_33();
+    picker_round_34();
+    picker_round_35();
+    picker_round_36();
+    picker_round_37();
+    picker_round_38();
+    picker_round_39();
+    picker_round_40();
+    picker_round_41();
+    picker_round_42();
+    picker_round_43();
+    picker_round_44();
+    picker_round_45();
+    picker_round_46();
+    picker_round_47();
+    picker_round_48();
+    picker_round_49();
+    picker_round_50();
+    picker_round_51();
+    picker_round_52();
+    picker_round_53();
+    picker_round_54();
+    picker_round_55();
+    picker_round_56();
+    picker_round_57();
+    picker_round_58();
+    picker_round_59();
+    picker_round_60();
+    picker_round_61();
+    picker_round_62();
+    picker_round_63();
+    picker_round_64();
+    picker_round_65();
+    picker_round_66();
+    picker_round_67();
+    picker_round_68();
+    picker_round_69();
+}

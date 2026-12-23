@@ -20,5 +20,7 @@ The migration history is split into feature branches by functional area. These b
 | docs/RC-14-open-source-onboarding | Public documentation and contributor workflow |
 | fix/RC-15-posix-test-runner | Portable full-suite runner for minimal Linux environments |
 | feature/RC-16-editor-interaction | Interactive editing, find/replace, Save As, command palette, and supporting view/service ports |
+| feature/RC-17-workbench-interactions | Problems, Explorer nav/find, workspace text search, suggest, Open Editors, status pickers |
+| feature/RC-18-explorer-editor-surface | Expandable Explorer, breadcrumbs, editor hover, F12 word navigation |
 
 Do not create these as empty branches in a new checkout. New work should use the next available RC number and a branch for one reviewable module or feature. See CONTRIBUTING.md for pull request rules.

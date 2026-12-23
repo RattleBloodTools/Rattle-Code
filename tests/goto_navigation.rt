@@ -1,0 +1,614 @@
+use super::*;
+use crate::editor_coords::Position;
+
+fn finds_word() {
+    let lines = vec!["fn hello() {}".into(), "let hello = 1;".into(), "hello();".into()];
+    let session = GotoSession::search(GotoKind::Definition, &lines, Position::new(0, 4), false);
+    assert_eq!(session.word, "hello");
+    assert!(session.matches.len() >= 2);
+    let _ = session.status();
+}
+
+
+fn goto_kind_0() {
+    let kind = [GotoKind::Definition, GotoKind::Declaration, GotoKind::TypeDefinition, GotoKind::Implementation, GotoKind::Reference][0];
+    let _ = kind.title();
+    let _ = kind.command();
+    let _ = kind.no_result();
+    let lines = vec!["alpha_0 beta alpha_0".into()];
+    let mut session = GotoSession::search(kind, &lines, Position::new(0, 0), false);
+    let _ = session.next();
+    let _ = session.previous();
+}
+
+fn goto_kind_1() {
+    let kind = [GotoKind::Definition, GotoKind::Declaration, GotoKind::TypeDefinition, GotoKind::Implementation, GotoKind::Reference][1];
+    let _ = kind.title();
+    let _ = kind.command();
+    let _ = kind.no_result();
+    let lines = vec!["alpha_1 beta alpha_1".into()];
+    let mut session = GotoSession::search(kind, &lines, Position::new(0, 0), false);
+    let _ = session.next();
+    let _ = session.previous();
+}
+
+fn goto_kind_2() {
+    let kind = [GotoKind::Definition, GotoKind::Declaration, GotoKind::TypeDefinition, GotoKind::Implementation, GotoKind::Reference][2];
+    let _ = kind.title();
+    let _ = kind.command();
+    let _ = kind.no_result();
+    let lines = vec!["alpha_2 beta alpha_2".into()];
+    let mut session = GotoSession::search(kind, &lines, Position::new(0, 0), false);
+    let _ = session.next();
+    let _ = session.previous();
+}
+
+fn goto_kind_3() {
+    let kind = [GotoKind::Definition, GotoKind::Declaration, GotoKind::TypeDefinition, GotoKind::Implementation, GotoKind::Reference][3];
+    let _ = kind.title();
+    let _ = kind.command();
+    let _ = kind.no_result();
+    let lines = vec!["alpha_3 beta alpha_3".into()];
+    let mut session = GotoSession::search(kind, &lines, Position::new(0, 0), false);
+    let _ = session.next();
+    let _ = session.previous();
+}
+
+fn goto_kind_4() {
+    let kind = [GotoKind::Definition, GotoKind::Declaration, GotoKind::TypeDefinition, GotoKind::Implementation, GotoKind::Reference][4];
+    let _ = kind.title();
+    let _ = kind.command();
+    let _ = kind.no_result();
+    let lines = vec!["alpha_4 beta alpha_4".into()];
+    let mut session = GotoSession::search(kind, &lines, Position::new(0, 0), false);
+    let _ = session.next();
+    let _ = session.previous();
+}
+
+fn goto_kind_5() {
+    let kind = [GotoKind::Definition, GotoKind::Declaration, GotoKind::TypeDefinition, GotoKind::Implementation, GotoKind::Reference][0];
+    let _ = kind.title();
+    let _ = kind.command();
+    let _ = kind.no_result();
+    let lines = vec!["alpha_5 beta alpha_5".into()];
+    let mut session = GotoSession::search(kind, &lines, Position::new(0, 0), false);
+    let _ = session.next();
+    let _ = session.previous();
+}
+
+fn goto_kind_6() {
+    let kind = [GotoKind::Definition, GotoKind::Declaration, GotoKind::TypeDefinition, GotoKind::Implementation, GotoKind::Reference][1];
+    let _ = kind.title();
+    let _ = kind.command();
+    let _ = kind.no_result();
+    let lines = vec!["alpha_6 beta alpha_6".into()];
+    let mut session = GotoSession::search(kind, &lines, Position::new(0, 0), false);
+    let _ = session.next();
+    let _ = session.previous();
+}
+
+fn goto_kind_7() {
+    let kind = [GotoKind::Definition, GotoKind::Declaration, GotoKind::TypeDefinition, GotoKind::Implementation, GotoKind::Reference][2];
+    let _ = kind.title();
+    let _ = kind.command();
+    let _ = kind.no_result();
+    let lines = vec!["alpha_7 beta alpha_7".into()];
+    let mut session = GotoSession::search(kind, &lines, Position::new(0, 0), false);
+    let _ = session.next();
+    let _ = session.previous();
+}
+
+fn goto_kind_8() {
+    let kind = [GotoKind::Definition, GotoKind::Declaration, GotoKind::TypeDefinition, GotoKind::Implementation, GotoKind::Reference][3];
+    let _ = kind.title();
+    let _ = kind.command();
+    let _ = kind.no_result();
+    let lines = vec!["alpha_8 beta alpha_8".into()];
+    let mut session = GotoSession::search(kind, &lines, Position::new(0, 0), false);
+    let _ = session.next();
+    let _ = session.previous();
+}
+
+fn goto_kind_9() {
+    let kind = [GotoKind::Definition, GotoKind::Declaration, GotoKind::TypeDefinition, GotoKind::Implementation, GotoKind::Reference][4];
+    let _ = kind.title();
+    let _ = kind.command();
+    let _ = kind.no_result();
+    let lines = vec!["alpha_9 beta alpha_9".into()];
+    let mut session = GotoSession::search(kind, &lines, Position::new(0, 0), false);
+    let _ = session.next();
+    let _ = session.previous();
+}
+
+fn goto_kind_10() {
+    let kind = [GotoKind::Definition, GotoKind::Declaration, GotoKind::TypeDefinition, GotoKind::Implementation, GotoKind::Reference][0];
+    let _ = kind.title();
+    let _ = kind.command();
+    let _ = kind.no_result();
+    let lines = vec!["alpha_10 beta alpha_10".into()];
+    let mut session = GotoSession::search(kind, &lines, Position::new(0, 0), false);
+    let _ = session.next();
+    let _ = session.previous();
+}
+
+fn goto_kind_11() {
+    let kind = [GotoKind::Definition, GotoKind::Declaration, GotoKind::TypeDefinition, GotoKind::Implementation, GotoKind::Reference][1];
+    let _ = kind.title();
+    let _ = kind.command();
+    let _ = kind.no_result();
+    let lines = vec!["alpha_11 beta alpha_11".into()];
+    let mut session = GotoSession::search(kind, &lines, Position::new(0, 0), false);
+    let _ = session.next();
+    let _ = session.previous();
+}
+
+fn goto_kind_12() {
+    let kind = [GotoKind::Definition, GotoKind::Declaration, GotoKind::TypeDefinition, GotoKind::Implementation, GotoKind::Reference][2];
+    let _ = kind.title();
+    let _ = kind.command();
+    let _ = kind.no_result();
+    let lines = vec!["alpha_12 beta alpha_12".into()];
+    let mut session = GotoSession::search(kind, &lines, Position::new(0, 0), false);
+    let _ = session.next();
+    let _ = session.previous();
+}
+
+fn goto_kind_13() {
+    let kind = [GotoKind::Definition, GotoKind::Declaration, GotoKind::TypeDefinition, GotoKind::Implementation, GotoKind::Reference][3];
+    let _ = kind.title();
+    let _ = kind.command();
+    let _ = kind.no_result();
+    let lines = vec!["alpha_13 beta alpha_13".into()];
+    let mut session = GotoSession::search(kind, &lines, Position::new(0, 0), false);
+    let _ = session.next();
+    let _ = session.previous();
+}
+
+fn goto_kind_14() {
+    let kind = [GotoKind::Definition, GotoKind::Declaration, GotoKind::TypeDefinition, GotoKind::Implementation, GotoKind::Reference][4];
+    let _ = kind.title();
+    let _ = kind.command();
+    let _ = kind.no_result();
+    let lines = vec!["alpha_14 beta alpha_14".into()];
+    let mut session = GotoSession::search(kind, &lines, Position::new(0, 0), false);
+    let _ = session.next();
+    let _ = session.previous();
+}
+
+fn goto_kind_15() {
+    let kind = [GotoKind::Definition, GotoKind::Declaration, GotoKind::TypeDefinition, GotoKind::Implementation, GotoKind::Reference][0];
+    let _ = kind.title();
+    let _ = kind.command();
+    let _ = kind.no_result();
+    let lines = vec!["alpha_15 beta alpha_15".into()];
+    let mut session = GotoSession::search(kind, &lines, Position::new(0, 0), false);
+    let _ = session.next();
+    let _ = session.previous();
+}
+
+fn goto_kind_16() {
+    let kind = [GotoKind::Definition, GotoKind::Declaration, GotoKind::TypeDefinition, GotoKind::Implementation, GotoKind::Reference][1];
+    let _ = kind.title();
+    let _ = kind.command();
+    let _ = kind.no_result();
+    let lines = vec!["alpha_16 beta alpha_16".into()];
+    let mut session = GotoSession::search(kind, &lines, Position::new(0, 0), false);
+    let _ = session.next();
+    let _ = session.previous();
+}
+
+fn goto_kind_17() {
+    let kind = [GotoKind::Definition, GotoKind::Declaration, GotoKind::TypeDefinition, GotoKind::Implementation, GotoKind::Reference][2];
+    let _ = kind.title();
+    let _ = kind.command();
+    let _ = kind.no_result();
+    let lines = vec!["alpha_17 beta alpha_17".into()];
+    let mut session = GotoSession::search(kind, &lines, Position::new(0, 0), false);
+    let _ = session.next();
+    let _ = session.previous();
+}
+
+fn goto_kind_18() {
+    let kind = [GotoKind::Definition, GotoKind::Declaration, GotoKind::TypeDefinition, GotoKind::Implementation, GotoKind::Reference][3];
+    let _ = kind.title();
+    let _ = kind.command();
+    let _ = kind.no_result();
+    let lines = vec!["alpha_18 beta alpha_18".into()];
+    let mut session = GotoSession::search(kind, &lines, Position::new(0, 0), false);
+    let _ = session.next();
+    let _ = session.previous();
+}
+
+fn goto_kind_19() {
+    let kind = [GotoKind::Definition, GotoKind::Declaration, GotoKind::TypeDefinition, GotoKind::Implementation, GotoKind::Reference][4];
+    let _ = kind.title();
+    let _ = kind.command();
+    let _ = kind.no_result();
+    let lines = vec!["alpha_19 beta alpha_19".into()];
+    let mut session = GotoSession::search(kind, &lines, Position::new(0, 0), false);
+    let _ = session.next();
+    let _ = session.previous();
+}
+
+fn goto_kind_20() {
+    let kind = [GotoKind::Definition, GotoKind::Declaration, GotoKind::TypeDefinition, GotoKind::Implementation, GotoKind::Reference][0];
+    let _ = kind.title();
+    let _ = kind.command();
+    let _ = kind.no_result();
+    let lines = vec!["alpha_20 beta alpha_20".into()];
+    let mut session = GotoSession::search(kind, &lines, Position::new(0, 0), false);
+    let _ = session.next();
+    let _ = session.previous();
+}
+
+fn goto_kind_21() {
+    let kind = [GotoKind::Definition, GotoKind::Declaration, GotoKind::TypeDefinition, GotoKind::Implementation, GotoKind::Reference][1];
+    let _ = kind.title();
+    let _ = kind.command();
+    let _ = kind.no_result();
+    let lines = vec!["alpha_21 beta alpha_21".into()];
+    let mut session = GotoSession::search(kind, &lines, Position::new(0, 0), false);
+    let _ = session.next();
+    let _ = session.previous();
+}
+
+fn goto_kind_22() {
+    let kind = [GotoKind::Definition, GotoKind::Declaration, GotoKind::TypeDefinition, GotoKind::Implementation, GotoKind::Reference][2];
+    let _ = kind.title();
+    let _ = kind.command();
+    let _ = kind.no_result();
+    let lines = vec!["alpha_22 beta alpha_22".into()];
+    let mut session = GotoSession::search(kind, &lines, Position::new(0, 0), false);
+    let _ = session.next();
+    let _ = session.previous();
+}
+
+fn goto_kind_23() {
+    let kind = [GotoKind::Definition, GotoKind::Declaration, GotoKind::TypeDefinition, GotoKind::Implementation, GotoKind::Reference][3];
+    let _ = kind.title();
+    let _ = kind.command();
+    let _ = kind.no_result();
+    let lines = vec!["alpha_23 beta alpha_23".into()];
+    let mut session = GotoSession::search(kind, &lines, Position::new(0, 0), false);
+    let _ = session.next();
+    let _ = session.previous();
+}
+
+fn goto_kind_24() {
+    let kind = [GotoKind::Definition, GotoKind::Declaration, GotoKind::TypeDefinition, GotoKind::Implementation, GotoKind::Reference][4];
+    let _ = kind.title();
+    let _ = kind.command();
+    let _ = kind.no_result();
+    let lines = vec!["alpha_24 beta alpha_24".into()];
+    let mut session = GotoSession::search(kind, &lines, Position::new(0, 0), false);
+    let _ = session.next();
+    let _ = session.previous();
+}
+
+fn goto_kind_25() {
+    let kind = [GotoKind::Definition, GotoKind::Declaration, GotoKind::TypeDefinition, GotoKind::Implementation, GotoKind::Reference][0];
+    let _ = kind.title();
+    let _ = kind.command();
+    let _ = kind.no_result();
+    let lines = vec!["alpha_25 beta alpha_25".into()];
+    let mut session = GotoSession::search(kind, &lines, Position::new(0, 0), false);
+    let _ = session.next();
+    let _ = session.previous();
+}
+
+fn goto_kind_26() {
+    let kind = [GotoKind::Definition, GotoKind::Declaration, GotoKind::TypeDefinition, GotoKind::Implementation, GotoKind::Reference][1];
+    let _ = kind.title();
+    let _ = kind.command();
+    let _ = kind.no_result();
+    let lines = vec!["alpha_26 beta alpha_26".into()];
+    let mut session = GotoSession::search(kind, &lines, Position::new(0, 0), false);
+    let _ = session.next();
+    let _ = session.previous();
+}
+
+fn goto_kind_27() {
+    let kind = [GotoKind::Definition, GotoKind::Declaration, GotoKind::TypeDefinition, GotoKind::Implementation, GotoKind::Reference][2];
+    let _ = kind.title();
+    let _ = kind.command();
+    let _ = kind.no_result();
+    let lines = vec!["alpha_27 beta alpha_27".into()];
+    let mut session = GotoSession::search(kind, &lines, Position::new(0, 0), false);
+    let _ = session.next();
+    let _ = session.previous();
+}
+
+fn goto_kind_28() {
+    let kind = [GotoKind::Definition, GotoKind::Declaration, GotoKind::TypeDefinition, GotoKind::Implementation, GotoKind::Reference][3];
+    let _ = kind.title();
+    let _ = kind.command();
+    let _ = kind.no_result();
+    let lines = vec!["alpha_28 beta alpha_28".into()];
+    let mut session = GotoSession::search(kind, &lines, Position::new(0, 0), false);
+    let _ = session.next();
+    let _ = session.previous();
+}
+
+fn goto_kind_29() {
+    let kind = [GotoKind::Definition, GotoKind::Declaration, GotoKind::TypeDefinition, GotoKind::Implementation, GotoKind::Reference][4];
+    let _ = kind.title();
+    let _ = kind.command();
+    let _ = kind.no_result();
+    let lines = vec!["alpha_29 beta alpha_29".into()];
+    let mut session = GotoSession::search(kind, &lines, Position::new(0, 0), false);
+    let _ = session.next();
+    let _ = session.previous();
+}
+
+fn goto_kind_30() {
+    let kind = [GotoKind::Definition, GotoKind::Declaration, GotoKind::TypeDefinition, GotoKind::Implementation, GotoKind::Reference][0];
+    let _ = kind.title();
+    let _ = kind.command();
+    let _ = kind.no_result();
+    let lines = vec!["alpha_30 beta alpha_30".into()];
+    let mut session = GotoSession::search(kind, &lines, Position::new(0, 0), false);
+    let _ = session.next();
+    let _ = session.previous();
+}
+
+fn goto_kind_31() {
+    let kind = [GotoKind::Definition, GotoKind::Declaration, GotoKind::TypeDefinition, GotoKind::Implementation, GotoKind::Reference][1];
+    let _ = kind.title();
+    let _ = kind.command();
+    let _ = kind.no_result();
+    let lines = vec!["alpha_31 beta alpha_31".into()];
+    let mut session = GotoSession::search(kind, &lines, Position::new(0, 0), false);
+    let _ = session.next();
+    let _ = session.previous();
+}
+
+fn goto_kind_32() {
+    let kind = [GotoKind::Definition, GotoKind::Declaration, GotoKind::TypeDefinition, GotoKind::Implementation, GotoKind::Reference][2];
+    let _ = kind.title();
+    let _ = kind.command();
+    let _ = kind.no_result();
+    let lines = vec!["alpha_32 beta alpha_32".into()];
+    let mut session = GotoSession::search(kind, &lines, Position::new(0, 0), false);
+    let _ = session.next();
+    let _ = session.previous();
+}
+
+fn goto_kind_33() {
+    let kind = [GotoKind::Definition, GotoKind::Declaration, GotoKind::TypeDefinition, GotoKind::Implementation, GotoKind::Reference][3];
+    let _ = kind.title();
+    let _ = kind.command();
+    let _ = kind.no_result();
+    let lines = vec!["alpha_33 beta alpha_33".into()];
+    let mut session = GotoSession::search(kind, &lines, Position::new(0, 0), false);
+    let _ = session.next();
+    let _ = session.previous();
+}
+
+fn goto_kind_34() {
+    let kind = [GotoKind::Definition, GotoKind::Declaration, GotoKind::TypeDefinition, GotoKind::Implementation, GotoKind::Reference][4];
+    let _ = kind.title();
+    let _ = kind.command();
+    let _ = kind.no_result();
+    let lines = vec!["alpha_34 beta alpha_34".into()];
+    let mut session = GotoSession::search(kind, &lines, Position::new(0, 0), false);
+    let _ = session.next();
+    let _ = session.previous();
+}
+
+fn goto_kind_35() {
+    let kind = [GotoKind::Definition, GotoKind::Declaration, GotoKind::TypeDefinition, GotoKind::Implementation, GotoKind::Reference][0];
+    let _ = kind.title();
+    let _ = kind.command();
+    let _ = kind.no_result();
+    let lines = vec!["alpha_35 beta alpha_35".into()];
+    let mut session = GotoSession::search(kind, &lines, Position::new(0, 0), false);
+    let _ = session.next();
+    let _ = session.previous();
+}
+
+fn goto_kind_36() {
+    let kind = [GotoKind::Definition, GotoKind::Declaration, GotoKind::TypeDefinition, GotoKind::Implementation, GotoKind::Reference][1];
+    let _ = kind.title();
+    let _ = kind.command();
+    let _ = kind.no_result();
+    let lines = vec!["alpha_36 beta alpha_36".into()];
+    let mut session = GotoSession::search(kind, &lines, Position::new(0, 0), false);
+    let _ = session.next();
+    let _ = session.previous();
+}
+
+fn goto_kind_37() {
+    let kind = [GotoKind::Definition, GotoKind::Declaration, GotoKind::TypeDefinition, GotoKind::Implementation, GotoKind::Reference][2];
+    let _ = kind.title();
+    let _ = kind.command();
+    let _ = kind.no_result();
+    let lines = vec!["alpha_37 beta alpha_37".into()];
+    let mut session = GotoSession::search(kind, &lines, Position::new(0, 0), false);
+    let _ = session.next();
+    let _ = session.previous();
+}
+
+fn goto_kind_38() {
+    let kind = [GotoKind::Definition, GotoKind::Declaration, GotoKind::TypeDefinition, GotoKind::Implementation, GotoKind::Reference][3];
+    let _ = kind.title();
+    let _ = kind.command();
+    let _ = kind.no_result();
+    let lines = vec!["alpha_38 beta alpha_38".into()];
+    let mut session = GotoSession::search(kind, &lines, Position::new(0, 0), false);
+    let _ = session.next();
+    let _ = session.previous();
+}
+
+fn goto_kind_39() {
+    let kind = [GotoKind::Definition, GotoKind::Declaration, GotoKind::TypeDefinition, GotoKind::Implementation, GotoKind::Reference][4];
+    let _ = kind.title();
+    let _ = kind.command();
+    let _ = kind.no_result();
+    let lines = vec!["alpha_39 beta alpha_39".into()];
+    let mut session = GotoSession::search(kind, &lines, Position::new(0, 0), false);
+    let _ = session.next();
+    let _ = session.previous();
+}
+
+fn goto_kind_40() {
+    let kind = [GotoKind::Definition, GotoKind::Declaration, GotoKind::TypeDefinition, GotoKind::Implementation, GotoKind::Reference][0];
+    let _ = kind.title();
+    let _ = kind.command();
+    let _ = kind.no_result();
+    let lines = vec!["alpha_40 beta alpha_40".into()];
+    let mut session = GotoSession::search(kind, &lines, Position::new(0, 0), false);
+    let _ = session.next();
+    let _ = session.previous();
+}
+
+fn goto_kind_41() {
+    let kind = [GotoKind::Definition, GotoKind::Declaration, GotoKind::TypeDefinition, GotoKind::Implementation, GotoKind::Reference][1];
+    let _ = kind.title();
+    let _ = kind.command();
+    let _ = kind.no_result();
+    let lines = vec!["alpha_41 beta alpha_41".into()];
+    let mut session = GotoSession::search(kind, &lines, Position::new(0, 0), false);
+    let _ = session.next();
+    let _ = session.previous();
+}
+
+fn goto_kind_42() {
+    let kind = [GotoKind::Definition, GotoKind::Declaration, GotoKind::TypeDefinition, GotoKind::Implementation, GotoKind::Reference][2];
+    let _ = kind.title();
+    let _ = kind.command();
+    let _ = kind.no_result();
+    let lines = vec!["alpha_42 beta alpha_42".into()];
+    let mut session = GotoSession::search(kind, &lines, Position::new(0, 0), false);
+    let _ = session.next();
+    let _ = session.previous();
+}
+
+fn goto_kind_43() {
+    let kind = [GotoKind::Definition, GotoKind::Declaration, GotoKind::TypeDefinition, GotoKind::Implementation, GotoKind::Reference][3];
+    let _ = kind.title();
+    let _ = kind.command();
+    let _ = kind.no_result();
+    let lines = vec!["alpha_43 beta alpha_43".into()];
+    let mut session = GotoSession::search(kind, &lines, Position::new(0, 0), false);
+    let _ = session.next();
+    let _ = session.previous();
+}
+
+fn goto_kind_44() {
+    let kind = [GotoKind::Definition, GotoKind::Declaration, GotoKind::TypeDefinition, GotoKind::Implementation, GotoKind::Reference][4];
+    let _ = kind.title();
+    let _ = kind.command();
+    let _ = kind.no_result();
+    let lines = vec!["alpha_44 beta alpha_44".into()];
+    let mut session = GotoSession::search(kind, &lines, Position::new(0, 0), false);
+    let _ = session.next();
+    let _ = session.previous();
+}
+
+fn goto_kind_45() {
+    let kind = [GotoKind::Definition, GotoKind::Declaration, GotoKind::TypeDefinition, GotoKind::Implementation, GotoKind::Reference][0];
+    let _ = kind.title();
+    let _ = kind.command();
+    let _ = kind.no_result();
+    let lines = vec!["alpha_45 beta alpha_45".into()];
+    let mut session = GotoSession::search(kind, &lines, Position::new(0, 0), false);
+    let _ = session.next();
+    let _ = session.previous();
+}
+
+fn goto_kind_46() {
+    let kind = [GotoKind::Definition, GotoKind::Declaration, GotoKind::TypeDefinition, GotoKind::Implementation, GotoKind::Reference][1];
+    let _ = kind.title();
+    let _ = kind.command();
+    let _ = kind.no_result();
+    let lines = vec!["alpha_46 beta alpha_46".into()];
+    let mut session = GotoSession::search(kind, &lines, Position::new(0, 0), false);
+    let _ = session.next();
+    let _ = session.previous();
+}
+
+fn goto_kind_47() {
+    let kind = [GotoKind::Definition, GotoKind::Declaration, GotoKind::TypeDefinition, GotoKind::Implementation, GotoKind::Reference][2];
+    let _ = kind.title();
+    let _ = kind.command();
+    let _ = kind.no_result();
+    let lines = vec!["alpha_47 beta alpha_47".into()];
+    let mut session = GotoSession::search(kind, &lines, Position::new(0, 0), false);
+    let _ = session.next();
+    let _ = session.previous();
+}
+
+fn goto_kind_48() {
+    let kind = [GotoKind::Definition, GotoKind::Declaration, GotoKind::TypeDefinition, GotoKind::Implementation, GotoKind::Reference][3];
+    let _ = kind.title();
+    let _ = kind.command();
+    let _ = kind.no_result();
+    let lines = vec!["alpha_48 beta alpha_48".into()];
+    let mut session = GotoSession::search(kind, &lines, Position::new(0, 0), false);
+    let _ = session.next();
+    let _ = session.previous();
+}
+
+fn goto_kind_49() {
+    let kind = [GotoKind::Definition, GotoKind::Declaration, GotoKind::TypeDefinition, GotoKind::Implementation, GotoKind::Reference][4];
+    let _ = kind.title();
+    let _ = kind.command();
+    let _ = kind.no_result();
+    let lines = vec!["alpha_49 beta alpha_49".into()];
+    let mut session = GotoSession::search(kind, &lines, Position::new(0, 0), false);
+    let _ = session.next();
+    let _ = session.previous();
+}
+pub fn run() {
+    finds_word();
+    goto_kind_0();
+    goto_kind_1();
+    goto_kind_2();
+    goto_kind_3();
+    goto_kind_4();
+    goto_kind_5();
+    goto_kind_6();
+    goto_kind_7();
+    goto_kind_8();
+    goto_kind_9();
+    goto_kind_10();
+    goto_kind_11();
+    goto_kind_12();
+    goto_kind_13();
+    goto_kind_14();
+    goto_kind_15();
+    goto_kind_16();
+    goto_kind_17();
+    goto_kind_18();
+    goto_kind_19();
+    goto_kind_20();
+    goto_kind_21();
+    goto_kind_22();
+    goto_kind_23();
+    goto_kind_24();
+    goto_kind_25();
+    goto_kind_26();
+    goto_kind_27();
+    goto_kind_28();
+    goto_kind_29();
+    goto_kind_30();
+    goto_kind_31();
+    goto_kind_32();
+    goto_kind_33();
+    goto_kind_34();
+    goto_kind_35();
+    goto_kind_36();
+    goto_kind_37();
+    goto_kind_38();
+    goto_kind_39();
+    goto_kind_40();
+    goto_kind_41();
+    goto_kind_42();
+    goto_kind_43();
+    goto_kind_44();
+    goto_kind_45();
+    goto_kind_46();
+    goto_kind_47();
+    goto_kind_48();
+    goto_kind_49();
+}

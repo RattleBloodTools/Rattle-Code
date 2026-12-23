@@ -1,0 +1,693 @@
+use super::*;
+use crate::search_query::PatternInfo;
+use crate::search_view_model::{SearchField, SearchView};
+use std::fs;
+use std::path::PathBuf;
+
+fn temp_ws(name: &str) -> PathBuf {
+    let dir = std::env::temp_dir().join(format!("rattle-ws-search-{}-{name}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).expect("ws");
+    dir
+}
+
+fn write_file(root: &PathBuf, rel: &str, body: &str) {
+    let path = root.join(rel);
+    if let Some(parent) = path.parent() { let _ = fs::create_dir_all(parent); }
+    fs::write(path, body).expect("write");
+}
+
+fn finds_literal() {
+    let root = temp_ws("lit");
+    write_file(&root, "a.rs", "fn hello() {}\nfn world() {}\n");
+    write_file(&root, "b.rs", "fn other() {}\n");
+    let request = WorkspaceSearchRequest {
+        root: root.clone(),
+        pattern: PatternInfo { pattern: "hello".into(), is_reg_exp: false, is_case_sensitive: false, is_word_match: false, ..PatternInfo::default() },
+        include: String::new(),
+        exclude: String::new(),
+        max_results: 100,
+    };
+    let complete = run_workspace_search(&request).expect("search");
+    assert!(!complete.result.files.is_empty());
+    let mut view = SearchView::new();
+    apply_to_view(&mut view, complete);
+    let _ = fs::remove_dir_all(&root);
+}
+
+fn empty_pattern_is_empty() {
+    let request = WorkspaceSearchRequest {
+        root: PathBuf::from("."),
+        pattern: PatternInfo { pattern: String::new(), ..PatternInfo::default() },
+        include: String::new(),
+        exclude: String::new(),
+        max_results: 10,
+    };
+    let complete = run_workspace_search(&request).expect("empty");
+    assert!(complete.result.files.is_empty());
+}
+
+fn search_file_0() {
+    let root = temp_ws("f0");
+    write_file(&root, "src/f0.rs", "token_0 appears here\nsecond line\n");
+    let request = WorkspaceSearchRequest {
+        root: root.clone(),
+        pattern: PatternInfo { pattern: "token_0".into(), is_reg_exp: false, is_case_sensitive: false, is_word_match: false, ..PatternInfo::default() },
+        include: String::new(),
+        exclude: String::new(),
+        max_results: 50,
+    };
+    let complete = run_workspace_search(&request).expect("ok");
+    assert_eq!(complete.result.files.len(), 1);
+    let _ = fs::remove_dir_all(&root);
+}
+
+fn search_file_1() {
+    let root = temp_ws("f1");
+    write_file(&root, "src/f1.rs", "token_1 appears here\nsecond line\n");
+    let request = WorkspaceSearchRequest {
+        root: root.clone(),
+        pattern: PatternInfo { pattern: "token_1".into(), is_reg_exp: false, is_case_sensitive: false, is_word_match: false, ..PatternInfo::default() },
+        include: String::new(),
+        exclude: String::new(),
+        max_results: 50,
+    };
+    let complete = run_workspace_search(&request).expect("ok");
+    assert_eq!(complete.result.files.len(), 1);
+    let _ = fs::remove_dir_all(&root);
+}
+
+fn search_file_2() {
+    let root = temp_ws("f2");
+    write_file(&root, "src/f2.rs", "token_2 appears here\nsecond line\n");
+    let request = WorkspaceSearchRequest {
+        root: root.clone(),
+        pattern: PatternInfo { pattern: "token_2".into(), is_reg_exp: false, is_case_sensitive: false, is_word_match: false, ..PatternInfo::default() },
+        include: String::new(),
+        exclude: String::new(),
+        max_results: 50,
+    };
+    let complete = run_workspace_search(&request).expect("ok");
+    assert_eq!(complete.result.files.len(), 1);
+    let _ = fs::remove_dir_all(&root);
+}
+
+fn search_file_3() {
+    let root = temp_ws("f3");
+    write_file(&root, "src/f3.rs", "token_3 appears here\nsecond line\n");
+    let request = WorkspaceSearchRequest {
+        root: root.clone(),
+        pattern: PatternInfo { pattern: "token_3".into(), is_reg_exp: false, is_case_sensitive: false, is_word_match: false, ..PatternInfo::default() },
+        include: String::new(),
+        exclude: String::new(),
+        max_results: 50,
+    };
+    let complete = run_workspace_search(&request).expect("ok");
+    assert_eq!(complete.result.files.len(), 1);
+    let _ = fs::remove_dir_all(&root);
+}
+
+fn search_file_4() {
+    let root = temp_ws("f4");
+    write_file(&root, "src/f4.rs", "token_4 appears here\nsecond line\n");
+    let request = WorkspaceSearchRequest {
+        root: root.clone(),
+        pattern: PatternInfo { pattern: "token_4".into(), is_reg_exp: false, is_case_sensitive: false, is_word_match: false, ..PatternInfo::default() },
+        include: String::new(),
+        exclude: String::new(),
+        max_results: 50,
+    };
+    let complete = run_workspace_search(&request).expect("ok");
+    assert_eq!(complete.result.files.len(), 1);
+    let _ = fs::remove_dir_all(&root);
+}
+
+fn search_file_5() {
+    let root = temp_ws("f5");
+    write_file(&root, "src/f5.rs", "token_5 appears here\nsecond line\n");
+    let request = WorkspaceSearchRequest {
+        root: root.clone(),
+        pattern: PatternInfo { pattern: "token_5".into(), is_reg_exp: false, is_case_sensitive: false, is_word_match: false, ..PatternInfo::default() },
+        include: String::new(),
+        exclude: String::new(),
+        max_results: 50,
+    };
+    let complete = run_workspace_search(&request).expect("ok");
+    assert_eq!(complete.result.files.len(), 1);
+    let _ = fs::remove_dir_all(&root);
+}
+
+fn search_file_6() {
+    let root = temp_ws("f6");
+    write_file(&root, "src/f6.rs", "token_6 appears here\nsecond line\n");
+    let request = WorkspaceSearchRequest {
+        root: root.clone(),
+        pattern: PatternInfo { pattern: "token_6".into(), is_reg_exp: false, is_case_sensitive: false, is_word_match: false, ..PatternInfo::default() },
+        include: String::new(),
+        exclude: String::new(),
+        max_results: 50,
+    };
+    let complete = run_workspace_search(&request).expect("ok");
+    assert_eq!(complete.result.files.len(), 1);
+    let _ = fs::remove_dir_all(&root);
+}
+
+fn search_file_7() {
+    let root = temp_ws("f7");
+    write_file(&root, "src/f7.rs", "token_7 appears here\nsecond line\n");
+    let request = WorkspaceSearchRequest {
+        root: root.clone(),
+        pattern: PatternInfo { pattern: "token_7".into(), is_reg_exp: false, is_case_sensitive: false, is_word_match: false, ..PatternInfo::default() },
+        include: String::new(),
+        exclude: String::new(),
+        max_results: 50,
+    };
+    let complete = run_workspace_search(&request).expect("ok");
+    assert_eq!(complete.result.files.len(), 1);
+    let _ = fs::remove_dir_all(&root);
+}
+
+fn search_file_8() {
+    let root = temp_ws("f8");
+    write_file(&root, "src/f8.rs", "token_8 appears here\nsecond line\n");
+    let request = WorkspaceSearchRequest {
+        root: root.clone(),
+        pattern: PatternInfo { pattern: "token_8".into(), is_reg_exp: false, is_case_sensitive: false, is_word_match: false, ..PatternInfo::default() },
+        include: String::new(),
+        exclude: String::new(),
+        max_results: 50,
+    };
+    let complete = run_workspace_search(&request).expect("ok");
+    assert_eq!(complete.result.files.len(), 1);
+    let _ = fs::remove_dir_all(&root);
+}
+
+fn search_file_9() {
+    let root = temp_ws("f9");
+    write_file(&root, "src/f9.rs", "token_9 appears here\nsecond line\n");
+    let request = WorkspaceSearchRequest {
+        root: root.clone(),
+        pattern: PatternInfo { pattern: "token_9".into(), is_reg_exp: false, is_case_sensitive: false, is_word_match: false, ..PatternInfo::default() },
+        include: String::new(),
+        exclude: String::new(),
+        max_results: 50,
+    };
+    let complete = run_workspace_search(&request).expect("ok");
+    assert_eq!(complete.result.files.len(), 1);
+    let _ = fs::remove_dir_all(&root);
+}
+
+fn search_file_10() {
+    let root = temp_ws("f10");
+    write_file(&root, "src/f10.rs", "token_10 appears here\nsecond line\n");
+    let request = WorkspaceSearchRequest {
+        root: root.clone(),
+        pattern: PatternInfo { pattern: "token_10".into(), is_reg_exp: false, is_case_sensitive: false, is_word_match: false, ..PatternInfo::default() },
+        include: String::new(),
+        exclude: String::new(),
+        max_results: 50,
+    };
+    let complete = run_workspace_search(&request).expect("ok");
+    assert_eq!(complete.result.files.len(), 1);
+    let _ = fs::remove_dir_all(&root);
+}
+
+fn search_file_11() {
+    let root = temp_ws("f11");
+    write_file(&root, "src/f11.rs", "token_11 appears here\nsecond line\n");
+    let request = WorkspaceSearchRequest {
+        root: root.clone(),
+        pattern: PatternInfo { pattern: "token_11".into(), is_reg_exp: false, is_case_sensitive: false, is_word_match: false, ..PatternInfo::default() },
+        include: String::new(),
+        exclude: String::new(),
+        max_results: 50,
+    };
+    let complete = run_workspace_search(&request).expect("ok");
+    assert_eq!(complete.result.files.len(), 1);
+    let _ = fs::remove_dir_all(&root);
+}
+
+fn search_file_12() {
+    let root = temp_ws("f12");
+    write_file(&root, "src/f12.rs", "token_12 appears here\nsecond line\n");
+    let request = WorkspaceSearchRequest {
+        root: root.clone(),
+        pattern: PatternInfo { pattern: "token_12".into(), is_reg_exp: false, is_case_sensitive: false, is_word_match: false, ..PatternInfo::default() },
+        include: String::new(),
+        exclude: String::new(),
+        max_results: 50,
+    };
+    let complete = run_workspace_search(&request).expect("ok");
+    assert_eq!(complete.result.files.len(), 1);
+    let _ = fs::remove_dir_all(&root);
+}
+
+fn search_file_13() {
+    let root = temp_ws("f13");
+    write_file(&root, "src/f13.rs", "token_13 appears here\nsecond line\n");
+    let request = WorkspaceSearchRequest {
+        root: root.clone(),
+        pattern: PatternInfo { pattern: "token_13".into(), is_reg_exp: false, is_case_sensitive: false, is_word_match: false, ..PatternInfo::default() },
+        include: String::new(),
+        exclude: String::new(),
+        max_results: 50,
+    };
+    let complete = run_workspace_search(&request).expect("ok");
+    assert_eq!(complete.result.files.len(), 1);
+    let _ = fs::remove_dir_all(&root);
+}
+
+fn search_file_14() {
+    let root = temp_ws("f14");
+    write_file(&root, "src/f14.rs", "token_14 appears here\nsecond line\n");
+    let request = WorkspaceSearchRequest {
+        root: root.clone(),
+        pattern: PatternInfo { pattern: "token_14".into(), is_reg_exp: false, is_case_sensitive: false, is_word_match: false, ..PatternInfo::default() },
+        include: String::new(),
+        exclude: String::new(),
+        max_results: 50,
+    };
+    let complete = run_workspace_search(&request).expect("ok");
+    assert_eq!(complete.result.files.len(), 1);
+    let _ = fs::remove_dir_all(&root);
+}
+
+fn search_file_15() {
+    let root = temp_ws("f15");
+    write_file(&root, "src/f15.rs", "token_15 appears here\nsecond line\n");
+    let request = WorkspaceSearchRequest {
+        root: root.clone(),
+        pattern: PatternInfo { pattern: "token_15".into(), is_reg_exp: false, is_case_sensitive: false, is_word_match: false, ..PatternInfo::default() },
+        include: String::new(),
+        exclude: String::new(),
+        max_results: 50,
+    };
+    let complete = run_workspace_search(&request).expect("ok");
+    assert_eq!(complete.result.files.len(), 1);
+    let _ = fs::remove_dir_all(&root);
+}
+
+fn search_file_16() {
+    let root = temp_ws("f16");
+    write_file(&root, "src/f16.rs", "token_16 appears here\nsecond line\n");
+    let request = WorkspaceSearchRequest {
+        root: root.clone(),
+        pattern: PatternInfo { pattern: "token_16".into(), is_reg_exp: false, is_case_sensitive: false, is_word_match: false, ..PatternInfo::default() },
+        include: String::new(),
+        exclude: String::new(),
+        max_results: 50,
+    };
+    let complete = run_workspace_search(&request).expect("ok");
+    assert_eq!(complete.result.files.len(), 1);
+    let _ = fs::remove_dir_all(&root);
+}
+
+fn search_file_17() {
+    let root = temp_ws("f17");
+    write_file(&root, "src/f17.rs", "token_17 appears here\nsecond line\n");
+    let request = WorkspaceSearchRequest {
+        root: root.clone(),
+        pattern: PatternInfo { pattern: "token_17".into(), is_reg_exp: false, is_case_sensitive: false, is_word_match: false, ..PatternInfo::default() },
+        include: String::new(),
+        exclude: String::new(),
+        max_results: 50,
+    };
+    let complete = run_workspace_search(&request).expect("ok");
+    assert_eq!(complete.result.files.len(), 1);
+    let _ = fs::remove_dir_all(&root);
+}
+
+fn search_file_18() {
+    let root = temp_ws("f18");
+    write_file(&root, "src/f18.rs", "token_18 appears here\nsecond line\n");
+    let request = WorkspaceSearchRequest {
+        root: root.clone(),
+        pattern: PatternInfo { pattern: "token_18".into(), is_reg_exp: false, is_case_sensitive: false, is_word_match: false, ..PatternInfo::default() },
+        include: String::new(),
+        exclude: String::new(),
+        max_results: 50,
+    };
+    let complete = run_workspace_search(&request).expect("ok");
+    assert_eq!(complete.result.files.len(), 1);
+    let _ = fs::remove_dir_all(&root);
+}
+
+fn search_file_19() {
+    let root = temp_ws("f19");
+    write_file(&root, "src/f19.rs", "token_19 appears here\nsecond line\n");
+    let request = WorkspaceSearchRequest {
+        root: root.clone(),
+        pattern: PatternInfo { pattern: "token_19".into(), is_reg_exp: false, is_case_sensitive: false, is_word_match: false, ..PatternInfo::default() },
+        include: String::new(),
+        exclude: String::new(),
+        max_results: 50,
+    };
+    let complete = run_workspace_search(&request).expect("ok");
+    assert_eq!(complete.result.files.len(), 1);
+    let _ = fs::remove_dir_all(&root);
+}
+
+fn search_file_20() {
+    let root = temp_ws("f20");
+    write_file(&root, "src/f20.rs", "token_20 appears here\nsecond line\n");
+    let request = WorkspaceSearchRequest {
+        root: root.clone(),
+        pattern: PatternInfo { pattern: "token_20".into(), is_reg_exp: false, is_case_sensitive: false, is_word_match: false, ..PatternInfo::default() },
+        include: String::new(),
+        exclude: String::new(),
+        max_results: 50,
+    };
+    let complete = run_workspace_search(&request).expect("ok");
+    assert_eq!(complete.result.files.len(), 1);
+    let _ = fs::remove_dir_all(&root);
+}
+
+fn search_file_21() {
+    let root = temp_ws("f21");
+    write_file(&root, "src/f21.rs", "token_21 appears here\nsecond line\n");
+    let request = WorkspaceSearchRequest {
+        root: root.clone(),
+        pattern: PatternInfo { pattern: "token_21".into(), is_reg_exp: false, is_case_sensitive: false, is_word_match: false, ..PatternInfo::default() },
+        include: String::new(),
+        exclude: String::new(),
+        max_results: 50,
+    };
+    let complete = run_workspace_search(&request).expect("ok");
+    assert_eq!(complete.result.files.len(), 1);
+    let _ = fs::remove_dir_all(&root);
+}
+
+fn search_file_22() {
+    let root = temp_ws("f22");
+    write_file(&root, "src/f22.rs", "token_22 appears here\nsecond line\n");
+    let request = WorkspaceSearchRequest {
+        root: root.clone(),
+        pattern: PatternInfo { pattern: "token_22".into(), is_reg_exp: false, is_case_sensitive: false, is_word_match: false, ..PatternInfo::default() },
+        include: String::new(),
+        exclude: String::new(),
+        max_results: 50,
+    };
+    let complete = run_workspace_search(&request).expect("ok");
+    assert_eq!(complete.result.files.len(), 1);
+    let _ = fs::remove_dir_all(&root);
+}
+
+fn search_file_23() {
+    let root = temp_ws("f23");
+    write_file(&root, "src/f23.rs", "token_23 appears here\nsecond line\n");
+    let request = WorkspaceSearchRequest {
+        root: root.clone(),
+        pattern: PatternInfo { pattern: "token_23".into(), is_reg_exp: false, is_case_sensitive: false, is_word_match: false, ..PatternInfo::default() },
+        include: String::new(),
+        exclude: String::new(),
+        max_results: 50,
+    };
+    let complete = run_workspace_search(&request).expect("ok");
+    assert_eq!(complete.result.files.len(), 1);
+    let _ = fs::remove_dir_all(&root);
+}
+
+fn search_file_24() {
+    let root = temp_ws("f24");
+    write_file(&root, "src/f24.rs", "token_24 appears here\nsecond line\n");
+    let request = WorkspaceSearchRequest {
+        root: root.clone(),
+        pattern: PatternInfo { pattern: "token_24".into(), is_reg_exp: false, is_case_sensitive: false, is_word_match: false, ..PatternInfo::default() },
+        include: String::new(),
+        exclude: String::new(),
+        max_results: 50,
+    };
+    let complete = run_workspace_search(&request).expect("ok");
+    assert_eq!(complete.result.files.len(), 1);
+    let _ = fs::remove_dir_all(&root);
+}
+
+fn search_file_25() {
+    let root = temp_ws("f25");
+    write_file(&root, "src/f25.rs", "token_25 appears here\nsecond line\n");
+    let request = WorkspaceSearchRequest {
+        root: root.clone(),
+        pattern: PatternInfo { pattern: "token_25".into(), is_reg_exp: false, is_case_sensitive: false, is_word_match: false, ..PatternInfo::default() },
+        include: String::new(),
+        exclude: String::new(),
+        max_results: 50,
+    };
+    let complete = run_workspace_search(&request).expect("ok");
+    assert_eq!(complete.result.files.len(), 1);
+    let _ = fs::remove_dir_all(&root);
+}
+
+fn search_file_26() {
+    let root = temp_ws("f26");
+    write_file(&root, "src/f26.rs", "token_26 appears here\nsecond line\n");
+    let request = WorkspaceSearchRequest {
+        root: root.clone(),
+        pattern: PatternInfo { pattern: "token_26".into(), is_reg_exp: false, is_case_sensitive: false, is_word_match: false, ..PatternInfo::default() },
+        include: String::new(),
+        exclude: String::new(),
+        max_results: 50,
+    };
+    let complete = run_workspace_search(&request).expect("ok");
+    assert_eq!(complete.result.files.len(), 1);
+    let _ = fs::remove_dir_all(&root);
+}
+
+fn search_file_27() {
+    let root = temp_ws("f27");
+    write_file(&root, "src/f27.rs", "token_27 appears here\nsecond line\n");
+    let request = WorkspaceSearchRequest {
+        root: root.clone(),
+        pattern: PatternInfo { pattern: "token_27".into(), is_reg_exp: false, is_case_sensitive: false, is_word_match: false, ..PatternInfo::default() },
+        include: String::new(),
+        exclude: String::new(),
+        max_results: 50,
+    };
+    let complete = run_workspace_search(&request).expect("ok");
+    assert_eq!(complete.result.files.len(), 1);
+    let _ = fs::remove_dir_all(&root);
+}
+
+fn search_file_28() {
+    let root = temp_ws("f28");
+    write_file(&root, "src/f28.rs", "token_28 appears here\nsecond line\n");
+    let request = WorkspaceSearchRequest {
+        root: root.clone(),
+        pattern: PatternInfo { pattern: "token_28".into(), is_reg_exp: false, is_case_sensitive: false, is_word_match: false, ..PatternInfo::default() },
+        include: String::new(),
+        exclude: String::new(),
+        max_results: 50,
+    };
+    let complete = run_workspace_search(&request).expect("ok");
+    assert_eq!(complete.result.files.len(), 1);
+    let _ = fs::remove_dir_all(&root);
+}
+
+fn search_file_29() {
+    let root = temp_ws("f29");
+    write_file(&root, "src/f29.rs", "token_29 appears here\nsecond line\n");
+    let request = WorkspaceSearchRequest {
+        root: root.clone(),
+        pattern: PatternInfo { pattern: "token_29".into(), is_reg_exp: false, is_case_sensitive: false, is_word_match: false, ..PatternInfo::default() },
+        include: String::new(),
+        exclude: String::new(),
+        max_results: 50,
+    };
+    let complete = run_workspace_search(&request).expect("ok");
+    assert_eq!(complete.result.files.len(), 1);
+    let _ = fs::remove_dir_all(&root);
+}
+
+fn search_file_30() {
+    let root = temp_ws("f30");
+    write_file(&root, "src/f30.rs", "token_30 appears here\nsecond line\n");
+    let request = WorkspaceSearchRequest {
+        root: root.clone(),
+        pattern: PatternInfo { pattern: "token_30".into(), is_reg_exp: false, is_case_sensitive: false, is_word_match: false, ..PatternInfo::default() },
+        include: String::new(),
+        exclude: String::new(),
+        max_results: 50,
+    };
+    let complete = run_workspace_search(&request).expect("ok");
+    assert_eq!(complete.result.files.len(), 1);
+    let _ = fs::remove_dir_all(&root);
+}
+
+fn search_file_31() {
+    let root = temp_ws("f31");
+    write_file(&root, "src/f31.rs", "token_31 appears here\nsecond line\n");
+    let request = WorkspaceSearchRequest {
+        root: root.clone(),
+        pattern: PatternInfo { pattern: "token_31".into(), is_reg_exp: false, is_case_sensitive: false, is_word_match: false, ..PatternInfo::default() },
+        include: String::new(),
+        exclude: String::new(),
+        max_results: 50,
+    };
+    let complete = run_workspace_search(&request).expect("ok");
+    assert_eq!(complete.result.files.len(), 1);
+    let _ = fs::remove_dir_all(&root);
+}
+
+fn search_file_32() {
+    let root = temp_ws("f32");
+    write_file(&root, "src/f32.rs", "token_32 appears here\nsecond line\n");
+    let request = WorkspaceSearchRequest {
+        root: root.clone(),
+        pattern: PatternInfo { pattern: "token_32".into(), is_reg_exp: false, is_case_sensitive: false, is_word_match: false, ..PatternInfo::default() },
+        include: String::new(),
+        exclude: String::new(),
+        max_results: 50,
+    };
+    let complete = run_workspace_search(&request).expect("ok");
+    assert_eq!(complete.result.files.len(), 1);
+    let _ = fs::remove_dir_all(&root);
+}
+
+fn search_file_33() {
+    let root = temp_ws("f33");
+    write_file(&root, "src/f33.rs", "token_33 appears here\nsecond line\n");
+    let request = WorkspaceSearchRequest {
+        root: root.clone(),
+        pattern: PatternInfo { pattern: "token_33".into(), is_reg_exp: false, is_case_sensitive: false, is_word_match: false, ..PatternInfo::default() },
+        include: String::new(),
+        exclude: String::new(),
+        max_results: 50,
+    };
+    let complete = run_workspace_search(&request).expect("ok");
+    assert_eq!(complete.result.files.len(), 1);
+    let _ = fs::remove_dir_all(&root);
+}
+
+fn search_file_34() {
+    let root = temp_ws("f34");
+    write_file(&root, "src/f34.rs", "token_34 appears here\nsecond line\n");
+    let request = WorkspaceSearchRequest {
+        root: root.clone(),
+        pattern: PatternInfo { pattern: "token_34".into(), is_reg_exp: false, is_case_sensitive: false, is_word_match: false, ..PatternInfo::default() },
+        include: String::new(),
+        exclude: String::new(),
+        max_results: 50,
+    };
+    let complete = run_workspace_search(&request).expect("ok");
+    assert_eq!(complete.result.files.len(), 1);
+    let _ = fs::remove_dir_all(&root);
+}
+
+fn search_file_35() {
+    let root = temp_ws("f35");
+    write_file(&root, "src/f35.rs", "token_35 appears here\nsecond line\n");
+    let request = WorkspaceSearchRequest {
+        root: root.clone(),
+        pattern: PatternInfo { pattern: "token_35".into(), is_reg_exp: false, is_case_sensitive: false, is_word_match: false, ..PatternInfo::default() },
+        include: String::new(),
+        exclude: String::new(),
+        max_results: 50,
+    };
+    let complete = run_workspace_search(&request).expect("ok");
+    assert_eq!(complete.result.files.len(), 1);
+    let _ = fs::remove_dir_all(&root);
+}
+
+fn search_file_36() {
+    let root = temp_ws("f36");
+    write_file(&root, "src/f36.rs", "token_36 appears here\nsecond line\n");
+    let request = WorkspaceSearchRequest {
+        root: root.clone(),
+        pattern: PatternInfo { pattern: "token_36".into(), is_reg_exp: false, is_case_sensitive: false, is_word_match: false, ..PatternInfo::default() },
+        include: String::new(),
+        exclude: String::new(),
+        max_results: 50,
+    };
+    let complete = run_workspace_search(&request).expect("ok");
+    assert_eq!(complete.result.files.len(), 1);
+    let _ = fs::remove_dir_all(&root);
+}
+
+fn search_file_37() {
+    let root = temp_ws("f37");
+    write_file(&root, "src/f37.rs", "token_37 appears here\nsecond line\n");
+    let request = WorkspaceSearchRequest {
+        root: root.clone(),
+        pattern: PatternInfo { pattern: "token_37".into(), is_reg_exp: false, is_case_sensitive: false, is_word_match: false, ..PatternInfo::default() },
+        include: String::new(),
+        exclude: String::new(),
+        max_results: 50,
+    };
+    let complete = run_workspace_search(&request).expect("ok");
+    assert_eq!(complete.result.files.len(), 1);
+    let _ = fs::remove_dir_all(&root);
+}
+
+fn search_file_38() {
+    let root = temp_ws("f38");
+    write_file(&root, "src/f38.rs", "token_38 appears here\nsecond line\n");
+    let request = WorkspaceSearchRequest {
+        root: root.clone(),
+        pattern: PatternInfo { pattern: "token_38".into(), is_reg_exp: false, is_case_sensitive: false, is_word_match: false, ..PatternInfo::default() },
+        include: String::new(),
+        exclude: String::new(),
+        max_results: 50,
+    };
+    let complete = run_workspace_search(&request).expect("ok");
+    assert_eq!(complete.result.files.len(), 1);
+    let _ = fs::remove_dir_all(&root);
+}
+
+fn search_file_39() {
+    let root = temp_ws("f39");
+    write_file(&root, "src/f39.rs", "token_39 appears here\nsecond line\n");
+    let request = WorkspaceSearchRequest {
+        root: root.clone(),
+        pattern: PatternInfo { pattern: "token_39".into(), is_reg_exp: false, is_case_sensitive: false, is_word_match: false, ..PatternInfo::default() },
+        include: String::new(),
+        exclude: String::new(),
+        max_results: 50,
+    };
+    let complete = run_workspace_search(&request).expect("ok");
+    assert_eq!(complete.result.files.len(), 1);
+    let _ = fs::remove_dir_all(&root);
+}
+
+pub fn run() {
+    finds_literal();
+    empty_pattern_is_empty();
+    search_file_0();
+    search_file_1();
+    search_file_2();
+    search_file_3();
+    search_file_4();
+    search_file_5();
+    search_file_6();
+    search_file_7();
+    search_file_8();
+    search_file_9();
+    search_file_10();
+    search_file_11();
+    search_file_12();
+    search_file_13();
+    search_file_14();
+    search_file_15();
+    search_file_16();
+    search_file_17();
+    search_file_18();
+    search_file_19();
+    search_file_20();
+    search_file_21();
+    search_file_22();
+    search_file_23();
+    search_file_24();
+    search_file_25();
+    search_file_26();
+    search_file_27();
+    search_file_28();
+    search_file_29();
+    search_file_30();
+    search_file_31();
+    search_file_32();
+    search_file_33();
+    search_file_34();
+    search_file_35();
+    search_file_36();
+    search_file_37();
+    search_file_38();
+    search_file_39();
+}

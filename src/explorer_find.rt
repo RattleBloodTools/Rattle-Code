@@ -1,0 +1,263 @@
+//! The Explorer's find widget: abstractTree.ts `FindWidget` / `FindController` and explorerViewer.ts
+//! `ExplorerFindProvider`.
+//!
+//! Adapted from RSCode `native/crates/app/src/workbench/explorer_find.rs`. The original runs ripgrep
+//! after a 250 ms throttle. This port scores file and folder names with the same fuzzy / contiguous
+//! rules so the native window can filter the tree without a host process.
+
+use std::collections::HashSet;
+use std::path::{Path, PathBuf};
+
+use crate::filters::{FuzzyScoreOptions, create_matches, fuzzy_score, matches_contiguous_sub_string};
+use crate::history::HistoryNavigator;
+use crate::input_box::InputBox;
+
+pub const FIND_DELAY_MS: u64 = 250;
+pub const MAX_FILE_RESULTS: usize = 512;
+pub const INPUT_WIDTH: f32 = 155.5;
+pub const HISTORY_LIMIT: usize = 100;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ExplorerFindKey {
+    Enter,
+    Up,
+    Down,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct FindResult {
+    pub pattern: String,
+    pub fuzzy: bool,
+    pub filter_mode: bool,
+    pub matches: Vec<PathBuf>,
+    pub hit_max_results: bool,
+}
+
+pub struct ExplorerFind {
+    pub input: InputBox,
+    history: HistoryNavigator,
+    open: bool,
+    previous_pattern: String,
+    filter_mode: Option<bool>,
+    fuzzy: Option<bool>,
+    session: bool,
+    result: Option<FindResult>,
+    message: Option<String>,
+}
+
+impl Default for ExplorerFind {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl ExplorerFind {
+    pub fn new() -> Self {
+        ExplorerFind {
+            input: InputBox::default(),
+            history: HistoryNavigator::new(Vec::new(), HISTORY_LIMIT),
+            open: false,
+            previous_pattern: String::new(),
+            filter_mode: None,
+            fuzzy: None,
+            session: false,
+            result: None,
+            message: None,
+        }
+    }
+
+    pub fn is_open(&self) -> bool {
+        self.open
+    }
+
+    pub fn message(&self) -> Option<&str> {
+        self.message.as_deref()
+    }
+
+    pub fn result(&self) -> Option<&FindResult> {
+        self.result.as_ref()
+    }
+
+    pub fn filter_mode(&self, default_filter: bool) -> bool {
+        self.filter_mode.unwrap_or(default_filter)
+    }
+
+    pub fn fuzzy(&self, default_fuzzy: bool) -> bool {
+        self.fuzzy.unwrap_or(default_fuzzy)
+    }
+
+    pub fn toggle_filter_mode(&mut self, default_filter: bool) {
+        self.filter_mode = Some(!self.filter_mode(default_filter));
+    }
+
+    pub fn toggle_fuzzy(&mut self, default_fuzzy: bool) {
+        self.fuzzy = Some(!self.fuzzy(default_fuzzy));
+    }
+
+    pub fn open(&mut self) {
+        if !self.open {
+            self.open = true;
+            self.input.set_value(self.previous_pattern.clone());
+        }
+        let end = self.input.value.chars().count();
+        self.input.selection = (0, end);
+        self.history.add_to_history(&self.input.value, true);
+    }
+
+    pub fn close(&mut self) {
+        if !self.open {
+            return;
+        }
+        self.open = false;
+        self.previous_pattern = std::mem::take(&mut self.input.value);
+        self.input = InputBox::default();
+        self.end_session();
+    }
+
+    pub fn handle_key(&mut self, key: ExplorerFindKey) -> ExplorerFindKeyResult {
+        match key {
+            ExplorerFindKey::Enter => {
+                self.history.add_to_history(&self.input.value, false);
+                ExplorerFindKeyResult::FocusTree
+            }
+            ExplorerFindKey::Down if self.history.is_last() || self.history.is_nowhere() => {
+                self.history.add_to_history(&self.input.value, false);
+                ExplorerFindKeyResult::FocusTree
+            }
+            ExplorerFindKey::Down => {
+                let value = self.history.show_next_value(&self.input.value);
+                self.input.set_value(value);
+                ExplorerFindKeyResult::PatternChanged
+            }
+            ExplorerFindKey::Up => {
+                if let Some(value) = self.history.show_previous_value(&self.input.value) {
+                    self.input.set_value(value);
+                    ExplorerFindKeyResult::PatternChanged
+                } else {
+                    ExplorerFindKeyResult::None
+                }
+            }
+        }
+    }
+
+    pub fn apply_pattern(&mut self, names: &[(PathBuf, String)], default_filter: bool, default_fuzzy: bool) {
+        self.message = None;
+        let pattern = if self.open { self.input.value.clone() } else { String::new() };
+        if pattern.is_empty() {
+            self.end_session();
+            return;
+        }
+        let fuzzy = self.fuzzy(default_fuzzy);
+        let filter_mode = self.filter_mode(default_filter);
+        let mut matches = Vec::new();
+        for (path, name) in names {
+            if label_matches(&pattern, name, fuzzy).is_some() {
+                matches.push(path.clone());
+                if matches.len() >= MAX_FILE_RESULTS {
+                    break;
+                }
+            }
+        }
+        let hit_max_results = matches.len() >= MAX_FILE_RESULTS;
+        self.session = true;
+        self.result = Some(FindResult {
+            pattern: pattern.clone(),
+            fuzzy,
+            filter_mode,
+            matches: matches.clone(),
+            hit_max_results,
+        });
+        self.message = match (matches.is_empty(), hit_max_results) {
+            (true, _) => Some("No results found.".to_string()),
+            (false, true) => Some(format!("Showing first {MAX_FILE_RESULTS} results.")),
+            _ => None,
+        };
+    }
+
+    pub fn marked_paths(&self, workspace_roots: &[PathBuf]) -> Option<HashSet<PathBuf>> {
+        let result = self.result.as_ref().filter(|result| result.filter_mode)?;
+        let mut marked = HashSet::new();
+        for path in &result.matches {
+            for ancestor in path.ancestors() {
+                if workspace_roots.iter().any(|root| ancestor.starts_with(root)) {
+                    marked.insert(ancestor.to_path_buf());
+                }
+            }
+        }
+        Some(marked)
+    }
+
+    pub fn first_match_index(&self, rows: &[(PathBuf, String)], start: usize) -> Option<usize> {
+        let result = self.result.as_ref()?;
+        if rows.is_empty() {
+            return None;
+        }
+        let start = start.min(rows.len() - 1);
+        (0..rows.len())
+            .map(|offset| (start + offset) % rows.len())
+            .find(|&index| label_matches(&result.pattern, &rows[index].1, result.fuzzy).is_some())
+    }
+
+    fn end_session(&mut self) {
+        self.session = false;
+        self.result = None;
+        self.message = None;
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ExplorerFindKeyResult {
+    None,
+    FocusTree,
+    PatternChanged,
+}
+
+/// `label_matches` of explorerViewer.ts: fuzzy score or contiguous substring.
+pub fn label_matches(pattern: &str, name: &str, fuzzy: bool) -> Option<crate::filters::Matches> {
+    if pattern.is_empty() {
+        return Some(vec![]);
+    }
+    if fuzzy {
+        let options = FuzzyScoreOptions { first_match_can_be_weak: true, boost_full_match: true };
+        fuzzy_score(pattern, &pattern.to_lowercase(), 0, name, &name.to_lowercase(), 0, options).map(|score| create_matches(Some(&score)))
+    } else {
+        matches_contiguous_sub_string(pattern, name)
+    }
+}
+
+pub fn segment_match_pattern(pattern: &str, fuzzy: bool) -> String {
+    if fuzzy {
+        pattern.chars().map(|c| format!("*{c}")).collect::<String>() + "*"
+    } else {
+        format!("*{pattern}*")
+    }
+}
+
+pub fn collect_workspace_names(root: &Path, max: usize) -> Vec<(PathBuf, String)> {
+    let mut names = Vec::new();
+    walk(root, &mut names, max);
+    names
+}
+
+fn walk(dir: &Path, names: &mut Vec<(PathBuf, String)>, max: usize) {
+    if names.len() >= max {
+        return;
+    }
+    let Ok(read) = std::fs::read_dir(dir) else { return };
+    let mut entries: Vec<_> = read.flatten().collect();
+    entries.sort_by_key(|entry| entry.file_name());
+    for entry in entries {
+        let path = entry.path();
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if name.starts_with('.') {
+            continue;
+        }
+        names.push((path.clone(), name));
+        if names.len() >= max {
+            return;
+        }
+        if path.is_dir() {
+            walk(&path, names, max);
+        }
+    }
+}

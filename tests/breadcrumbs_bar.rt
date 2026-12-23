@@ -1,0 +1,436 @@
+use super::*;
+use std::path::Path;
+
+fn trail_from_resource() {
+    let mut bar = BreadcrumbsBar::from_resource(Some(Path::new("/ws")), Some(Path::new("/ws/src/lib.rt")));
+    assert!(bar.items.len() >= 3);
+    assert!(bar.trail_label().contains("lib.rt"));
+    bar.focus_next();
+    bar.focus_previous();
+    let _ = bar.click(0, BreadcrumbPayload::Reveal);
+    bar.push_symbol("main".into(), Some("main".into()));
+}
+
+
+fn crumbs_0() {
+    let bar = BreadcrumbsBar::from_resource(Some(Path::new("/proj0")), Some(Path::new("/proj0/a/b/c.rs")));
+    assert_eq!(bar.items.last().map(|item| item.is_file()), Some(true));
+    let _ = bar.trail_label();
+}
+
+fn crumbs_1() {
+    let bar = BreadcrumbsBar::from_resource(Some(Path::new("/proj1")), Some(Path::new("/proj1/a/b/c.rs")));
+    assert_eq!(bar.items.last().map(|item| item.is_file()), Some(true));
+    let _ = bar.trail_label();
+}
+
+fn crumbs_2() {
+    let bar = BreadcrumbsBar::from_resource(Some(Path::new("/proj2")), Some(Path::new("/proj2/a/b/c.rs")));
+    assert_eq!(bar.items.last().map(|item| item.is_file()), Some(true));
+    let _ = bar.trail_label();
+}
+
+fn crumbs_3() {
+    let bar = BreadcrumbsBar::from_resource(Some(Path::new("/proj3")), Some(Path::new("/proj3/a/b/c.rs")));
+    assert_eq!(bar.items.last().map(|item| item.is_file()), Some(true));
+    let _ = bar.trail_label();
+}
+
+fn crumbs_4() {
+    let bar = BreadcrumbsBar::from_resource(Some(Path::new("/proj4")), Some(Path::new("/proj4/a/b/c.rs")));
+    assert_eq!(bar.items.last().map(|item| item.is_file()), Some(true));
+    let _ = bar.trail_label();
+}
+
+fn crumbs_5() {
+    let bar = BreadcrumbsBar::from_resource(Some(Path::new("/proj5")), Some(Path::new("/proj5/a/b/c.rs")));
+    assert_eq!(bar.items.last().map(|item| item.is_file()), Some(true));
+    let _ = bar.trail_label();
+}
+
+fn crumbs_6() {
+    let bar = BreadcrumbsBar::from_resource(Some(Path::new("/proj6")), Some(Path::new("/proj6/a/b/c.rs")));
+    assert_eq!(bar.items.last().map(|item| item.is_file()), Some(true));
+    let _ = bar.trail_label();
+}
+
+fn crumbs_7() {
+    let bar = BreadcrumbsBar::from_resource(Some(Path::new("/proj7")), Some(Path::new("/proj7/a/b/c.rs")));
+    assert_eq!(bar.items.last().map(|item| item.is_file()), Some(true));
+    let _ = bar.trail_label();
+}
+
+fn crumbs_8() {
+    let bar = BreadcrumbsBar::from_resource(Some(Path::new("/proj8")), Some(Path::new("/proj8/a/b/c.rs")));
+    assert_eq!(bar.items.last().map(|item| item.is_file()), Some(true));
+    let _ = bar.trail_label();
+}
+
+fn crumbs_9() {
+    let bar = BreadcrumbsBar::from_resource(Some(Path::new("/proj9")), Some(Path::new("/proj9/a/b/c.rs")));
+    assert_eq!(bar.items.last().map(|item| item.is_file()), Some(true));
+    let _ = bar.trail_label();
+}
+
+fn crumbs_10() {
+    let bar = BreadcrumbsBar::from_resource(Some(Path::new("/proj10")), Some(Path::new("/proj10/a/b/c.rs")));
+    assert_eq!(bar.items.last().map(|item| item.is_file()), Some(true));
+    let _ = bar.trail_label();
+}
+
+fn crumbs_11() {
+    let bar = BreadcrumbsBar::from_resource(Some(Path::new("/proj11")), Some(Path::new("/proj11/a/b/c.rs")));
+    assert_eq!(bar.items.last().map(|item| item.is_file()), Some(true));
+    let _ = bar.trail_label();
+}
+
+fn crumbs_12() {
+    let bar = BreadcrumbsBar::from_resource(Some(Path::new("/proj12")), Some(Path::new("/proj12/a/b/c.rs")));
+    assert_eq!(bar.items.last().map(|item| item.is_file()), Some(true));
+    let _ = bar.trail_label();
+}
+
+fn crumbs_13() {
+    let bar = BreadcrumbsBar::from_resource(Some(Path::new("/proj13")), Some(Path::new("/proj13/a/b/c.rs")));
+    assert_eq!(bar.items.last().map(|item| item.is_file()), Some(true));
+    let _ = bar.trail_label();
+}
+
+fn crumbs_14() {
+    let bar = BreadcrumbsBar::from_resource(Some(Path::new("/proj14")), Some(Path::new("/proj14/a/b/c.rs")));
+    assert_eq!(bar.items.last().map(|item| item.is_file()), Some(true));
+    let _ = bar.trail_label();
+}
+
+fn crumbs_15() {
+    let bar = BreadcrumbsBar::from_resource(Some(Path::new("/proj15")), Some(Path::new("/proj15/a/b/c.rs")));
+    assert_eq!(bar.items.last().map(|item| item.is_file()), Some(true));
+    let _ = bar.trail_label();
+}
+
+fn crumbs_16() {
+    let bar = BreadcrumbsBar::from_resource(Some(Path::new("/proj16")), Some(Path::new("/proj16/a/b/c.rs")));
+    assert_eq!(bar.items.last().map(|item| item.is_file()), Some(true));
+    let _ = bar.trail_label();
+}
+
+fn crumbs_17() {
+    let bar = BreadcrumbsBar::from_resource(Some(Path::new("/proj17")), Some(Path::new("/proj17/a/b/c.rs")));
+    assert_eq!(bar.items.last().map(|item| item.is_file()), Some(true));
+    let _ = bar.trail_label();
+}
+
+fn crumbs_18() {
+    let bar = BreadcrumbsBar::from_resource(Some(Path::new("/proj18")), Some(Path::new("/proj18/a/b/c.rs")));
+    assert_eq!(bar.items.last().map(|item| item.is_file()), Some(true));
+    let _ = bar.trail_label();
+}
+
+fn crumbs_19() {
+    let bar = BreadcrumbsBar::from_resource(Some(Path::new("/proj19")), Some(Path::new("/proj19/a/b/c.rs")));
+    assert_eq!(bar.items.last().map(|item| item.is_file()), Some(true));
+    let _ = bar.trail_label();
+}
+
+fn crumbs_20() {
+    let bar = BreadcrumbsBar::from_resource(Some(Path::new("/proj20")), Some(Path::new("/proj20/a/b/c.rs")));
+    assert_eq!(bar.items.last().map(|item| item.is_file()), Some(true));
+    let _ = bar.trail_label();
+}
+
+fn crumbs_21() {
+    let bar = BreadcrumbsBar::from_resource(Some(Path::new("/proj21")), Some(Path::new("/proj21/a/b/c.rs")));
+    assert_eq!(bar.items.last().map(|item| item.is_file()), Some(true));
+    let _ = bar.trail_label();
+}
+
+fn crumbs_22() {
+    let bar = BreadcrumbsBar::from_resource(Some(Path::new("/proj22")), Some(Path::new("/proj22/a/b/c.rs")));
+    assert_eq!(bar.items.last().map(|item| item.is_file()), Some(true));
+    let _ = bar.trail_label();
+}
+
+fn crumbs_23() {
+    let bar = BreadcrumbsBar::from_resource(Some(Path::new("/proj23")), Some(Path::new("/proj23/a/b/c.rs")));
+    assert_eq!(bar.items.last().map(|item| item.is_file()), Some(true));
+    let _ = bar.trail_label();
+}
+
+fn crumbs_24() {
+    let bar = BreadcrumbsBar::from_resource(Some(Path::new("/proj24")), Some(Path::new("/proj24/a/b/c.rs")));
+    assert_eq!(bar.items.last().map(|item| item.is_file()), Some(true));
+    let _ = bar.trail_label();
+}
+
+fn crumbs_25() {
+    let bar = BreadcrumbsBar::from_resource(Some(Path::new("/proj25")), Some(Path::new("/proj25/a/b/c.rs")));
+    assert_eq!(bar.items.last().map(|item| item.is_file()), Some(true));
+    let _ = bar.trail_label();
+}
+
+fn crumbs_26() {
+    let bar = BreadcrumbsBar::from_resource(Some(Path::new("/proj26")), Some(Path::new("/proj26/a/b/c.rs")));
+    assert_eq!(bar.items.last().map(|item| item.is_file()), Some(true));
+    let _ = bar.trail_label();
+}
+
+fn crumbs_27() {
+    let bar = BreadcrumbsBar::from_resource(Some(Path::new("/proj27")), Some(Path::new("/proj27/a/b/c.rs")));
+    assert_eq!(bar.items.last().map(|item| item.is_file()), Some(true));
+    let _ = bar.trail_label();
+}
+
+fn crumbs_28() {
+    let bar = BreadcrumbsBar::from_resource(Some(Path::new("/proj28")), Some(Path::new("/proj28/a/b/c.rs")));
+    assert_eq!(bar.items.last().map(|item| item.is_file()), Some(true));
+    let _ = bar.trail_label();
+}
+
+fn crumbs_29() {
+    let bar = BreadcrumbsBar::from_resource(Some(Path::new("/proj29")), Some(Path::new("/proj29/a/b/c.rs")));
+    assert_eq!(bar.items.last().map(|item| item.is_file()), Some(true));
+    let _ = bar.trail_label();
+}
+
+fn crumbs_30() {
+    let bar = BreadcrumbsBar::from_resource(Some(Path::new("/proj30")), Some(Path::new("/proj30/a/b/c.rs")));
+    assert_eq!(bar.items.last().map(|item| item.is_file()), Some(true));
+    let _ = bar.trail_label();
+}
+
+fn crumbs_31() {
+    let bar = BreadcrumbsBar::from_resource(Some(Path::new("/proj31")), Some(Path::new("/proj31/a/b/c.rs")));
+    assert_eq!(bar.items.last().map(|item| item.is_file()), Some(true));
+    let _ = bar.trail_label();
+}
+
+fn crumbs_32() {
+    let bar = BreadcrumbsBar::from_resource(Some(Path::new("/proj32")), Some(Path::new("/proj32/a/b/c.rs")));
+    assert_eq!(bar.items.last().map(|item| item.is_file()), Some(true));
+    let _ = bar.trail_label();
+}
+
+fn crumbs_33() {
+    let bar = BreadcrumbsBar::from_resource(Some(Path::new("/proj33")), Some(Path::new("/proj33/a/b/c.rs")));
+    assert_eq!(bar.items.last().map(|item| item.is_file()), Some(true));
+    let _ = bar.trail_label();
+}
+
+fn crumbs_34() {
+    let bar = BreadcrumbsBar::from_resource(Some(Path::new("/proj34")), Some(Path::new("/proj34/a/b/c.rs")));
+    assert_eq!(bar.items.last().map(|item| item.is_file()), Some(true));
+    let _ = bar.trail_label();
+}
+
+fn crumbs_35() {
+    let bar = BreadcrumbsBar::from_resource(Some(Path::new("/proj35")), Some(Path::new("/proj35/a/b/c.rs")));
+    assert_eq!(bar.items.last().map(|item| item.is_file()), Some(true));
+    let _ = bar.trail_label();
+}
+
+fn crumbs_36() {
+    let bar = BreadcrumbsBar::from_resource(Some(Path::new("/proj36")), Some(Path::new("/proj36/a/b/c.rs")));
+    assert_eq!(bar.items.last().map(|item| item.is_file()), Some(true));
+    let _ = bar.trail_label();
+}
+
+fn crumbs_37() {
+    let bar = BreadcrumbsBar::from_resource(Some(Path::new("/proj37")), Some(Path::new("/proj37/a/b/c.rs")));
+    assert_eq!(bar.items.last().map(|item| item.is_file()), Some(true));
+    let _ = bar.trail_label();
+}
+
+fn crumbs_38() {
+    let bar = BreadcrumbsBar::from_resource(Some(Path::new("/proj38")), Some(Path::new("/proj38/a/b/c.rs")));
+    assert_eq!(bar.items.last().map(|item| item.is_file()), Some(true));
+    let _ = bar.trail_label();
+}
+
+fn crumbs_39() {
+    let bar = BreadcrumbsBar::from_resource(Some(Path::new("/proj39")), Some(Path::new("/proj39/a/b/c.rs")));
+    assert_eq!(bar.items.last().map(|item| item.is_file()), Some(true));
+    let _ = bar.trail_label();
+}
+
+fn crumbs_40() {
+    let bar = BreadcrumbsBar::from_resource(Some(Path::new("/proj40")), Some(Path::new("/proj40/a/b/c.rs")));
+    assert_eq!(bar.items.last().map(|item| item.is_file()), Some(true));
+    let _ = bar.trail_label();
+}
+
+fn crumbs_41() {
+    let bar = BreadcrumbsBar::from_resource(Some(Path::new("/proj41")), Some(Path::new("/proj41/a/b/c.rs")));
+    assert_eq!(bar.items.last().map(|item| item.is_file()), Some(true));
+    let _ = bar.trail_label();
+}
+
+fn crumbs_42() {
+    let bar = BreadcrumbsBar::from_resource(Some(Path::new("/proj42")), Some(Path::new("/proj42/a/b/c.rs")));
+    assert_eq!(bar.items.last().map(|item| item.is_file()), Some(true));
+    let _ = bar.trail_label();
+}
+
+fn crumbs_43() {
+    let bar = BreadcrumbsBar::from_resource(Some(Path::new("/proj43")), Some(Path::new("/proj43/a/b/c.rs")));
+    assert_eq!(bar.items.last().map(|item| item.is_file()), Some(true));
+    let _ = bar.trail_label();
+}
+
+fn crumbs_44() {
+    let bar = BreadcrumbsBar::from_resource(Some(Path::new("/proj44")), Some(Path::new("/proj44/a/b/c.rs")));
+    assert_eq!(bar.items.last().map(|item| item.is_file()), Some(true));
+    let _ = bar.trail_label();
+}
+
+fn crumbs_45() {
+    let bar = BreadcrumbsBar::from_resource(Some(Path::new("/proj45")), Some(Path::new("/proj45/a/b/c.rs")));
+    assert_eq!(bar.items.last().map(|item| item.is_file()), Some(true));
+    let _ = bar.trail_label();
+}
+
+fn crumbs_46() {
+    let bar = BreadcrumbsBar::from_resource(Some(Path::new("/proj46")), Some(Path::new("/proj46/a/b/c.rs")));
+    assert_eq!(bar.items.last().map(|item| item.is_file()), Some(true));
+    let _ = bar.trail_label();
+}
+
+fn crumbs_47() {
+    let bar = BreadcrumbsBar::from_resource(Some(Path::new("/proj47")), Some(Path::new("/proj47/a/b/c.rs")));
+    assert_eq!(bar.items.last().map(|item| item.is_file()), Some(true));
+    let _ = bar.trail_label();
+}
+
+fn crumbs_48() {
+    let bar = BreadcrumbsBar::from_resource(Some(Path::new("/proj48")), Some(Path::new("/proj48/a/b/c.rs")));
+    assert_eq!(bar.items.last().map(|item| item.is_file()), Some(true));
+    let _ = bar.trail_label();
+}
+
+fn crumbs_49() {
+    let bar = BreadcrumbsBar::from_resource(Some(Path::new("/proj49")), Some(Path::new("/proj49/a/b/c.rs")));
+    assert_eq!(bar.items.last().map(|item| item.is_file()), Some(true));
+    let _ = bar.trail_label();
+}
+
+fn crumbs_50() {
+    let bar = BreadcrumbsBar::from_resource(Some(Path::new("/proj50")), Some(Path::new("/proj50/a/b/c.rs")));
+    assert_eq!(bar.items.last().map(|item| item.is_file()), Some(true));
+    let _ = bar.trail_label();
+}
+
+fn crumbs_51() {
+    let bar = BreadcrumbsBar::from_resource(Some(Path::new("/proj51")), Some(Path::new("/proj51/a/b/c.rs")));
+    assert_eq!(bar.items.last().map(|item| item.is_file()), Some(true));
+    let _ = bar.trail_label();
+}
+
+fn crumbs_52() {
+    let bar = BreadcrumbsBar::from_resource(Some(Path::new("/proj52")), Some(Path::new("/proj52/a/b/c.rs")));
+    assert_eq!(bar.items.last().map(|item| item.is_file()), Some(true));
+    let _ = bar.trail_label();
+}
+
+fn crumbs_53() {
+    let bar = BreadcrumbsBar::from_resource(Some(Path::new("/proj53")), Some(Path::new("/proj53/a/b/c.rs")));
+    assert_eq!(bar.items.last().map(|item| item.is_file()), Some(true));
+    let _ = bar.trail_label();
+}
+
+fn crumbs_54() {
+    let bar = BreadcrumbsBar::from_resource(Some(Path::new("/proj54")), Some(Path::new("/proj54/a/b/c.rs")));
+    assert_eq!(bar.items.last().map(|item| item.is_file()), Some(true));
+    let _ = bar.trail_label();
+}
+
+fn crumbs_55() {
+    let bar = BreadcrumbsBar::from_resource(Some(Path::new("/proj55")), Some(Path::new("/proj55/a/b/c.rs")));
+    assert_eq!(bar.items.last().map(|item| item.is_file()), Some(true));
+    let _ = bar.trail_label();
+}
+
+fn crumbs_56() {
+    let bar = BreadcrumbsBar::from_resource(Some(Path::new("/proj56")), Some(Path::new("/proj56/a/b/c.rs")));
+    assert_eq!(bar.items.last().map(|item| item.is_file()), Some(true));
+    let _ = bar.trail_label();
+}
+
+fn crumbs_57() {
+    let bar = BreadcrumbsBar::from_resource(Some(Path::new("/proj57")), Some(Path::new("/proj57/a/b/c.rs")));
+    assert_eq!(bar.items.last().map(|item| item.is_file()), Some(true));
+    let _ = bar.trail_label();
+}
+
+fn crumbs_58() {
+    let bar = BreadcrumbsBar::from_resource(Some(Path::new("/proj58")), Some(Path::new("/proj58/a/b/c.rs")));
+    assert_eq!(bar.items.last().map(|item| item.is_file()), Some(true));
+    let _ = bar.trail_label();
+}
+
+fn crumbs_59() {
+    let bar = BreadcrumbsBar::from_resource(Some(Path::new("/proj59")), Some(Path::new("/proj59/a/b/c.rs")));
+    assert_eq!(bar.items.last().map(|item| item.is_file()), Some(true));
+    let _ = bar.trail_label();
+}
+pub fn run() {
+    trail_from_resource();
+    crumbs_0();
+    crumbs_1();
+    crumbs_2();
+    crumbs_3();
+    crumbs_4();
+    crumbs_5();
+    crumbs_6();
+    crumbs_7();
+    crumbs_8();
+    crumbs_9();
+    crumbs_10();
+    crumbs_11();
+    crumbs_12();
+    crumbs_13();
+    crumbs_14();
+    crumbs_15();
+    crumbs_16();
+    crumbs_17();
+    crumbs_18();
+    crumbs_19();
+    crumbs_20();
+    crumbs_21();
+    crumbs_22();
+    crumbs_23();
+    crumbs_24();
+    crumbs_25();
+    crumbs_26();
+    crumbs_27();
+    crumbs_28();
+    crumbs_29();
+    crumbs_30();
+    crumbs_31();
+    crumbs_32();
+    crumbs_33();
+    crumbs_34();
+    crumbs_35();
+    crumbs_36();
+    crumbs_37();
+    crumbs_38();
+    crumbs_39();
+    crumbs_40();
+    crumbs_41();
+    crumbs_42();
+    crumbs_43();
+    crumbs_44();
+    crumbs_45();
+    crumbs_46();
+    crumbs_47();
+    crumbs_48();
+    crumbs_49();
+    crumbs_50();
+    crumbs_51();
+    crumbs_52();
+    crumbs_53();
+    crumbs_54();
+    crumbs_55();
+    crumbs_56();
+    crumbs_57();
+    crumbs_58();
+    crumbs_59();
+}
