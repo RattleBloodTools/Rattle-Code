@@ -1713,6 +1713,35 @@ fn handle_global_shortcut(state: &mut WelcomeState, symbol: u32, modifiers: u16)
         execute_workbench_command(state, "editor.action.startFindReplaceAction");
         return true;
     }
+    if control && (symbol == 0x0060 || key == Some('`')) {
+        state.show_panel = true;
+        state.panel_tab = 3;
+        state.terminal_focus = true;
+        let cwd = state
+            .workspace_dir
+            .as_deref()
+            .map(std::path::PathBuf::from)
+            .unwrap_or_else(|| std::path::PathBuf::from("."));
+        state.terminals.ensure(cwd);
+        state.status_text = "Terminal".to_string();
+        return true;
+    }
+    if control && symbol == 0xff09 {
+        if shift {
+            if let Some(index) = state.tab_bar.active_index() {
+                let len = state.tab_bar.tabs.len();
+                if len > 0 {
+                    state.activate_tab((index + len - 1) % len);
+                }
+            }
+        } else if let Some(index) = state.tab_bar.active_index() {
+            let len = state.tab_bar.tabs.len();
+            if len > 0 {
+                state.activate_tab((index + 1) % len);
+            }
+        }
+        return true;
+    }
     if symbol == 0xffc0 || control && key == Some('g') {
         execute_workbench_command(state, if shift { "editor.action.previousMatchFindAction" } else { "editor.action.nextMatchFindAction" });
         return true;
@@ -1888,6 +1917,39 @@ fn handle_explorer_key(state: &mut WelcomeState, symbol: u32, modifiers: u16) ->
     true
 }
 
+fn handle_terminal_key(state: &mut WelcomeState, symbol: u32, modifiers: u16) -> bool {
+    if !state.terminal_focus || !state.show_panel || state.panel_tab != 3 {
+        return false;
+    }
+    let control = modifiers & 0x0004 != 0;
+    if control && symbol_char(symbol).map(|c| c.to_ascii_lowercase()) == Some('c') {
+        state.terminals.type_char('\u{0003}');
+        return true;
+    }
+    match symbol {
+        0xff1b => {
+            state.terminal_focus = false;
+            return true;
+        }
+        0xff08 | 0xffff => {
+            state.terminals.type_char('\u{0008}');
+            return true;
+        }
+        0xff0d => {
+            state.terminals.type_char('\r');
+            return true;
+        }
+        _ => {}
+    }
+    if let Some(ch) = symbol_char(symbol) {
+        if !control {
+            state.terminals.type_char(ch);
+            return true;
+        }
+    }
+    false
+}
+
 fn handle_key_press(state: &mut WelcomeState, symbol: u32, modifiers: u16) -> bool {
     if state.palette.is_some() {
         return handle_palette_key(state, symbol, modifiers);
@@ -1899,6 +1961,9 @@ fn handle_key_press(state: &mut WelcomeState, symbol: u32, modifiers: u16) -> bo
         return true;
     }
     if handle_global_shortcut(state, symbol, modifiers) {
+        return true;
+    }
+    if handle_terminal_key(state, symbol, modifiers) {
         return true;
     }
     if state.session.is_some() && !state.search_focused {
