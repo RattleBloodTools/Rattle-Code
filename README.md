@@ -8,9 +8,11 @@ Rattle Code is an early native code editor written in Rattle. The repository con
 
 ## Current state
 
-The Linux x86-64 X11 shell opens a resizable welcome window with the Rattle Code mark, activity icons, workspace navigation, fuzzy filename search, and a read-only source preview. Migrated modules and tests cover more editor and workbench behavior than the window currently exposes.
+The Linux x86-64 X11 shell opens a resizable workbench with the Rattle Code mark, activity icons, workspace navigation, fuzzy filename search, and an interactive editor. You can edit an opened text file, move with the keyboard or click, undo/redo, find/replace within the document, open an untitled editor, save with conflict checks, and run common commands from the F1/Ctrl+Shift+P Command Palette. Modified tabs show `*`, and the caret/scroll view and status bar track the editing session.
 
-Editing and saving from the window, syntax highlighting, native file dialogs, clipboard integration, extension hosting, and GPU rendering are not connected yet. Treat this as an active prototype, not a complete IDE.
+Migrated modules and tests cover more editor and workbench behavior than the window currently exposes. There is one active document; tabs, syntax highlighting, native file dialogs, system clipboard, extension hosting, and GPU rendering are not connected yet. Treat this as an active prototype, not a complete IDE.
+
+RC-16 adds 15,690 lines of implementation and 9,823 lines of tests. See [the RC-16 report](docs/RC-16-editor-interaction.md) for the module map, verified commands, and remaining limits.
 
 ## Build and run
 
@@ -35,13 +37,13 @@ Build without running:
 sh tools/build-workbench.sh
 ~~~
 
-The full migrated module suite can be run with:
+The full migrated module suite, including all RC-16 modules, can be run with:
 
 ~~~sh
 sh tools/run-all.sh
 ~~~
 
-The full suite and the native window require the pinned compiler to be available through RATTLE_BIN and RATTLE_LIBRARY. Keep the compiler archives outside the repository.
+The full suite and the native window require the pinned compiler to be available through RATTLE_BIN and RATTLE_LIBRARY. Keep the compiler archives outside the repository. Both workbench scripts assemble the complete module graph; the focused check calls the full-suite harness with RATTLE_TEST_FILTER=workbench_window.
 
 ## Project layout
 

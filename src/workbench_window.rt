@@ -7,6 +7,10 @@
 use std::io::{Read, Write};
 use std::os::unix::net::UnixStream;
 
+use crate::command_palette::{command_picks, CommandPick, CommandsHistory, CommandsTfIdf, PaletteEntry, DEFAULT_HISTORY_LENGTH};
+use crate::editor_session::{CursorMove, EditorSession, FindField, FindOption};
+use crate::input_box::Motion as InputMotion;
+use crate::quick_input::{Entry as QuickEntry, Focus as QuickFocus, Item as QuickItem, Kind as QuickKind, QuickInput};
 use crate::theme_kind::ThemeKind;
 use crate::workbench_layout::{Arrangement, Grid, Part, PartSizes, Position};
 
@@ -161,8 +165,104 @@ impl Rect {
     }
 }
 
+/// One command exposed by the native command palette. Labels follow RSCode's
+/// `Category: Action` convention and ids use its stable command ids.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct CommandDefinition {
+    pub id: &'static str,
+    pub label: &'static str,
+    pub shortcut: &'static str,
+}
+
+pub fn command_definitions() -> Vec<CommandDefinition> {
+    vec![
+        CommandDefinition { id: "workbench.action.files.save", label: "File: Save", shortcut: "Ctrl+S" },
+        CommandDefinition { id: "workbench.action.files.saveAs", label: "File: Save As...", shortcut: "Ctrl+Shift+S" },
+        CommandDefinition { id: "workbench.action.files.saveForce", label: "File: Save Without Conflict Check", shortcut: "" },
+        CommandDefinition { id: "workbench.action.files.revert", label: "File: Revert File", shortcut: "" },
+        CommandDefinition { id: "workbench.action.files.newUntitledFile", label: "File: New Text File", shortcut: "" },
+        CommandDefinition { id: "workbench.action.closeActiveEditor", label: "View: Close Editor", shortcut: "" },
+        CommandDefinition { id: "undo", label: "Undo", shortcut: "Ctrl+Z" },
+        CommandDefinition { id: "redo", label: "Redo", shortcut: "Ctrl+Y" },
+        CommandDefinition { id: "actions.find", label: "Find", shortcut: "Ctrl+F" },
+        CommandDefinition { id: "editor.action.startFindReplaceAction", label: "Replace", shortcut: "Ctrl+H" },
+        CommandDefinition { id: "editor.action.nextMatchFindAction", label: "Find Next", shortcut: "F3" },
+        CommandDefinition { id: "editor.action.previousMatchFindAction", label: "Find Previous", shortcut: "Shift+F3" },
+        CommandDefinition { id: "editor.action.replaceAll", label: "Replace All", shortcut: "Alt+Enter" },
+        CommandDefinition { id: "editor.action.selectAll", label: "Select All", shortcut: "Ctrl+A" },
+        CommandDefinition { id: "workbench.action.toggleSidebarVisibility", label: "View: Toggle Primary Side Bar Visibility", shortcut: "" },
+        CommandDefinition { id: "workbench.action.togglePanel", label: "View: Toggle Panel", shortcut: "" },
+        CommandDefinition { id: "workbench.action.selectTheme", label: "Preferences: Color Theme", shortcut: "" },
+    ]
+}
+
+fn command_definition(id: &str) -> Option<CommandDefinition> {
+    command_definitions().into_iter().find(|definition| definition.id == id)
+}
+
+/// The command palette view state. Sorting, MRU history and filtering come from
+/// the migrated command palette and quick input models; the X11 layer only
+/// paints this state and maps a selected command id to an action.
+pub struct PaletteState {
+    pub quick: QuickInput,
+    pub ids: Vec<(i64, &'static str)>,
+}
+
+impl PaletteState {
+    pub fn new(history: &CommandsHistory, tfidf: &mut CommandsTfIdf) -> Self {
+        let definitions = command_definitions();
+        let picks: Vec<CommandPick> = definitions
+            .iter()
+            .map(|definition| CommandPick {
+                id: definition.id.to_string(),
+                label: definition.label.to_string(),
+                category: None,
+                description: None,
+            })
+            .collect();
+        let mut quick = QuickInput::new(1, QuickKind::QuickPick);
+        quick.title = Some("Command Palette".to_string());
+        quick.placeholder = Some("Type the name of a command to run.".to_string());
+        quick.match_on_label = true;
+        quick.show();
+        let mut entries = Vec::new();
+        let mut ids = Vec::new();
+        let mut handle = 1i64;
+        for entry in command_picks(&picks, "", history, tfidf) {
+            if let PaletteEntry::Pick(pick) = entry {
+                let Some(definition) = command_definition(&pick.id) else { continue };
+                let mut item = QuickItem::default();
+                item.handle = handle;
+                item.label = pick.label;
+                if !definition.shortcut.is_empty() {
+                    item.description = Some(definition.shortcut.to_string());
+                }
+                entries.push(QuickEntry::Item(item));
+                ids.push((handle, definition.id));
+                handle += 1;
+            }
+        }
+        quick.set_items(entries);
+        PaletteState { quick, ids }
+    }
+
+    pub fn command_for_handle(&self, handle: i64) -> Option<&'static str> {
+        self.ids.iter().find(|(candidate, _)| *candidate == handle).map(|(_, id)| *id)
+    }
+
+    pub fn focused_command(&self) -> Option<&'static str> {
+        let row = self.quick.focused?;
+        self.command_for_handle(self.quick.rows.get(row)?.item.handle)
+    }
+
+    pub fn command_at_visible_row(&self, visible_row: usize) -> Option<&'static str> {
+        let row = *self.quick.order.get(visible_row)?;
+        self.command_for_handle(self.quick.rows.get(row)?.item.handle)
+    }
+
+}
+
 /// Interactive state backed by migrated `workbench_layout::Grid` and `theme_kind::ThemeKind`.
-#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct WelcomeState {
     pub width: u32,
     pub height: u32,
@@ -185,6 +285,13 @@ pub struct WelcomeState {
     pub editor_lines: Vec<String>,
     pub explorer_expanded: bool,
     pub status_text: String,
+    pub session: Option<EditorSession>,
+    pub find_field: Option<FindField>,
+    pub clipboard: String,
+    pub palette: Option<PaletteState>,
+    pub palette_history: CommandsHistory,
+    pub palette_tfidf: CommandsTfIdf,
+    pub save_prompt: Option<QuickInput>,
 }
 
 impl WelcomeState {
@@ -211,6 +318,13 @@ impl WelcomeState {
             editor_lines: Vec::new(),
             explorer_expanded: true,
             status_text: "Ready".to_string(),
+            session: None,
+            find_field: None,
+            clipboard: String::new(),
+            palette: None,
+            palette_history: CommandsHistory::new(DEFAULT_HISTORY_LENGTH),
+            palette_tfidf: CommandsTfIdf::default(),
+            save_prompt: None,
         }
     }
 
@@ -221,6 +335,10 @@ impl WelcomeState {
         self.selected_entry = None;
         self.open_file = None;
         self.editor_lines.clear();
+        self.session = None;
+        self.find_field = None;
+        self.palette = None;
+        self.save_prompt = None;
         self.refresh_search_results();
         self.explorer_expanded = true;
         self.show_sidebar = true;
@@ -235,14 +353,36 @@ impl WelcomeState {
     fn open_path(&mut self, relative: &str) {
         let Some(root) = self.workspace_dir.as_deref() else { return };
         let path = std::path::Path::new(root).join(relative);
-        match std::fs::read_to_string(&path) {
-            Ok(text) => {
+        let absolute = path.to_string_lossy().into_owned();
+        match EditorSession::open(&absolute) {
+            Ok(session) => {
                 self.open_file = Some(relative.to_string());
-                self.editor_lines = text.lines().map(str::to_owned).collect();
+                self.editor_lines = session.lines().to_vec();
+                self.session = Some(session);
+                self.find_field = None;
                 self.search_focused = false;
-                self.status_text = format!("Opened {}", relative);
+                self.refresh_editor_status();
             }
             Err(error) => self.status_text = format!("Cannot open {relative}: {error}"),
+        }
+    }
+
+    pub fn open_untitled_document(&mut self) {
+        self.session = Some(EditorSession::new_untitled());
+        self.open_file = None;
+        self.editor_lines.clear();
+        self.find_field = None;
+        self.refresh_editor_status();
+    }
+
+    pub fn refresh_editor_status(&mut self) {
+        let lines = self.session.as_ref().map(|session| session.lines().to_vec());
+        let status = self.session.as_ref().map(|session| session.status_label());
+        if let Some(lines) = lines {
+            self.editor_lines = lines;
+        }
+        if let Some(status) = status {
+            self.status_text = status;
         }
     }
 
@@ -360,6 +500,11 @@ pub enum HitTarget {
     ShowOnStartup,
     Walkthrough(usize),
     StartAction(usize),
+    EditorCanvas,
+    FindField(FindField),
+    FindClose,
+    PaletteRow(usize),
+    SavePromptInput,
 }
 
 struct LayoutBoxes {
@@ -397,6 +542,46 @@ fn compute_boxes(state: &WelcomeState) -> LayoutBoxes {
     LayoutBoxes { activity, sidebar, editor, panel }
 }
 
+fn editor_canvas_rect(state: &WelcomeState) -> Rect {
+    let editor = compute_boxes(state).editor;
+    Rect { x: editor.x, y: editor.y + TAB_H, w: editor.w, h: editor.h.saturating_sub(TAB_H) }
+}
+
+fn editor_visible_lines(state: &WelcomeState) -> usize {
+    let area = editor_canvas_rect(state);
+    area.h.saturating_sub(20) as usize / EDITOR_LINE_HEIGHT as usize
+}
+
+fn find_overlay_rect(state: &WelcomeState) -> Rect {
+    let area = editor_canvas_rect(state);
+    let width = 356u32.min(area.w.saturating_sub(16));
+    let replace = state.session.as_ref().is_some_and(|session| session.find.state.is_replace_revealed);
+    Rect {
+        x: area.x + area.w.saturating_sub(width + 10),
+        y: area.y + 8,
+        w: width,
+        h: if replace { 64 } else { 36 },
+    }
+}
+
+const PALETTE_ROW_H: u32 = 22;
+
+fn palette_rect(state: &WelcomeState) -> Rect {
+    let width = (crate::quick_input_view::widget_width(state.width as f32) as u32).min(state.width);
+    let rows = state.palette.as_ref().map(|palette| palette.quick.order.len().min(9)).unwrap_or(0) as u32;
+    Rect {
+        x: state.width.saturating_sub(width) / 2,
+        y: 58,
+        w: width,
+        h: 64 + rows * PALETTE_ROW_H + 10,
+    }
+}
+
+fn save_prompt_rect(state: &WelcomeState) -> Rect {
+    let width = state.width.saturating_sub(40).min(560);
+    Rect { x: state.width.saturating_sub(width) / 2, y: 82, w: width, h: 96 }
+}
+
 pub fn hit_test(state: &WelcomeState, x: u32, y: u32) -> Option<HitTarget> {
     // Frameless dark title bar: right-side window controls (min, max, close) + workbench toggles (sidebar, panel, theme)
     if y < MENU_H {
@@ -418,6 +603,24 @@ pub fn hit_test(state: &WelcomeState, x: u32, y: u32) -> Option<HitTarget> {
         }
         if x >= right.saturating_sub(168) && x < right.saturating_sub(140) {
             return Some(HitTarget::CycleTheme);
+        }
+        return None;
+    }
+
+    if let Some(palette) = &state.palette {
+        let rect = palette_rect(state);
+        if rect.contains(x, y) && y >= rect.y + 64 {
+            let row = ((y - rect.y - 64) / PALETTE_ROW_H) as usize;
+            if row < palette.quick.order.len() {
+                return Some(HitTarget::PaletteRow(row));
+            }
+        }
+        return None;
+    }
+    if state.save_prompt.is_some() {
+        let rect = save_prompt_rect(state);
+        if rect.contains(x, y) && y >= rect.y + 36 {
+            return Some(HitTarget::SavePromptInput);
         }
         return None;
     }
@@ -493,6 +696,24 @@ pub fn hit_test(state: &WelcomeState, x: u32, y: u32) -> Option<HitTarget> {
 
     // Welcome page inside Editor part
     if boxes.editor.contains(x, y) && y >= boxes.editor.y + TAB_H {
+        if state.session.is_some() {
+            if state.session.as_ref().is_some_and(|session| session.find.state.is_revealed) {
+                let find = find_overlay_rect(state);
+                if find.contains(x, y) {
+                    if x >= find.x + find.w.saturating_sub(28) {
+                        return Some(HitTarget::FindClose);
+                    }
+                    if y < find.y + 34 {
+                        return Some(HitTarget::FindField(FindField::Query));
+                    }
+                    return Some(HitTarget::FindField(FindField::Replace));
+                }
+            }
+            if x >= boxes.editor.x + 84 && y >= boxes.editor.y + TAB_H {
+                return Some(HitTarget::EditorCanvas);
+            }
+            return None;
+        }
         let area = Rect {
             x: boxes.editor.x,
             y: boxes.editor.y + TAB_H,
@@ -639,9 +860,422 @@ pub fn handle_click(state: &mut WelcomeState, x: u32, y: u32) -> bool {
                 state.status_text = format!("{}", labels[idx]);
             }
         }
+        Some(HitTarget::PaletteRow(row)) => {
+            let command = state.palette.as_ref().and_then(|palette| palette.command_at_visible_row(row));
+            if let Some(command) = command {
+                complete_palette_command(state, command);
+            }
+        }
+        Some(HitTarget::SavePromptInput) => {
+            state.status_text = "Type a path and press Enter".to_string();
+        }
+        Some(HitTarget::EditorCanvas) => {
+            place_editor_cursor(state, x, y);
+        }
+        Some(HitTarget::FindField(field)) => {
+            state.find_field = Some(field);
+        }
+        Some(HitTarget::FindClose) => {
+            if let Some(session) = &mut state.session {
+                session.close_find();
+            }
+            state.find_field = None;
+            state.refresh_editor_status();
+        }
         None => {}
     }
     false
+}
+
+fn place_editor_cursor(state: &mut WelcomeState, x: u32, y: u32) {
+    let area = editor_canvas_rect(state);
+    let visible = editor_visible_lines(state);
+    let scroll = state.session.as_ref().map(|session| session.scroll_line).unwrap_or(0);
+    if y < area.y + 4 {
+        return;
+    }
+    let row = ((y - area.y - 4) / EDITOR_LINE_HEIGHT) as usize;
+    let column = (x.saturating_sub(area.x + 84) / EDITOR_FONT_CELL_WIDTH) as usize;
+    if let Some(session) = &mut state.session {
+        session.place_cursor(scroll + row, column, false);
+        session.reveal_cursor(visible);
+    }
+    state.refresh_editor_status();
+}
+
+fn open_command_palette(state: &mut WelcomeState) {
+    state.save_prompt = None;
+    state.find_field = None;
+    let palette = PaletteState::new(&state.palette_history, &mut state.palette_tfidf);
+    state.palette = Some(palette);
+    state.status_text = "Command Palette".to_string();
+}
+
+fn open_save_prompt(state: &mut WelcomeState) {
+    let Some(_) = state.session else {
+        state.status_text = "No active editor".to_string();
+        return;
+    };
+    let mut quick = QuickInput::new(2, QuickKind::InputBox);
+    quick.title = Some("Save As".to_string());
+    quick.prompt = Some("Enter an absolute or workspace-relative file path".to_string());
+    quick.placeholder = Some("untitled.rt".to_string());
+    quick.show();
+    let initial = state
+        .session
+        .as_ref()
+        .and_then(|session| session.path.clone())
+        .unwrap_or_else(|| {
+            std::env::current_dir()
+                .unwrap_or_else(|_| std::path::PathBuf::from("."))
+                .join("untitled.rt")
+                .to_string_lossy()
+                .into_owned()
+        });
+    quick.set_value(initial);
+    state.save_prompt = Some(quick);
+    state.status_text = "Save As: type a path and press Enter".to_string();
+}
+
+fn save_active_document(state: &mut WelcomeState, force: bool) {
+    let Some(session) = &state.session else {
+        state.status_text = "No active editor".to_string();
+        return;
+    };
+    if session.is_untitled() {
+        open_save_prompt(state);
+        return;
+    }
+    let result = match &mut state.session {
+        Some(session) => if force { session.save_force() } else { session.save() },
+        None => return,
+    };
+    match result {
+        Ok(receipt) => {
+            state.status_text = format!("Saved {} ({} bytes)", receipt.path, receipt.bytes);
+        }
+        Err(error) => {
+            state.status_text = error;
+        }
+    }
+}
+
+fn close_active_editor(state: &mut WelcomeState) {
+    let dirty = state.session.as_ref().is_some_and(|session| session.is_dirty());
+    if dirty {
+        state.status_text = "Cannot close: save the modified file first".to_string();
+        return;
+    }
+    state.session = None;
+    state.open_file = None;
+    state.editor_lines.clear();
+    state.find_field = None;
+    state.status_text = "Closed editor".to_string();
+}
+
+fn execute_workbench_command(state: &mut WelcomeState, id: &str) {
+    match id {
+        "workbench.action.files.save" => save_active_document(state, false),
+        "workbench.action.files.saveAs" => open_save_prompt(state),
+        "workbench.action.files.saveForce" => save_active_document(state, true),
+        "workbench.action.files.revert" => {
+            let result = match &mut state.session {
+                Some(session) => session.reload(),
+                None => Err("No active editor".to_string()),
+            };
+            match result {
+                Ok(()) => state.refresh_editor_status(),
+                Err(error) => state.status_text = error,
+            }
+        }
+        "workbench.action.files.newUntitledFile" => state.open_untitled_document(),
+        "workbench.action.closeActiveEditor" => close_active_editor(state),
+        "undo" => {
+            if let Some(session) = &mut state.session {
+                session.undo();
+                state.refresh_editor_status();
+            }
+        }
+        "redo" => {
+            if let Some(session) = &mut state.session {
+                session.redo();
+                state.refresh_editor_status();
+            }
+        }
+        "actions.find" => {
+            if let Some(session) = &mut state.session {
+                session.begin_find(false);
+                state.find_field = Some(FindField::Query);
+                state.status_text = "Find: type to search, Enter for next, Esc to close".to_string();
+            } else {
+                state.status_text = "No active editor".to_string();
+            }
+        }
+        "editor.action.startFindReplaceAction" => {
+            if let Some(session) = &mut state.session {
+                session.begin_find(true);
+                state.find_field = Some(FindField::Query);
+                state.status_text = "Find and Replace".to_string();
+            } else {
+                state.status_text = "No active editor".to_string();
+            }
+        }
+        "editor.action.nextMatchFindAction" => {
+            if let Some(session) = &mut state.session {
+                session.find_next(false);
+                state.refresh_editor_status();
+            }
+        }
+        "editor.action.previousMatchFindAction" => {
+            if let Some(session) = &mut state.session {
+                session.find_next(true);
+                state.refresh_editor_status();
+            }
+        }
+        "editor.action.replaceAll" => {
+            if let Some(session) = &mut state.session {
+                session.replace_all();
+                state.refresh_editor_status();
+            }
+        }
+        "editor.action.selectAll" => {
+            if let Some(session) = &mut state.session {
+                session.select_all();
+                state.status_text = "Selected all".to_string();
+            }
+        }
+        "workbench.action.toggleSidebarVisibility" => {
+            state.show_sidebar = !state.show_sidebar;
+        }
+        "workbench.action.togglePanel" => {
+            state.show_panel = !state.show_panel;
+        }
+        "workbench.action.selectTheme" => state.cycle_theme(),
+        _ => state.status_text = format!("Command unavailable: {id}"),
+    }
+}
+
+fn complete_palette_command(state: &mut WelcomeState, command: &'static str) {
+    if state.palette.take().is_some() {
+        state.palette_history.push(command);
+    }
+    execute_workbench_command(state, command);
+}
+
+fn edit_quick_value(quick: &mut QuickInput, motion: InputMotion) {
+    quick.input_box.delete(motion);
+}
+
+fn handle_save_prompt_key(state: &mut WelcomeState, symbol: u32, modifiers: u16) -> bool {
+    if state.save_prompt.is_none() {
+        return false;
+    }
+    let control = modifiers & 0x0004 != 0;
+    let key = symbol_char(symbol).map(|character| character.to_ascii_lowercase());
+    if symbol == 0xff1b {
+        state.save_prompt = None;
+        state.status_text = "Save As cancelled".to_string();
+        return true;
+    }
+    if symbol == 0xff0d || symbol == 0xff8d {
+        let path = state.save_prompt.as_ref().map(|quick| quick.input_box.value.clone()).unwrap_or_default();
+        let result = match &mut state.session {
+            Some(session) => session.save_as(&path),
+            None => Err("No active editor".to_string()),
+        };
+        match result {
+            Ok(_) => {
+                state.save_prompt = None;
+                state.open_file = Some(path);
+                state.refresh_editor_status();
+            }
+            Err(error) => {
+                if let Some(quick) = &mut state.save_prompt {
+                    quick.validation_message = Some(error);
+                }
+            }
+        }
+        return true;
+    }
+    if let Some(quick) = &mut state.save_prompt {
+        match symbol {
+            0xff08 => edit_quick_value(quick, InputMotion::Left),
+            0xffff => edit_quick_value(quick, InputMotion::Right),
+            0xff51 => quick.input_box.move_caret(InputMotion::Left, modifiers & 0x0001 != 0),
+            0xff53 => quick.input_box.move_caret(InputMotion::Right, modifiers & 0x0001 != 0),
+            0xff50 => quick.input_box.move_caret(InputMotion::Home, modifiers & 0x0001 != 0),
+            0xff57 => quick.input_box.move_caret(InputMotion::End, modifiers & 0x0001 != 0),
+            _ if control && key == Some('a') => quick.input_box.select_all(),
+            _ if !control && modifiers & 0x0008 == 0 => {
+                if let Some(character) = symbol_char(symbol) {
+                    if !character.is_control() {
+                        let mut text = String::new();
+                        text.push(character);
+                        quick.input_box.insert(None, &text);
+                    }
+                }
+            }
+            _ => {}
+        }
+        quick.validation_message = None;
+    }
+    true
+}
+
+fn handle_palette_key(state: &mut WelcomeState, symbol: u32, modifiers: u16) -> bool {
+    if state.palette.is_none() {
+        return false;
+    }
+    let control = modifiers & 0x0004 != 0;
+    let alt = modifiers & 0x0008 != 0;
+    let key = symbol_char(symbol).map(|character| character.to_ascii_lowercase());
+    if symbol == 0xff1b {
+        if let Some(mut palette) = state.palette.take() {
+            palette.quick.did_hide();
+        }
+        state.status_text = "Command Palette closed".to_string();
+        return true;
+    }
+    if symbol == 0xff52 || symbol == 0xff54 {
+        if let Some(palette) = &mut state.palette {
+            palette.quick.focus(
+                if symbol == 0xff52 { QuickFocus::Previous } else { QuickFocus::Next },
+                crate::quick_input_view::page_size(state.height as f32),
+            );
+        }
+        return true;
+    }
+    if symbol == 0xff0d || symbol == 0xff8d {
+        let command = state.palette.as_ref().and_then(|palette| palette.focused_command());
+        if let Some(command) = command {
+            complete_palette_command(state, command);
+        }
+        return true;
+    }
+    let Some(palette) = &mut state.palette else { return true };
+    match symbol {
+        0xff08 => palette.quick.edit_input(|input| input.delete(InputMotion::Left)),
+        0xffff => palette.quick.edit_input(|input| input.delete(InputMotion::Right)),
+        0xff51 => palette.quick.edit_input(|input| input.move_caret(InputMotion::Left, modifiers & 0x0001 != 0)),
+        0xff53 => palette.quick.edit_input(|input| input.move_caret(InputMotion::Right, modifiers & 0x0001 != 0)),
+        0xff50 => palette.quick.edit_input(|input| input.move_caret(InputMotion::Home, modifiers & 0x0001 != 0)),
+        0xff57 => palette.quick.edit_input(|input| input.move_caret(InputMotion::End, modifiers & 0x0001 != 0)),
+        _ if control && key == Some('a') => palette.quick.edit_input(|input| input.select_all()),
+        _ if !control && !alt => {
+            if let Some(character) = symbol_char(symbol) {
+                if !character.is_control() {
+                    let mut text = String::new();
+                    text.push(character);
+                    palette.quick.edit_input(|input| input.insert(None, &text));
+                }
+            }
+        }
+        _ => {}
+    }
+    true
+}
+
+fn handle_find_key(state: &mut WelcomeState, symbol: u32, modifiers: u16) -> bool {
+    let Some(field) = state.find_field else { return false };
+    if state.session.is_none() {
+        state.find_field = None;
+        return false;
+    }
+    let control = modifiers & 0x0004 != 0;
+    let shift = modifiers & 0x0001 != 0;
+    let alt = modifiers & 0x0008 != 0;
+    let key = symbol_char(symbol).map(|character| character.to_ascii_lowercase());
+    if symbol == 0xff1b {
+        if let Some(session) = &mut state.session {
+            session.close_find();
+        }
+        state.find_field = None;
+        state.refresh_editor_status();
+        return true;
+    }
+    if symbol == 0xff09 {
+        let replace_visible = state.session.as_ref().is_some_and(|session| session.find.state.is_replace_revealed);
+        if replace_visible {
+            state.find_field = Some(if field == FindField::Query { FindField::Replace } else { FindField::Query });
+        }
+        return true;
+    }
+    if symbol == 0xff0d || symbol == 0xff8d {
+        match field {
+            FindField::Query => {
+                if let Some(session) = &mut state.session {
+                    session.find_next(shift);
+                }
+                state.refresh_editor_status();
+            }
+            FindField::Replace => {
+                if let Some(session) = &mut state.session {
+                    if alt { session.replace_all(); } else { session.replace_current(); }
+                }
+                state.refresh_editor_status();
+            }
+        }
+        return true;
+    }
+    if alt {
+        let option = match key {
+            Some('c') => Some(FindOption::MatchCase),
+            Some('w') => Some(FindOption::WholeWord),
+            Some('r') => Some(FindOption::Regex),
+            Some('p') => Some(FindOption::PreserveCase),
+            _ => None,
+        };
+        if let Some(option) = option {
+            if let Some(session) = &mut state.session {
+                session.toggle_find_option(option);
+                state.status_text = format!("Find: {} ({})", session.find_count_label(), session.find_options_compact());
+            }
+        }
+        return true;
+    }
+    if symbol == 0xff52 || symbol == 0xff54 {
+        if let Some(session) = &mut state.session {
+            session.find_next(symbol == 0xff52);
+        }
+        state.refresh_editor_status();
+        return true;
+    }
+    let mut changed = false;
+    if let Some(session) = &mut state.session {
+        let mut value = match field {
+            FindField::Query => session.find.state.search_string.clone(),
+            FindField::Replace => session.find.state.replace_string.clone(),
+        };
+        match symbol {
+            0xff08 => {
+                if value.pop().is_some() { changed = true; }
+            }
+            0xffff => {}
+            _ if control && key == Some('a') => {
+                if !value.is_empty() {
+                    value.clear();
+                    changed = true;
+                }
+            }
+            _ if !control => {
+                if let Some(character) = symbol_char(symbol) {
+                    if !character.is_control() {
+                        value.push(character);
+                        changed = true;
+                    }
+                }
+            }
+            _ => {}
+        }
+        if changed {
+            match field {
+                FindField::Query => session.set_find_query(&value),
+                FindField::Replace => session.set_replace_query(&value),
+            }
+            state.status_text = format!("Find: {}", session.find_count_label());
+        }
+    }
+    true
 }
 
 struct WelcomeGeometry {
@@ -853,17 +1487,182 @@ fn symbol_char(symbol: u32) -> Option<char> {
     None
 }
 
-fn handle_key_press(state: &mut WelcomeState, symbol: u32, modifiers: u16) -> bool {
+fn handle_global_shortcut(state: &mut WelcomeState, symbol: u32, modifiers: u16) -> bool {
     let control = modifiers & 0x0004 != 0;
     let shift = modifiers & 0x0001 != 0;
     let key = symbol_char(symbol).map(|character| character.to_ascii_lowercase());
-    if control && (key == Some('p') || key == Some('f') && shift) {
+    if symbol == 0xffbe || control && shift && key == Some('p') {
+        open_command_palette(state);
+        return true;
+    }
+    if control && key == Some('p') {
         state.active_activity = 1;
         state.show_sidebar = true;
         state.search_focused = true;
         state.status_text = "Search workspace files".to_string();
         return true;
     }
+    if control && key == Some('s') {
+        execute_workbench_command(state, if shift { "workbench.action.files.saveAs" } else { "workbench.action.files.save" });
+        return true;
+    }
+    if control && key == Some('z') {
+        execute_workbench_command(state, if shift { "redo" } else { "undo" });
+        return true;
+    }
+    if control && key == Some('y') {
+        execute_workbench_command(state, "redo");
+        return true;
+    }
+    if control && key == Some('f') {
+        execute_workbench_command(state, "actions.find");
+        return true;
+    }
+    if control && key == Some('h') {
+        execute_workbench_command(state, "editor.action.startFindReplaceAction");
+        return true;
+    }
+    if symbol == 0xffc0 || control && key == Some('g') {
+        execute_workbench_command(state, if shift { "editor.action.previousMatchFindAction" } else { "editor.action.nextMatchFindAction" });
+        return true;
+    }
+    false
+}
+
+fn handle_editor_key(state: &mut WelcomeState, symbol: u32, modifiers: u16) -> bool {
+    let control = modifiers & 0x0004 != 0;
+    let shift = modifiers & 0x0001 != 0;
+    let alt = modifiers & 0x0008 != 0;
+    let key = symbol_char(symbol).map(|character| character.to_ascii_lowercase());
+    if control && key == Some('a') {
+        execute_workbench_command(state, "editor.action.selectAll");
+        return true;
+    }
+    if control && key == Some('c') {
+        if let Some(session) = &state.session {
+            state.clipboard = session.copy_selection();
+            state.status_text = "Copied selection".to_string();
+        }
+        return true;
+    }
+    if control && key == Some('x') {
+        let cut = match &mut state.session {
+            Some(session) => session.cut_selection(),
+            None => String::new(),
+        };
+        if !cut.is_empty() {
+            state.clipboard = cut;
+        }
+        state.refresh_editor_status();
+        return true;
+    }
+    if control && key == Some('v') {
+        let text = state.clipboard.clone();
+        if let Some(session) = &mut state.session {
+            session.paste_text(&text);
+        }
+        state.refresh_editor_status();
+        return true;
+    }
+    let mut edited = false;
+    match symbol {
+        0xff0d | 0xff8d => edited = state.session.as_mut().is_some_and(|session| session.newline()),
+        0xff09 => edited = state.session.as_mut().is_some_and(|session| session.tab()),
+        0xff08 => edited = state.session.as_mut().is_some_and(|session| session.delete(true)),
+        0xffff => edited = state.session.as_mut().is_some_and(|session| session.delete(false)),
+        0xff51 => {
+            if let Some(session) = &mut state.session {
+                session.move_cursor(if control { CursorMove::WordLeft } else { CursorMove::Left }, shift);
+            }
+        }
+        0xff53 => {
+            if let Some(session) = &mut state.session {
+                session.move_cursor(if control { CursorMove::WordRight } else { CursorMove::Right }, shift);
+            }
+        }
+        0xff52 => {
+            for _ in 0..(if control { 8 } else { 1 }) {
+                if let Some(session) = &mut state.session {
+                    session.move_cursor(CursorMove::Up, shift);
+                }
+            }
+        }
+        0xff54 => {
+            for _ in 0..(if control { 8 } else { 1 }) {
+                if let Some(session) = &mut state.session {
+                    session.move_cursor(CursorMove::Down, shift);
+                }
+            }
+        }
+        0xff55 => {
+            for _ in 0..8 {
+                if let Some(session) = &mut state.session {
+                    session.move_cursor(CursorMove::Up, shift);
+                }
+            }
+        }
+        0xff56 => {
+            for _ in 0..8 {
+                if let Some(session) = &mut state.session {
+                    session.move_cursor(CursorMove::Down, shift);
+                }
+            }
+        }
+        0xff50 => {
+            if let Some(session) = &mut state.session {
+                session.move_cursor(if control { CursorMove::DocumentStart } else { CursorMove::Home }, shift);
+            }
+        }
+        0xff57 => {
+            if let Some(session) = &mut state.session {
+                session.move_cursor(if control { CursorMove::DocumentEnd } else { CursorMove::End }, shift);
+            }
+        }
+        _ if !control && !alt => {
+            if let Some(character) = symbol_char(symbol) {
+                if !character.is_control() {
+                    edited = state.session.as_mut().is_some_and(|session| session.type_character(character));
+                }
+            }
+        }
+        _ => {}
+    }
+    let visible_lines = editor_visible_lines(state);
+    if let Some(session) = &mut state.session {
+        session.reveal_cursor(visible_lines);
+    }
+    if edited || matches!(symbol, 0xff08 | 0xffff | 0xff0d | 0xff8d | 0xff09) {
+        state.refresh_editor_status();
+        true
+    } else if state.session.is_some() && (matches!(symbol, 0xff51..=0xff57) || (control && key == Some('c'))) {
+        state.refresh_editor_status();
+        true
+    } else {
+        false
+    }
+}
+
+fn handle_key_press(state: &mut WelcomeState, symbol: u32, modifiers: u16) -> bool {
+    if state.palette.is_some() {
+        return handle_palette_key(state, symbol, modifiers);
+    }
+    if state.save_prompt.is_some() {
+        return handle_save_prompt_key(state, symbol, modifiers);
+    }
+    if state.find_field.is_some() && handle_find_key(state, symbol, modifiers) {
+        return true;
+    }
+    if handle_global_shortcut(state, symbol, modifiers) {
+        return true;
+    }
+    if state.session.is_some() && !state.search_focused {
+        if handle_editor_key(state, symbol, modifiers) {
+            return true;
+        }
+    }
+    let control = modifiers & 0x0004 != 0;
+    let shift = modifiers & 0x0001 != 0;
+    let key = symbol_char(symbol).map(|character| character.to_ascii_lowercase());
     if !state.search_focused { return false; }
     match symbol {
         0xff1b => state.search_focused = false,
@@ -1018,6 +1817,7 @@ pub fn compose_welcome_state(logo: &[u8], logo_w: u32, logo_h: u32, state: &Welc
     if let Some(pn) = boxes.panel {
         draw_bottom_panel(&mut frame, w, h, pn, &pal, state);
     }
+    draw_editor_overlays(&mut frame, w, h, &pal, state);
     draw_status_bar(&mut frame, w, h, &pal, &state.status_text);
     frame
 }
@@ -1300,8 +2100,17 @@ fn draw_editor_part(
     } else {
         draw_logo_mark(frame, fw, fh, rect.x + 12, rect.y + 10, 14, pal);
     }
-    let tab_title = state.open_file.as_deref().and_then(|path| path.rsplit('/').next()).unwrap_or("Welcome");
-    text_rgb(frame, fw, fh, &clip_label(tab_title, tab_w.saturating_sub(42) as usize / 6), rect.x + 34, rect.y + 13, 1, pal.fg_primary);
+    let tab_title = match &state.session {
+        Some(session) => {
+            let mut title = session.title();
+            if session.is_dirty() {
+                title.push('*');
+            }
+            title
+        }
+        None => state.open_file.as_deref().and_then(|path| path.rsplit('/').next()).unwrap_or("Welcome").to_string(),
+    };
+    text_rgb(frame, fw, fh, &clip_label(&tab_title, tab_w.saturating_sub(42) as usize / 6), rect.x + 34, rect.y + 13, 1, pal.fg_primary);
 
     // Editor canvas
     let area = Rect {
@@ -1315,7 +2124,7 @@ fn draw_editor_part(
         return;
     }
 
-    if state.open_file.is_some() {
+    if state.session.is_some() {
         draw_open_file(frame, fw, fh, area, pal);
         return;
     }
@@ -1481,6 +2290,83 @@ fn draw_bottom_panel(frame: &mut [u8], fw: u32, fh: u32, rect: Rect, pal: &Palet
         _ => "Terminal host is not attached yet.",
     };
     text_rgb(frame, fw, fh, message, rect.x + 16, rect.y + 44, 1, pal.fg_muted);
+}
+
+fn draw_editor_overlays(frame: &mut [u8], fw: u32, fh: u32, pal: &Palette, state: &WelcomeState) {
+    if let Some(session) = &state.session {
+        if session.find.state.is_revealed {
+            let rect = find_overlay_rect(state);
+            draw_rounded_rect(frame, fw, fh, rect.x + 2, rect.y + 3, rect.w, rect.h, 4, pal.shell_bg, pal.border);
+            draw_rounded_rect(frame, fw, fh, rect.x, rect.y, rect.w, rect.h, 4, pal.card_bg, pal.card_border);
+            let query_focus = state.find_field == Some(FindField::Query);
+            let query_edge = if query_focus { pal.accent } else { pal.card_border };
+            draw_rounded_rect(frame, fw, fh, rect.x + 7, rect.y + 5, rect.w.saturating_sub(14), 25, 2, pal.input_bg, query_edge);
+            let query = &session.find.state.search_string;
+            let query_label = if query.is_empty() { "Find" } else { query };
+            let query_color = if query.is_empty() { pal.fg_muted } else { pal.fg_primary };
+            let max_chars = rect.w.saturating_sub(116) as usize / 6;
+            text_rgb(frame, fw, fh, &clip_label(query_label, max_chars), rect.x + 14, rect.y + 13, 1, query_color);
+            let count = session.find_count_label();
+            let count_x = rect.x + rect.w.saturating_sub(42 + text_width(&count, 1));
+            text_rgb(frame, fw, fh, &count, count_x, rect.y + 13, 1, pal.fg_muted);
+            text_rgb(frame, fw, fh, "x", rect.x + rect.w.saturating_sub(20), rect.y + 13, 1, pal.fg_muted);
+            if session.find.state.is_replace_revealed {
+                let replace_focus = state.find_field == Some(FindField::Replace);
+                let replace_edge = if replace_focus { pal.accent } else { pal.card_border };
+                draw_rounded_rect(frame, fw, fh, rect.x + 7, rect.y + 34, rect.w.saturating_sub(14), 25, 2, pal.input_bg, replace_edge);
+                let replace = &session.find.state.replace_string;
+                let replace_label = if replace.is_empty() { "Replace" } else { replace };
+                let replace_color = if replace.is_empty() { pal.fg_muted } else { pal.fg_primary };
+                text_rgb(frame, fw, fh, &clip_label(replace_label, rect.w.saturating_sub(28) as usize / 6), rect.x + 14, rect.y + 42, 1, replace_color);
+            }
+        }
+    }
+
+    if let Some(prompt) = &state.save_prompt {
+        let rect = save_prompt_rect(state);
+        draw_rounded_rect(frame, fw, fh, rect.x + 2, rect.y + 3, rect.w, rect.h, 5, pal.shell_bg, pal.border);
+        draw_rounded_rect(frame, fw, fh, rect.x, rect.y, rect.w, rect.h, 5, pal.card_bg, pal.card_border);
+        text_rgb(frame, fw, fh, "Save As", rect.x + 16, rect.y + 13, 2, pal.fg_primary);
+        draw_rounded_rect(frame, fw, fh, rect.x + 12, rect.y + 40, rect.w.saturating_sub(24), 26, 2, pal.input_bg, pal.accent);
+        let value = &prompt.input_box.value;
+        text_rgb(frame, fw, fh, &clip_label(value, rect.w.saturating_sub(44) as usize / 6), rect.x + 20, rect.y + 48, 1, pal.fg_primary);
+        let hint = prompt.validation_message.clone().unwrap_or_else(|| "Enter to save  Esc to cancel".to_string());
+        let hint_color = if prompt.validation_message.is_some() { pal.brand } else { pal.fg_muted };
+        text_rgb(frame, fw, fh, &clip_label(&hint, rect.w.saturating_sub(32) as usize / 6), rect.x + 16, rect.y + 74, 1, hint_color);
+    }
+
+    if let Some(palette) = &state.palette {
+        let rect = palette_rect(state);
+        draw_rounded_rect(frame, fw, fh, rect.x + 3, rect.y + 4, rect.w, rect.h, 5, pal.shell_bg, pal.border);
+        draw_rounded_rect(frame, fw, fh, rect.x, rect.y, rect.w, rect.h, 5, pal.card_bg, pal.card_border);
+        text_rgb(frame, fw, fh, "Command Palette", rect.x + 16, rect.y + 10, 1, pal.fg_primary);
+        draw_rounded_rect(frame, fw, fh, rect.x + 12, rect.y + 28, rect.w.saturating_sub(24), 28, 3, pal.input_bg, pal.accent);
+        let value = &palette.quick.input_box.value;
+        let input_label = if value.is_empty() { "Type a command" } else { value };
+        let input_color = if value.is_empty() { pal.fg_muted } else { pal.fg_primary };
+        text_rgb(frame, fw, fh, &clip_label(input_label, rect.w.saturating_sub(44) as usize / 6), rect.x + 20, rect.y + 38, 1, input_color);
+        let mut list_y = rect.y + 64;
+        let visible = palette.quick.order.len().min(9);
+        for visible_index in 0..visible {
+            let row_index = palette.quick.order[visible_index];
+            let Some(row) = palette.quick.rows.get(row_index) else { continue };
+            let active = palette.quick.focused == Some(row_index);
+            if active {
+                fill_rgb(frame, fw, fh, rect.x + 8, list_y, rect.w.saturating_sub(16), 22, pal.selection_bg);
+                fill_rgb(frame, fw, fh, rect.x + 8, list_y, 2, 22, pal.accent);
+            }
+            let label_color = if active { pal.fg_primary } else { pal.fg_text };
+            text_rgb(frame, fw, fh, &clip_label(&row.item.label, rect.w.saturating_sub(140) as usize / 6), rect.x + 18, list_y + 7, 1, label_color);
+            if let Some(description) = &row.item.description {
+                let shortcut_x = rect.x + rect.w.saturating_sub(16 + text_width(description, 1));
+                text_rgb(frame, fw, fh, description, shortcut_x, list_y + 7, 1, pal.fg_dim);
+            }
+            list_y += PALETTE_ROW_H;
+        }
+        if visible == 0 {
+            text_rgb(frame, fw, fh, "No matching commands", rect.x + 18, list_y + 8, 1, pal.fg_muted);
+        }
+    }
 }
 
 fn draw_status_bar(frame: &mut [u8], fw: u32, fh: u32, pal: &Palette, status_text: &str) {
@@ -1865,7 +2751,8 @@ fn centered(screen: u16, pane: u16) -> u16 {
 
 fn paint_workbench(stream: &mut UnixStream, server: &ServerIds, window: u32, gc: u32, font: u32, state: &WelcomeState, frame: &[u8]) -> Result<(), String> {
     paint(stream, server, window, gc, state.width, state.height, frame)?;
-    draw_editor_overlay(stream, window, gc, font, state)
+    draw_editor_overlay(stream, window, gc, font, state)?;
+    draw_editor_cursor(stream, window, gc, state)
 }
 
 fn paint(stream: &mut UnixStream, server: &ServerIds, window: u32, gc: u32, fw: u32, fh: u32, frame: &[u8]) -> Result<(), String> {
@@ -2111,29 +2998,59 @@ fn draw_editor_line(stream: &mut UnixStream, window: u32, gc: u32, text: &str, s
 }
 
 fn draw_editor_overlay(stream: &mut UnixStream, window: u32, gc: u32, font: u32, state: &WelcomeState) -> Result<(), String> {
-    if state.open_file.is_none() {
+    let Some(session) = &state.session else {
         return Ok(());
-    }
+    };
     send(stream, &change_gc_value(gc, 1 << 14, font))?;
-    let editor = compute_boxes(state).editor;
-    let area = Rect { x: editor.x, y: editor.y + TAB_H, w: editor.w, h: editor.h.saturating_sub(TAB_H) };
+    let area = editor_canvas_rect(state);
     let visible_lines = area.h.saturating_sub(20) / EDITOR_LINE_HEIGHT;
     let palette = Palette::for_theme(state.theme);
     for index in 0..visible_lines as usize {
         let baseline = area.y + EDITOR_FONT_BASELINE + index as u32 * EDITOR_LINE_HEIGHT;
-        let Some(line) = state.editor_lines.get(index) else { continue };
-        let number = format!("{}", index + 1);
+        let line_index = session.scroll_line + index;
+        let Some(line) = session.lines().get(line_index) else { continue };
+        let number = format!("{}", line_index + 1);
         let number_x = area.x + 70u32.saturating_sub(editor_text_width(&number) + 12);
         send(stream, &change_gc_value(gc, 1 << 2, rgb_pixel(palette.fg_dim)))?;
         draw_editor_line(stream, window, gc, &number, number_x, baseline)?;
         send(stream, &change_gc_value(gc, 1 << 2, rgb_pixel(palette.fg_text)))?;
         draw_editor_line(stream, window, gc, line, area.x + 84, baseline)?;
     }
-    if state.editor_lines.is_empty() {
+    if session.lines().is_empty() || session.lines().len() == 1 && session.lines()[0].is_empty() {
         send(stream, &change_gc_value(gc, 1 << 2, rgb_pixel(palette.fg_muted)))?;
         draw_editor_line(stream, window, gc, "This file is empty.", area.x + 84, area.y + EDITOR_FONT_BASELINE)?;
     }
     Ok(())
+}
+
+fn poly_fill_rectangle(window: u32, gc: u32, x: u16, y: u16, width: u16, height: u16) -> Vec<u8> {
+    let mut out = vec![71, 0];
+    push_u16(&mut out, 5);
+    push_u32(&mut out, window);
+    push_u32(&mut out, gc);
+    push_u16(&mut out, x);
+    push_u16(&mut out, y);
+    push_u16(&mut out, width);
+    push_u16(&mut out, height);
+    out
+}
+
+fn draw_editor_cursor(stream: &mut UnixStream, window: u32, gc: u32, state: &WelcomeState) -> Result<(), String> {
+    let Some(session) = &state.session else { return Ok(()) };
+    let area = editor_canvas_rect(state);
+    let visible_lines = area.h.saturating_sub(20) / EDITOR_LINE_HEIGHT;
+    let cursor_line = session.cursor().line;
+    if cursor_line < session.scroll_line || cursor_line >= session.scroll_line + visible_lines as usize {
+        return Ok(());
+    }
+    let row = cursor_line - session.scroll_line;
+    let line = session.lines().get(cursor_line).map(String::as_str).unwrap_or("");
+    let prefix: String = line.chars().take(session.cursor().column).collect();
+    let x = area.x + 84 + editor_text_width(&prefix);
+    let y = area.y + 4 + row as u32 * EDITOR_LINE_HEIGHT;
+    let palette = Palette::for_theme(state.theme);
+    send(stream, &change_gc_value(gc, 1 << 2, rgb_pixel(palette.accent)))?;
+    send(stream, &poly_fill_rectangle(window, gc, x as u16, y as u16, 2, 18))
 }
 
 fn rgb_pixel(color: (u8, u8, u8)) -> u32 {

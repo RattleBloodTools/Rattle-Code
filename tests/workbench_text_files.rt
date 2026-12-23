@@ -1,0 +1,1106 @@
+use super::*;
+use crate::document_editor::EditReason;
+use crate::editor_coords::Position;
+use crate::file_watcher::{Change, ChangeType};
+use crate::save_participants::SaveParticipants;
+use crate::snippet_parser::Indentation;
+use std::time::{Duration, SystemTime};
+
+fn temp_root(name: &str) -> PathBuf {
+    let root = std::env::temp_dir().join(format!("rattle-text-files-{name}-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    std::fs::create_dir_all(&root).unwrap();
+    root
+}
+
+fn write_text(path: &Path, text: &str) {
+    std::fs::write(path, text).unwrap();
+}
+
+fn read_text(path: &Path) -> String {
+    std::fs::read_to_string(path).unwrap()
+}
+
+fn set_modified_ms(path: &Path, millis: u64) {
+    let file = std::fs::OpenOptions::new().write(true).open(path).unwrap();
+    file.set_modified(SystemTime::UNIX_EPOCH + Duration::from_millis(millis)).unwrap();
+}
+
+fn set_modified_seconds(path: &Path, seconds: u64) {
+    set_modified_ms(path, seconds * 1000);
+}
+
+fn type_at_start(service: &mut TextFileService, key: &ModelKey, text: &str) {
+    let editor = service.editor_mut(key).unwrap();
+    let at = Position::new(0, 0);
+    editor.execute_edits(vec![(at, at, text.to_owned(), false)], None, EditReason::Unknown("type"));
+}
+
+fn type_at_end(service: &mut TextFileService, key: &ModelKey, text: &str) {
+    let editor = service.editor_mut(key).unwrap();
+    let lines = editor.document().lines().to_vec();
+    let last = lines.len() - 1;
+    let end = Position::new(last, lines[last].chars().count());
+    editor.execute_edits(vec![(end, end, text.to_owned(), false)], None, EditReason::Unknown("type"));
+}
+
+fn open_written(service: &mut TextFileService, path: &Path, text: &str, seconds: u64) -> ModelKey {
+    write_text(path, text);
+    set_modified_seconds(path, seconds);
+    service.open_file(path).unwrap()
+}
+
+fn open_reads_encodings_eol_and_stat() {
+    let root = temp_root("open");
+    let mut service = TextFileService::new();
+    let crlf = root.join("crlf.txt");
+    let key = open_written(&mut service, &crlf, "one\r\ntwo\r\n", 1_000_000);
+    let model = service.model(&key).unwrap();
+    assert_eq!(model.file.text(), "one\r\ntwo\r\n");
+    assert_eq!(model.file.editor.document().eol(), "\r\n");
+    assert_eq!(model.file.encoding, "utf8");
+    let stat = model.stat.unwrap();
+    assert_eq!(stat.size, 10);
+    assert_eq!(stat.mtime_ms, 1_000_000_000);
+    assert_eq!(disk_stat(&crlf), Some(stat));
+
+    let bom = root.join("bom.txt");
+    std::fs::write(&bom, [0xEF, 0xBB, 0xBF, b'h', b'i']).unwrap();
+    let bom_key = service.open_file(&bom).unwrap();
+    assert_eq!(service.model(&bom_key).unwrap().file.encoding, "utf8bom");
+    assert_eq!(service.model(&bom_key).unwrap().file.text(), "hi");
+    let user_data = service.open_user_data_file(&crlf).unwrap();
+    assert_eq!(user_data.scheme, USER_DATA_SCHEME);
+    assert_eq!(service.model(&user_data).unwrap().file.text(), "one\r\ntwo\r\n");
+    assert!(!service.model(&user_data).unwrap().is_placeholder());
+    assert!(!service.model(&user_data).unwrap().is_dirty());
+    assert!(!service.model(&user_data).unwrap().is_orphan());
+    type_at_start(&mut service, &bom_key, "x");
+    assert!(service.save(&bom_key, &SaveOptions::default()).is_saved());
+    let saved = std::fs::read(&bom).unwrap();
+    assert_eq!(&saved[..3], &[0xEF, 0xBB, 0xBF]);
+    assert_eq!(crate::text_encoding::decode(&saved, "utf8bom"), "xhi");
+
+    let utf16 = root.join("utf16.txt");
+    std::fs::write(&utf16, [0xFF, 0xFE, b'h', 0, b'i', 0]).unwrap();
+    let utf16_key = service.open_file(&utf16).unwrap();
+    assert_eq!(service.model(&utf16_key).unwrap().file.encoding, "utf16le");
+    assert_eq!(service.model(&utf16_key).unwrap().file.text(), "hi");
+    type_at_start(&mut service, &utf16_key, "x");
+    assert!(service.save(&utf16_key, &SaveOptions::default()).is_saved());
+    let saved = std::fs::read(&utf16).unwrap();
+    assert_eq!(&saved[..2], &[0xFF, 0xFE]);
+    assert_eq!(crate::text_encoding::decode(&saved, "utf16le"), "xhi");
+
+    let missing = root.join("missing.txt");
+    assert_eq!(service.open_file(&missing).unwrap_err(), OpenError::NotFound);
+    let subject = root.join("folder");
+    std::fs::create_dir(&subject).unwrap();
+    assert_eq!(service.open_file(&subject).unwrap_err(), OpenError::Failed);
+    assert_eq!(service.open_count(), 4);
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+fn editing_then_save_persists_and_cleans_the_model() {
+    let root = temp_root("save");
+    let mut service = TextFileService::new();
+    let path = root.join("edit.txt");
+    let key = open_written(&mut service, &path, "hello\n", 1_000_000);
+    assert!(!service.is_dirty(&key));
+    assert_eq!(service.save(&key, &SaveOptions::default()), SaveOutcome::SkippedClean);
+    assert_eq!(read_text(&path), "hello\n");
+
+    type_at_start(&mut service, &key, "x");
+    assert!(service.is_dirty(&key));
+    assert_eq!(service.model(&key).unwrap().file.text(), "xhello\n");
+    let outcome = service.save(&key, &SaveOptions::default());
+    assert_eq!(outcome, SaveOutcome::Saved { bytes: 7, created: false });
+    assert!(outcome.is_saved());
+    assert_eq!(read_text(&path), "xhello\n");
+    assert!(!service.is_dirty(&key));
+    assert_eq!(service.save(&key, &SaveOptions::default()), SaveOutcome::SkippedClean);
+
+    let outcome = service.save(&key, &SaveOptions { force: true, ..SaveOptions::default() });
+    assert_eq!(outcome, SaveOutcome::Saved { bytes: 7, created: false });
+    assert!(!service.is_dirty(&key));
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+fn save_participants_trim_and_final_newline_unless_skipped() {
+    let root = temp_root("participants");
+    let mut service = TextFileService::new();
+    service.participants = SaveParticipants {
+        trim_trailing_whitespace: true,
+        trim_in_regex_and_strings: false,
+        insert_final_newline: true,
+        trim_final_newlines: true,
+        spared_cursors: Vec::new(),
+    };
+    let path = root.join("trim.txt");
+    let key = open_written(&mut service, &path, "one", 1_000_000);
+    assert!(service.update_model(&key, "one  \n\n\n", false));
+    assert_eq!(service.model(&key).unwrap().file.text(), "one  \n\n\n");
+    let outcome = service.save(&key, &SaveOptions::default());
+    assert!(outcome.is_saved());
+    assert_eq!(service.model(&key).unwrap().file.text(), "one\n");
+    assert_eq!(read_text(&path), "one\n");
+
+    assert!(service.update_model(&key, "one  \n\n\n", false));
+    let outcome = service.save(&key, &SaveOptions { skip_participants: true, ..SaveOptions::default() });
+    assert!(outcome.is_saved());
+    assert_eq!(service.model(&key).unwrap().file.text(), "one  \n\n\n");
+    assert_eq!(read_text(&path), "one  \n\n\n");
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+fn stale_write_conflict_is_explained_and_ignored_on_request() {
+    let root = temp_root("conflict");
+    let path = root.join("conflict.txt");
+    let mut service = TextFileService::new();
+    let key = open_written(&mut service, &path, "base", 1_000_000);
+    type_at_start(&mut service, &key, "edit:");
+    write_text(&path, "EXTERNAL LONGER");
+    set_modified_seconds(&path, 2_000_000);
+
+    let outcome = service.save(&key, &SaveOptions::default());
+    assert_eq!(outcome, SaveOutcome::Failed(SaveError::ModifiedSince));
+    assert_eq!(read_text(&path), "EXTERNAL LONGER");
+    assert!(service.is_dirty(&key));
+    let notice = service.save_error(&key).unwrap().clone();
+    assert_eq!(notice.id, key.resource());
+    assert_eq!(notice.message, conflict_message("conflict.txt"));
+    assert_eq!(notice.primary[0].id, CMD_RESOLVE_CONFLICT);
+    assert_eq!(notice.primary[1].id, CMD_SAVE_IGNORE_MODIFIED_SINCE);
+    assert_eq!(notice.secondary[0].id, CMD_CONFIGURE_SAVE_CONFLICT);
+    assert_eq!(service.last_notice.as_ref().unwrap().message, notice.message);
+    assert_eq!(service.save_error_count(), 1);
+
+    let outcome = service.save(&key, &SaveOptions { ignore_modified_since: true, ..SaveOptions::default() });
+    assert_eq!(outcome, SaveOutcome::Saved { bytes: "edit:base".len(), created: false });
+    assert_eq!(read_text(&path), "edit:base");
+    assert!(!service.is_dirty(&key));
+    assert!(service.save_error(&key).is_none());
+    assert_eq!(service.save_error_count(), 0);
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+fn a_conflict_needs_a_newer_mtime_and_a_different_size() {
+    let root = temp_root("conflict-shape");
+    let path = root.join("shape.txt");
+    let mut service = TextFileService::new();
+    let key = open_written(&mut service, &path, "base", 1_000_000);
+    type_at_start(&mut service, &key, "!");
+    let seen = service.model(&key).unwrap().stat.unwrap();
+
+    // A newer file of the same size replaces nothing else: upstream compares the last seen size, not the edit.
+    write_text(&path, "away");
+    set_modified_ms(&path, seen.mtime_ms + 5000);
+    let outcome = service.save(&key, &SaveOptions::default());
+    assert_eq!(outcome, SaveOutcome::Saved { bytes: "!base".len(), created: false });
+    assert_eq!(read_text(&path), "!base");
+
+    // An older file of another size is not newer than the version the model saw.
+    type_at_start(&mut service, &key, "?");
+    let seen = service.model(&key).unwrap().stat.unwrap();
+    write_text(&path, "an older, differently sized file");
+    set_modified_ms(&path, seen.mtime_ms.saturating_sub(100_000));
+    let outcome = service.save(&key, &SaveOptions::default());
+    assert!(outcome.is_saved());
+    assert_eq!(read_text(&path), "?!base");
+
+    // files.saveConflictResolution = overwriteFileOnDisk turns the stale check off.
+    service.settings.set_conflict_resolution(Some(SAVE_CONFLICT_OVERWRITE));
+    type_at_start(&mut service, &key, "x");
+    let seen = service.model(&key).unwrap().stat.unwrap();
+    write_text(&path, "newer and much longer external content");
+    set_modified_ms(&path, seen.mtime_ms + 5000);
+    let outcome = service.save(&key, &SaveOptions::default());
+    assert!(outcome.is_saved());
+    assert_eq!(read_text(&path), "x?!base");
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+fn save_error_notices_carry_upstream_messages_and_actions() {
+    let modified = save_error_notice("file:///w/a.txt", "a.txt", &SaveError::ModifiedSince);
+    assert_eq!(modified.id, "file:///w/a.txt");
+    assert_eq!(modified.message, conflict_message("a.txt"));
+    let labels: Vec<&str> = modified.primary.iter().map(|action| action.label).collect();
+    assert_eq!(labels, vec!["Compare", "Overwrite"]);
+    assert_eq!(modified.secondary.len(), 1);
+    assert_eq!(modified.secondary[0].id, CMD_CONFIGURE_SAVE_CONFLICT);
+    assert_eq!(modified.secondary[0].label, "Configure");
+    assert_eq!(modified.secondary[0].command, CMD_OPEN_SETTINGS);
+    assert_eq!(modified.secondary[0].argument, Some(SAVE_CONFLICT_SETTING));
+    assert_eq!(modified.secondary[0].elevated, None);
+
+    let locked = save_error_notice("file:///w/a.txt", "a.txt", &SaveError::WriteLocked { tried_unlock: false });
+    assert_eq!(locked.message, locked_message("a.txt"));
+    let labels: Vec<&str> = locked.primary.iter().map(|action| action.label).collect();
+    assert_eq!(labels, vec!["Overwrite", "Save As...", "Revert"]);
+    assert_eq!(locked.primary[0].id, CMD_UNLOCK);
+    assert!(locked.secondary.is_empty());
+
+    let sudo = save_error_notice("file:///w/a.txt", "a.txt", &SaveError::WriteLocked { tried_unlock: true });
+    assert_eq!(sudo.message, "Failed to save 'a.txt': File is read-only. Select 'Overwrite as Sudo' to retry as superuser.");
+    assert_eq!(sudo.primary[0], NoticeAction { id: CMD_SAVE_MODEL_ELEVATED, label: "Overwrite as Sudo...", command: CMD_SAVE_MODEL_ELEVATED, argument: None, elevated: Some(true) });
+    assert_eq!(sudo.primary[1].command, CMD_SAVE_MODEL_AS);
+    assert_eq!(sudo.primary[1].argument, None);
+
+    let permission = save_error_notice("file:///w/a.txt", "a.txt", &SaveError::PermissionDenied);
+    assert_eq!(permission.message, "Failed to save 'a.txt': Insufficient permissions. Select 'Retry as Sudo' to retry as superuser.");
+    assert_eq!(permission.primary[0], NoticeAction { id: CMD_SAVE_MODEL_ELEVATED, label: "Retry as Sudo...", command: CMD_SAVE_MODEL_ELEVATED, argument: None, elevated: Some(false) });
+    let labels: Vec<&str> = permission.primary.iter().map(|action| action.label).collect();
+    assert_eq!(labels, vec!["Retry as Sudo...", "Save As...", "Revert"]);
+
+    let other = save_error_notice("file:///w/a.txt", "a.txt", &SaveError::Other("disk full".to_owned()));
+    assert_eq!(other.message, "Failed to save 'a.txt': disk full");
+    let labels: Vec<&str> = other.primary.iter().map(|action| action.label).collect();
+    assert_eq!(labels, vec!["Retry", "Save As...", "Revert"]);
+    assert_eq!(other.primary[0].id, CMD_SAVE_MODEL);
+    assert!(other.secondary.is_empty());
+}
+
+fn a_save_from_the_conflict_editor_asks_for_conflict_help_instead() {
+    let root = temp_root("conflict-help");
+    let path = root.join("help.txt");
+    let mut service = TextFileService::new();
+    let key = open_written(&mut service, &path, "base", 1_000_000);
+    type_at_start(&mut service, &key, "x");
+    write_text(&path, "external and longer");
+    set_modified_seconds(&path, 2_000_000);
+    service.active_conflict_path = Some(path.clone());
+
+    let outcome = service.save(&key, &SaveOptions::default());
+    assert_eq!(outcome, SaveOutcome::Failed(SaveError::ModifiedSince));
+    assert_eq!(service.conflict_help_requests(), 1);
+    assert!(service.save_error(&key).is_none());
+    assert!(service.last_notice.is_none());
+
+    service.active_conflict_path = None;
+    let outcome = service.save(&key, &SaveOptions::default());
+    assert_eq!(outcome, SaveOutcome::Failed(SaveError::ModifiedSince));
+    assert_eq!(service.conflict_help_requests(), 1);
+    assert!(service.save_error(&key).is_some());
+    assert_eq!(service.save_error_count(), 1);
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+fn write_error_classification_and_unlock() {
+    use std::os::unix::fs::PermissionsExt;
+    let root = temp_root("write-error");
+    let path = root.join("ro.txt");
+    write_text(&path, "x");
+    let mut permissions = std::fs::metadata(&path).unwrap().permissions();
+    permissions.set_mode(0o444);
+    std::fs::set_permissions(&path, permissions).unwrap();
+    assert!(crate::file_service::disk::write_locked(&std::fs::metadata(&path).unwrap()));
+
+    let denied = std::io::Error::new(std::io::ErrorKind::PermissionDenied, "denied");
+    assert_eq!(classify_write_error(&path, &denied, false), SaveError::WriteLocked { tried_unlock: false });
+    assert_eq!(classify_write_error(&path, &denied, true), SaveError::WriteLocked { tried_unlock: true });
+
+    unlock(&path).unwrap();
+    let metadata = std::fs::metadata(&path).unwrap();
+    assert!(!crate::file_service::disk::write_locked(&metadata));
+    assert_eq!(metadata.permissions().mode() & 0o200, 0o200);
+    assert_eq!(classify_write_error(&path, &denied, false), SaveError::PermissionDenied);
+
+    let other = std::io::Error::other("boom");
+    match classify_write_error(&path, &other, false) {
+        SaveError::Other(message) => assert!(message.contains("boom")),
+        _ => panic!("a non-permission error stays Other"),
+    }
+    let missing = std::io::Error::new(std::io::ErrorKind::NotFound, "gone");
+    match classify_write_error(&path, &missing, false) {
+        SaveError::Other(message) => assert!(message.contains("gone")),
+        _ => panic!("only permission denied is classified"),
+    }
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+fn revert_reloads_or_cleans_a_missing_file() {
+    let root = temp_root("revert");
+    let path = root.join("revert.txt");
+    let mut service = TextFileService::new();
+    let key = open_written(&mut service, &path, "one\ntwo\n", 1_000_000);
+    type_at_start(&mut service, &key, "x");
+    write_text(&path, "disk\n");
+    set_modified_seconds(&path, 2_000_000);
+    assert_eq!(service.save(&key, &SaveOptions::default()), SaveOutcome::Failed(SaveError::ModifiedSince));
+    assert!(service.save_error(&key).is_some());
+
+    assert_eq!(service.revert(&key), Ok(true));
+    assert_eq!(service.model(&key).unwrap().file.text(), "disk\n");
+    assert!(!service.is_dirty(&key));
+    assert!(service.save_error(&key).is_none());
+    assert_eq!(service.model(&key).unwrap().stat, disk_stat(&path));
+    assert_eq!(service.revert(&key), Ok(false));
+
+    std::fs::remove_file(&path).unwrap();
+    assert_eq!(service.revert(&key), Ok(false));
+    assert_eq!(service.model(&key).unwrap().file.text(), "disk\n");
+    assert!(!service.is_dirty(&key));
+
+    // A read that fails for another reason keeps the model and reports the localized read message.
+    std::fs::create_dir(&path).unwrap();
+    match service.revert(&key) {
+        Err(message) => {
+            assert!(message.starts_with("Unable to read file '"));
+            assert!(message.contains("revert.txt"));
+        }
+        Ok(_) => panic!("reading a directory cannot succeed"),
+    }
+    assert_eq!(service.revert(&ModelKey::file(root.join("never-opened.txt"))), Ok(false));
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+fn revert_untitled_empties_the_draft() {
+    let mut service = TextFileService::new();
+    let key = service.open_untitled(None, None);
+    assert!(service.update_model(&key, "draft", false));
+    assert!(service.is_dirty(&key));
+    service.revert_untitled(&key);
+    assert_eq!(service.model(&key).unwrap().file.text(), "");
+    assert!(!service.model(&key).unwrap().associated_file);
+    assert_eq!(service.model(&key).unwrap().host_reference, None);
+    // update_model(..., false): the emptied draft is still dirty; the caller disposes its editor.
+    assert!(service.is_dirty(&key));
+
+    let fresh = service.open_untitled(None, None);
+    service.revert_untitled(&fresh);
+    assert!(!service.is_dirty(&fresh));
+    assert_eq!(service.model(&fresh).unwrap().file.text(), "");
+}
+
+fn update_model_uses_one_minimal_edit_and_keeps_undo() {
+    let root = temp_root("update-model");
+    let path = root.join("update.txt");
+    let mut service = TextFileService::new();
+    let key = open_written(&mut service, &path, "one\ntwo\n", 1_000_000);
+
+    assert!(service.update_model(&key, "one\nthree\n", false));
+    assert_eq!(service.model(&key).unwrap().file.text(), "one\nthree\n");
+    assert!(service.is_dirty(&key));
+    assert!(!service.update_model(&key, "one\nthree\n", false));
+    let editor = service.editor_mut(&key).unwrap();
+    assert!(editor.undo().is_some());
+    assert_eq!(service.model(&key).unwrap().file.text(), "one\ntwo\n");
+    assert!(!service.is_dirty(&key));
+
+    type_at_start(&mut service, &key, "x");
+    assert!(service.update_model(&key, "one\ntwo\n", true));
+    assert_eq!(service.model(&key).unwrap().file.text(), "one\ntwo\n");
+    assert!(!service.is_dirty(&key));
+    // The reload was an edit like updateModel's: undo returns the dirty text.
+    assert!(service.editor_mut(&key).unwrap().undo().is_some());
+    assert_eq!(service.model(&key).unwrap().file.text(), "xone\ntwo\n");
+    assert!(service.is_dirty(&key));
+
+    assert!(!service.update_model(&ModelKey::file(root.join("absent")), "anything", true));
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+fn split_lines_and_an_eol_change_rebuild_the_editor() {
+    let (lines, eol) = split_lines("a\r\nb\r\n");
+    assert_eq!(lines, vec!["a".to_owned(), "b".to_owned(), "".to_owned()]);
+    assert_eq!(eol, Some("\r\n"));
+    let (lines, eol) = split_lines("a\r\nb\n");
+    assert_eq!(lines, vec!["a".to_owned(), "b".to_owned(), "".to_owned()]);
+    assert_eq!(eol, Some("\n"));
+    assert_eq!(split_lines("abc"), (vec!["abc".to_owned()], None));
+    assert_eq!(preferred_eol("no breaks"), "\n");
+    assert_eq!(preferred_eol("a\r\nb\r\n"), "\r\n");
+
+    let root = temp_root("eol");
+    let path = root.join("eol.txt");
+    let mut service = TextFileService::new();
+    let key = open_written(&mut service, &path, "a\nb\n", 1_000_000);
+    assert_eq!(service.model(&key).unwrap().file.editor.document().eol(), "\n");
+    assert!(service.update_model(&key, "a\r\nb\r\n", true));
+    assert_eq!(service.model(&key).unwrap().file.editor.document().eol(), "\r\n");
+    assert_eq!(service.model(&key).unwrap().file.text(), "a\r\nb\r\n");
+    assert!(!service.is_dirty(&key));
+    assert!(service.update_model(&key, "a\nb\nc\n", true));
+    assert_eq!(service.model(&key).unwrap().file.editor.document().eol(), "\n");
+    assert_eq!(service.model(&key).unwrap().file.text(), "a\nb\nc\n");
+    assert!(!service.is_dirty(&key));
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+fn reload_model_ignores_an_unchanged_stat_and_dirty_models() {
+    let root = temp_root("reload");
+    let path = root.join("reload.txt");
+    let mut service = TextFileService::new();
+    let key = open_written(&mut service, &path, "one", 1_000_000);
+    write_text(&path, "two");
+    set_modified_seconds(&path, 2_000_000);
+    assert!(service.reload_model(&key));
+    assert_eq!(service.model(&key).unwrap().file.text(), "two");
+    assert!(!service.is_dirty(&key));
+    assert_eq!(service.model(&key).unwrap().stat, disk_stat(&path));
+
+    // The stat is the etag: same mtime and size is not read again, even when the bytes changed.
+    assert!(!service.reload_model(&key));
+    write_text(&path, "TWO");
+    set_modified_ms(&path, 2_000_000_000);
+    assert!(!service.reload_model(&key));
+    assert_eq!(service.model(&key).unwrap().file.text(), "two");
+
+    type_at_start(&mut service, &key, "e");
+    write_text(&path, "three");
+    set_modified_seconds(&path, 3_000_000);
+    assert!(!service.reload_model(&key));
+    assert_eq!(service.model(&key).unwrap().file.text(), "etwo");
+    assert!(service.is_dirty(&key));
+    let outcomes = service.files_changed(&[Change { path: path.clone(), kind: ChangeType::Updated }]);
+    assert_eq!(outcomes[0], FileChangeOutcome::Ignored);
+    assert_eq!(service.model(&key).unwrap().file.text(), "etwo");
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+fn files_changed_reloads_clean_models_and_orphans_deleted_ones() {
+    let root = temp_root("changed");
+    let path = root.join("changed.txt");
+    let mut service = TextFileService::new();
+    let key = open_written(&mut service, &path, "one", 1_000_000);
+    assert_eq!(service.model(&key).unwrap().file.orphan, false);
+    write_text(&path, "two");
+    set_modified_seconds(&path, 2_000_000);
+    let outcomes = service.files_changed(&[Change { path: path.clone(), kind: ChangeType::Updated }]);
+    assert_eq!(outcomes[0], FileChangeOutcome::Reloaded);
+    assert_eq!(outcomes[1], FileChangeOutcome::NoModel);
+    assert_eq!(service.model(&key).unwrap().file.text(), "two");
+
+    std::fs::remove_file(&path).unwrap();
+    let outcomes = service.files_changed(&[Change { path: path.clone(), kind: ChangeType::Deleted }]);
+    assert_eq!(outcomes[0], FileChangeOutcome::Orphaned);
+    assert!(service.model(&key).unwrap().file.orphan);
+    write_text(&path, "back");
+    let outcomes = service.files_changed(&[Change { path: path.clone(), kind: ChangeType::Added }]);
+    assert_eq!(outcomes[0], FileChangeOutcome::OrphanCleared);
+    assert!(!service.model(&key).unwrap().file.orphan);
+    assert_eq!(service.model(&key).unwrap().file.text(), "back");
+
+    // A Deleted event whose path is present again is the recheck of upstream's 100 ms delay: no orphan.
+    let outcomes = service.files_changed(&[Change { path: path.clone(), kind: ChangeType::Deleted }]);
+    assert_eq!(outcomes[0], FileChangeOutcome::Ignored);
+    assert!(!service.model(&key).unwrap().file.orphan);
+
+    type_at_start(&mut service, &key, "d");
+    write_text(&path, "external");
+    set_modified_seconds(&path, 4_000_000);
+    let outcomes = service.files_changed(&[Change { path: path.clone(), kind: ChangeType::Updated }]);
+    assert_eq!(outcomes[0], FileChangeOutcome::Ignored);
+    assert_eq!(service.model(&key).unwrap().file.text(), "dback");
+    assert!(service.is_dirty(&key));
+
+    std::fs::remove_file(&path).unwrap();
+    let outcomes = service.files_changed(&[Change { path: path.clone(), kind: ChangeType::Deleted }]);
+    assert_eq!(outcomes[0], FileChangeOutcome::Orphaned);
+    assert!(service.model(&key).unwrap().file.orphan);
+    assert_eq!(service.model(&key).unwrap().file.text(), "dback");
+
+    write_text(&path, "again");
+    let outcomes = service.files_changed(&[Change { path: path.clone(), kind: ChangeType::Added }]);
+    assert_eq!(outcomes[0], FileChangeOutcome::OrphanCleared);
+    assert!(!service.model(&key).unwrap().file.orphan);
+    assert_eq!(service.model(&key).unwrap().file.text(), "dback");
+    assert!(service.is_dirty(&key));
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+fn file_deleted_closes_clean_models_when_configured() {
+    let root = temp_root("deleted");
+    let mut service = TextFileService::new();
+    service.settings.close_on_file_delete = true;
+    let closed_path = root.join("closed.txt");
+    let closed_key = open_written(&mut service, &closed_path, "one", 1_000_000);
+    std::fs::remove_file(&closed_path).unwrap();
+    let outcomes = service.files_changed(&[Change { path: closed_path.clone(), kind: ChangeType::Deleted }]);
+    assert_eq!(outcomes[0], FileChangeOutcome::Closed);
+    assert!(!service.contains(&closed_key));
+    assert_eq!(service.open_count(), 0);
+
+    let dirty_path = root.join("dirty.txt");
+    let dirty_key = open_written(&mut service, &dirty_path, "one", 1_000_000);
+    type_at_start(&mut service, &dirty_key, "x");
+    std::fs::remove_file(&dirty_path).unwrap();
+    let outcomes = service.files_changed(&[Change { path: dirty_path.clone(), kind: ChangeType::Deleted }]);
+    assert_eq!(outcomes[0], FileChangeOutcome::Orphaned);
+    assert!(service.contains(&dirty_key));
+    assert!(service.model(&dirty_key).unwrap().file.orphan);
+    assert_eq!(service.file_deleted(&dirty_key), FileDeletedOutcome::AlreadyOrphaned);
+
+    service.settings.close_on_file_delete = false;
+    let kept_path = root.join("kept.txt");
+    let kept_key = open_written(&mut service, &kept_path, "one", 1_000_000);
+    std::fs::remove_file(&kept_path).unwrap();
+    let outcomes = service.files_changed(&[Change { path: kept_path.clone(), kind: ChangeType::Deleted }]);
+    assert_eq!(outcomes[0], FileChangeOutcome::Orphaned);
+    assert!(service.contains(&kept_key));
+    assert_eq!(service.file_deleted(&ModelKey::file(root.join("not-open.txt"))), FileDeletedOutcome::NoModel);
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+fn placeholder_models_reopen_when_the_file_appears() {
+    let root = temp_root("placeholder");
+    let path = root.join("later.txt");
+    let mut service = TextFileService::new();
+    let key = service.open_file_editor(&path, false, false);
+    let model = service.model(&key).unwrap();
+    assert_eq!(model.open_error, Some(OpenError::NotFound));
+    assert_eq!(model.file.text(), "");
+    assert!(model.is_placeholder());
+    assert!(!service.reopen_file_editor(&key));
+    assert_eq!(service.model(&key).unwrap().open_error, Some(OpenError::NotFound));
+
+    write_text(&path, "arrived");
+    let outcomes = service.files_changed(&[Change { path: path.clone(), kind: ChangeType::Added }]);
+    assert_eq!(outcomes[0], FileChangeOutcome::Reopened);
+    let model = service.model(&key).unwrap();
+    assert_eq!(model.open_error, None);
+    assert!(!model.is_placeholder());
+    assert_eq!(model.file.text(), "arrived");
+    assert!(!model.file.orphan);
+    assert!(!service.is_dirty(&key));
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+fn binary_large_and_as_text_placeholders() {
+    let root = temp_root("open-errors");
+    let mut service = TextFileService::new();
+    let binary = root.join("bin.dat");
+    std::fs::write(&binary, [0u8, 1, 2, 0]).unwrap();
+    let binary_key = service.open_file_editor(&binary, false, false);
+    assert_eq!(service.model(&binary_key).unwrap().open_error, Some(OpenError::Binary(4)));
+    assert!(service.close_model(&binary_key));
+    let text_key = service.open_file_editor(&binary, false, true);
+    assert_eq!(service.model(&text_key).unwrap().open_error, None);
+    assert_eq!(service.model(&text_key).unwrap().file.editor.document().language_id(), crate::language_registry::BINARY_TEXT_FILE_MODE);
+
+    let big = root.join("big.txt");
+    write_text(&big, "0123456789");
+    let mut limited = TextFileService::new();
+    limited.settings.large_file_limit_mb = 0;
+    let big_key = limited.open_file_editor(&big, false, false);
+    assert_eq!(limited.model(&big_key).unwrap().open_error, Some(OpenError::TooLarge(10)));
+    assert_eq!(read_file_editor_document(&big, false, false, 0), Err(OpenError::TooLarge(10)));
+    let mut unlimited = TextFileService::new();
+    unlimited.settings.large_file_limit_mb = 0;
+    let unlimited_key = unlimited.open_file_editor(&big, true, false);
+    assert_eq!(unlimited.model(&unlimited_key).unwrap().open_error, None);
+    assert_eq!(unlimited.model(&unlimited_key).unwrap().file.text(), "0123456789");
+    let loaded = read_file_editor_document(&big, true, false, 0).unwrap();
+    assert_eq!(loaded.text, "0123456789");
+    assert_eq!(loaded.encoding, "utf8");
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+fn untitled_names_are_the_first_free_number() {
+    let mut service = TextFileService::new();
+    let first = service.open_untitled(None, None);
+    assert_eq!(first, ModelKey::untitled("Untitled-1"));
+    let second = service.open_untitled(None, None);
+    assert_eq!(second.path, PathBuf::from("Untitled-2"));
+    let third = service.open_untitled(None, None);
+    assert_eq!(third.path, PathBuf::from("Untitled-3"));
+    assert!(service.close_model(&first));
+    assert!(!service.close_model(&first));
+    let reused = service.open_untitled(None, None);
+    assert_eq!(reused.path, PathBuf::from("Untitled-1"));
+    assert_eq!(service.open_count(), 3);
+    assert_eq!(service.free_untitled_name(), "Untitled-4");
+    assert_eq!(TextFileService::untitled_name(7), "Untitled-7");
+}
+
+fn untitled_language_uses_explicit_default_and_active_editor_language() {
+    let mut settings = TextFileSettings::default();
+    settings.register_language("rust", &[".rs"], &[]);
+    settings.register_language("markdown", &[".md"], &[]);
+    let mut service = TextFileService::new();
+    service.settings = settings;
+    assert_eq!(service.untitled_language(Some("rust"), None), Some("rust".to_owned()));
+    assert_eq!(service.untitled_language(Some("nope"), None), None);
+    assert_eq!(service.untitled_language(None, None), None);
+    service.settings.default_language = Some("markdown".to_owned());
+    assert_eq!(service.untitled_language(None, None), Some("markdown".to_owned()));
+    assert_eq!(service.untitled_language(Some("rust"), None), Some("rust".to_owned()));
+    service.settings.default_language = Some(ACTIVE_EDITOR_LANGUAGE.to_owned());
+    assert_eq!(service.untitled_language(None, Some("rust")), Some("rust".to_owned()));
+    assert_eq!(service.untitled_language(None, None), None);
+    service.settings.default_language = Some(String::new());
+    assert_eq!(service.untitled_language(Some(""), None), None);
+
+    let key = service.open_untitled(Some("rust"), None);
+    assert_eq!(service.model(&key).unwrap().file.editor.document().language_id(), "rust");
+    let plain = service.open_untitled(None, Some("markdown"));
+    assert_eq!(service.model(&plain).unwrap().file.editor.document().language_id(), "plaintext");
+}
+
+fn first_line_words_match_upstream_cases() {
+    assert_eq!(first_line_words("foo").as_deref(), Some("foo"));
+    assert_eq!(first_line_words(""), None);
+    assert_eq!(first_line_words("        "), None);
+    assert_eq!(first_line_words("([]}"), None);
+    assert_eq!(first_line_words("([]}hello   ").as_deref(), Some("([]}hello"));
+    assert_eq!(first_line_words("12345678901234567890123456789012345678901234567890").as_deref(), Some("1234567890123456789012345678901234567890"));
+    assert_eq!(first_line_words("123456789012345678901234567890123456789\u{1F31E}").as_deref(), Some("123456789012345678901234567890123456789"));
+    assert_eq!(first_line_words("hello\u{202E}world").as_deref(), Some("helloworld"));
+    assert_eq!(first_line_words("   \t  Hello   \t World  ").as_deref(), Some("Hello World"));
+    assert_eq!(first_line_words("a\u{FEFF}b").as_deref(), Some("a b"));
+    assert_eq!(take_utf16("a\u{1F31E}b", 1), "a");
+    assert_eq!(take_utf16("a\u{1F31E}b", 3), "a\u{1F31E}");
+    assert!(is_js_whitespace('\u{FEFF}'));
+    assert!(is_default_word_char('_'));
+    assert!(!is_default_word_char('.'));
+}
+
+fn untitled_names_from_content_and_save_path_suggestions() {
+    let mut service = TextFileService::new();
+    service.settings.register_language("rust", &[".rs"], &[]);
+    let key = service.open_untitled(None, None);
+    assert_eq!(service.untitled_name_for(&key), "Untitled-1");
+    assert_eq!(service.untitled_description(&key), None);
+    assert!(service.update_model(&key, "hello   world", false));
+    assert_eq!(service.untitled_name_for(&key), "hello world");
+    assert_eq!(service.untitled_description(&key), Some("Untitled-1".to_owned()));
+    let folder = PathBuf::from("/tmp/suggestions");
+    assert_eq!(service.suggest_save_path(&key, &folder), folder.join("hello world"));
+    assert!(service.set_language(&key, "rust", false));
+    assert_eq!(service.suggest_save_path(&key, &folder), folder.join("hello world.rs"));
+    assert!(service.update_model(&key, "a/b", false));
+    assert_eq!(service.suggest_save_path(&key, &folder), folder.join("Untitled-1.rs"));
+    service.settings.set_untitled_label_format(Some("name"));
+    assert_eq!(service.untitled_name_for(&key), "Untitled-1");
+    assert_eq!(service.untitled_description(&key), None);
+    assert_eq!(service.suggest_save_path(&key, &folder), folder.join("Untitled-1.rs"));
+
+    let root = temp_root("suggest");
+    let path = root.join("x.txt");
+    write_text(&path, "x");
+    let file = service.open_file(&path).unwrap();
+    assert_eq!(service.suggest_save_path(&file, &folder), path);
+    let name = service.free_untitled_name();
+    let draft = service.open_untitled(None, None);
+    let associated = service.associate_untitled(&name, &path).unwrap();
+    assert_eq!(draft.scheme, UNTITLED_SCHEME);
+    assert_eq!(service.suggest_save_path(&associated, &folder), path);
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+fn suggest_file_name_uses_language_extensions_or_filenames() {
+    let mut settings = TextFileSettings::default();
+    settings.register_language("rust", &[".rs"], &[]);
+    settings.register_language("make", &[], &["Makefile"]);
+    settings.register_language("multi", &[".m1", ".m2"], &[]);
+    settings.register_language("rust", &[".rs"], &[]);
+    assert_eq!(settings.registered_languages, vec!["rust".to_owned(), "make".to_owned(), "multi".to_owned()]);
+    assert!(settings.is_registered("rust"));
+    assert!(!settings.is_registered("go"));
+    assert_eq!(settings.suggest_file_name("rust", "hello"), "hello.rs");
+    assert_eq!(settings.suggest_file_name("rust", "hello.rs"), "hello.rs");
+    assert_eq!(settings.suggest_file_name("rust", "hello.txt"), "hello.rs");
+    assert_eq!(settings.suggest_file_name("rust", "a.b.c"), "a.b.rs");
+    assert_eq!(settings.suggest_file_name("make", "Makefile"), "Makefile");
+    assert_eq!(settings.suggest_file_name("make", "other"), "Makefile");
+    assert_eq!(settings.suggest_file_name("multi", "x.m2"), "x.m2");
+    assert_eq!(settings.suggest_file_name("multi", "x.m3"), "x.m1");
+    assert_eq!(settings.suggest_file_name("nope", "x.txt"), "x.txt");
+    assert_eq!(settings.suggest_file_name("plaintext", "x.txt"), "x.txt");
+}
+
+fn save_as_moves_text_encoding_eol_indentation_and_language_to_the_target() {
+    let root = temp_root("save-as");
+    let src = root.join("src.txt");
+    let mut service = TextFileService::new();
+    let source = open_written(&mut service, &src, "one\r\ntwo\r\n", 1_000_000);
+    assert_eq!(service.model(&source).unwrap().file.editor.document().eol(), "\r\n");
+    type_at_start(&mut service, &source, "x");
+    assert!(service.set_language(&source, "rust", false));
+    service.editor_mut(&source).unwrap().set_indentation(Indentation { tab_size: 2, indent_size: Some(2), insert_spaces: true });
+
+    let target = root.join("copy.rs");
+    let expected = "xone\r\ntwo\r\n";
+    let outcome = service.save_as(&source, &target, &SaveOptions::default(), true);
+    assert_eq!(outcome, SaveOutcome::Saved { bytes: expected.len(), created: true });
+    assert_eq!(std::fs::read(&target).unwrap(), expected.as_bytes());
+    assert_eq!(read_text(&src), "one\r\ntwo\r\n");
+    assert_eq!(service.model(&source).unwrap().file.text(), "one\r\ntwo\r\n");
+    assert!(!service.is_dirty(&source));
+    let target_key = ModelKey::file(&target);
+    let target_model = service.model(&target_key).unwrap();
+    assert_eq!(target_model.file.text(), expected);
+    assert!(!service.is_dirty(&target_key));
+    assert_eq!(target_model.file.editor.document().eol(), "\r\n");
+    assert_eq!(target_model.file.editor.document().language_id(), "rust");
+    assert_eq!(target_model.file.editor.document().indentation().tab_size, 2);
+
+    type_at_start(&mut service, &source, "y");
+    let outcome = service.save_as(&source, &src, &SaveOptions::default(), false);
+    let expected = "yone\r\ntwo\r\n";
+    assert_eq!(outcome, SaveOutcome::Saved { bytes: expected.len(), created: false });
+    assert_eq!(std::fs::read(&src).unwrap(), expected.as_bytes());
+    assert!(!service.is_dirty(&source));
+
+    // An existing target that no model has read yet is loaded and then replaced by the source's text.
+    let existing = root.join("existing.txt");
+    write_text(&existing, "old target");
+    service.update_model(&source, "new source", false);
+    let outcome = service.save_as(&source, &existing, &SaveOptions::default(), true);
+    assert!(outcome.is_saved());
+    assert_eq!(read_text(&existing), "new source");
+    let existing_key = ModelKey::file(&existing);
+    assert_eq!(service.model(&existing_key).unwrap().file.text(), "new source");
+    assert!(!service.is_dirty(&existing_key));
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+fn save_as_confirmations_ask_for_read_only_targets() {
+    let root = temp_root("read-only");
+    let target = root.join("locked.txt");
+    write_text(&target, "keep");
+    let mut service = TextFileService::new();
+    let key = service.open_untitled(None, None);
+    assert!(service.update_model(&key, "draft", false));
+    service.set_path_readonly(&target, true);
+    let outcome = service.save_as(&key, &target, &SaveOptions::default(), false);
+    match outcome {
+        SaveOutcome::NeedsConfirmation(confirmations) => {
+            let readonly = confirmations.readonly.expect("read-only confirmation");
+            assert_eq!(readonly.message, "'locked.txt' is marked as read-only. Do you want to save anyway?");
+            assert_eq!(readonly.detail, "Paths can be configured as read-only via settings.");
+            assert_eq!(readonly.primary, "&&Save Anyway");
+            assert!(confirmations.replace.is_none());
+        }
+        _ => panic!("a read-only target asks before saving"),
+    }
+    assert_eq!(read_text(&target), "keep");
+    assert!(service.is_dirty(&key));
+    assert!(service.is_path_readonly(&target));
+
+    let outcome = service.save_as_confirmed(&key, &target, &SaveOptions::default());
+    assert!(outcome.is_saved());
+    assert!(!service.is_path_readonly(&target));
+    assert_eq!(read_text(&target), "draft");
+    assert!(service.contains(&ModelKey::file(&target)));
+    assert!(!service.contains(&key));
+
+    let second = service.open_untitled(None, None);
+    assert!(service.update_model(&second, "second", false));
+    service.set_path_readonly(&target, true);
+    let outcome = service.save_as(&second, &target, &SaveOptions::default(), true);
+    assert!(outcome.is_saved());
+    assert_eq!(read_text(&target), "second");
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+fn save_as_overwrites_targets_and_reports_a_missing_folder() {
+    let root = temp_root("save-as-target");
+    let mut service = TextFileService::new();
+    let existing = root.join("existing.txt");
+    write_text(&existing, "old contents");
+    let draft = service.open_untitled(None, None);
+    assert!(service.update_model(&draft, "replacement", false));
+    assert!(service.save_as(&draft, &existing, &SaveOptions::default(), true).is_saved());
+    assert_eq!(read_text(&existing), "replacement");
+    assert_eq!(service.model(&ModelKey::file(&existing)).unwrap().file.text(), "replacement");
+    assert!(!service.is_dirty(&ModelKey::file(&existing)));
+
+    let missing = root.join("no-such-dir/out.txt");
+    let other = service.open_untitled(None, None);
+    assert!(service.update_model(&other, "draft", false));
+    let outcome = service.save_as(&other, &missing, &SaveOptions::default(), true);
+    match outcome {
+        SaveOutcome::Failed(SaveError::Other(_)) => {}
+        _ => panic!("a missing folder is a generic write error"),
+    }
+    assert!(service.is_dirty(&other));
+    assert_eq!(service.model(&other).unwrap().file.text(), "draft");
+    let notice = service.save_error(&ModelKey::file(&missing)).unwrap();
+    assert!(notice.message.starts_with("Failed to save 'out.txt': "));
+    assert!(!missing.exists());
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+fn an_associated_untitled_draft_asks_to_replace_and_becomes_a_file() {
+    let root = temp_root("associated");
+    let target = root.join("Untitled-1");
+    write_text(&target, "old");
+    let mut service = TextFileService::new();
+    let draft = service.open_untitled(None, None);
+    assert_eq!(draft.path, PathBuf::from("Untitled-1"));
+    assert!(service.update_model(&draft, "draft text", false));
+    assert_eq!(service.save(&draft, &SaveOptions::default()), SaveOutcome::NeedsDestination);
+
+    let associated = service.associate_untitled("Untitled-1", &target).unwrap();
+    assert_eq!(associated.scheme, UNTITLED_SCHEME);
+    assert_eq!(associated.path, target);
+    assert!(service.model(&associated).unwrap().associated_file);
+    assert_eq!(service.untitled_name_for(&associated), "Untitled-1");
+    let outcome = service.save(&associated, &SaveOptions::default());
+    match outcome {
+        SaveOutcome::NeedsConfirmation(confirmations) => {
+            let replace = confirmations.replace.expect("replace confirmation");
+            assert_eq!(replace.message, "'Untitled-1' already exists. Do you want to replace it?");
+            let folder = root.file_name().unwrap().to_string_lossy().into_owned();
+            assert!(replace.detail.contains(&format!("'{folder}'")));
+            assert!(replace.detail.contains("Replacing it will overwrite its current contents."));
+            assert_eq!(replace.primary, "&&Replace");
+            assert!(confirmations.readonly.is_none());
+        }
+        _ => panic!("an associated draft over an existing file asks first"),
+    }
+    assert_eq!(read_text(&target), "old");
+    let outcome = service.save_as_confirmed(&associated, &target, &SaveOptions::default());
+    assert!(outcome.is_saved());
+    assert_eq!(read_text(&target), "draft text");
+    assert!(!service.contains(&associated));
+    let file_key = ModelKey::file(&target);
+    assert!(service.contains(&file_key));
+    assert_eq!(service.model(&file_key).unwrap().file.text(), "draft text");
+    assert!(!service.is_dirty(&file_key));
+
+    let fresh = root.join("fresh.txt");
+    let second = service.open_untitled(None, None);
+    assert!(service.update_model(&second, "fresh", false));
+    let associated = service.associate_untitled("Untitled-1", &fresh).unwrap();
+    assert!(service.save(&associated, &SaveOptions::default()).is_saved());
+    assert_eq!(read_text(&fresh), "fresh");
+    assert!(!service.contains(&associated));
+    assert!(service.contains(&ModelKey::file(&fresh)));
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+fn save_dispatches_special_schemes_and_plain_untitled_drafts() {
+    let mut service = TextFileService::new();
+    assert_eq!(service.save(&ModelKey::new(SETTINGS_SCHEME, "/settings-editor"), &SaveOptions::default()), SaveOutcome::SkippedClean);
+    assert_eq!(service.save(&ModelKey::new(SEARCH_SCHEME, "query"), &SaveOptions::default()), SaveOutcome::UnsupportedScheme);
+    assert_eq!(service.save(&ModelKey::new(WEBVIEW_PANEL_SCHEME, "panel"), &SaveOptions::default()), SaveOutcome::UnsupportedScheme);
+    assert_eq!(service.save(&ModelKey::new(TRUSTED_DOMAINS_SCHEME, "domains"), &SaveOptions::default()), SaveOutcome::UnsupportedScheme);
+    assert_eq!(service.save(&ModelKey::new(LAYOUT_SETTINGS_SCHEME, "layout"), &SaveOptions::default()), SaveOutcome::UnsupportedScheme);
+    assert_eq!(service.save(&ModelKey::new(CONFLICT_RESOLUTION_SCHEME, "conflict"), &SaveOptions::default()), SaveOutcome::UnsupportedScheme);
+    assert_eq!(service.save(&ModelKey::new("git", "repo/a.rs"), &SaveOptions::default()), SaveOutcome::UnsupportedScheme);
+    assert_eq!(service.save(&ModelKey::file("/not/open.txt"), &SaveOptions::default()), SaveOutcome::NoModel);
+    let untitled = service.open_untitled(None, None);
+    assert_eq!(service.save(&untitled, &SaveOptions { force: true, ..SaveOptions::default() }), SaveOutcome::NeedsDestination);
+    assert_eq!(service.save_as(&ModelKey::file("/not/open.txt"), &PathBuf::from("/tmp/x"), &SaveOptions::default(), true), SaveOutcome::NoModel);
+}
+
+fn close_model_prunes_state_and_destinations_check_open_and_pending_saves() {
+    let root = temp_root("closing");
+    let path = root.join("open.txt");
+    let other = root.join("draft.txt");
+    write_text(&path, "one");
+    write_text(&other, "two");
+    let mut service = TextFileService::new();
+    let key = service.open_file(&path).unwrap();
+    assert_eq!(service.keys(), vec![key.clone()]);
+    assert_eq!(service.close_destination(&other).unwrap().path, other);
+    assert_eq!(service.close_destination(&other).unwrap().stat, disk_stat(&other));
+    assert!(service.close_destination(&path).is_none());
+    let id = service.track_pending_save(&other);
+    assert_eq!(service.pending_save_count(), 1);
+    assert!(service.is_pending_save(&other));
+    assert!(service.close_destination(&other).is_none());
+    assert!(service.reserve_closing_draft(&other).is_none());
+    assert!(service.finish_pending_save(id));
+    assert!(!service.finish_pending_save(id));
+    assert_eq!(service.pending_save_count(), 0);
+    let id = service.reserve_closing_draft(&other).unwrap();
+    assert!(service.close_destination(&other).is_none());
+    assert!(service.finish_pending_save(id));
+    assert!(service.close_destination(&other).is_some());
+    assert!(service.close_model(&key));
+    assert!(!service.close_model(&key));
+    assert!(!service.contains(&key));
+    assert_eq!(service.open_count(), 0);
+    assert!(service.close_destination(&path).is_some());
+
+    let alias = root.join("alias.txt");
+    std::fs::hard_link(&path, &alias).unwrap();
+    assert!(same_disk_path(&path, &alias));
+    assert!(!same_disk_path(&path, &other));
+    assert!(same_disk_path(&path, &path));
+    let key = service.open_file(&path).unwrap();
+    // A clean model at another name of the same file is not an occupied editor; a dirty one is.
+    assert!(service.close_destination(&alias).is_some());
+    type_at_start(&mut service, &key, "x");
+    assert!(service.close_destination(&alias).is_none());
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+fn closing_draft_messages_match_upstream() {
+    let target = PathBuf::from("/work/draft.txt");
+    assert_eq!(
+        close_destination_unavailable_message(&target),
+        "Cannot safely save 'draft.txt' while closing. The destination is open, read-only, or has changed. Try Save As or choose a different destination."
+    );
+    assert_eq!(closing_draft_error_message(&target, &SaveError::ModifiedSince), "Could not save '/work/draft.txt'. The destination changed on disk.");
+    assert_eq!(closing_draft_error_message(&target, &SaveError::PermissionDenied), "Could not save '/work/draft.txt'. The destination is not writable.");
+    assert_eq!(closing_draft_error_message(&target, &SaveError::WriteLocked { tried_unlock: false }), "Could not save '/work/draft.txt'. The destination is not writable.");
+    assert_eq!(closing_draft_error_message(&target, &SaveError::Other("disk full".to_owned())), "Could not save '/work/draft.txt'. disk full");
+    assert_eq!(DRAFT_ALREADY_SAVING, "This draft is already being saved.");
+}
+
+fn provider_reload_generation_guard() {
+    let key = ModelKey::new("git", "repo/src/lib.rs");
+    let mut service = TextFileService::new();
+    assert!(!service.open_provider_model(&ModelKey::file("/x"), "x", None));
+    assert!(service.open_provider_model(&key, "one", Some("rust")));
+    assert!(!service.open_provider_model(&key, "again", None));
+    assert_eq!(service.model(&key).unwrap().file.editor.document().language_id(), "rust");
+    assert_eq!(service.begin_provider_reload(&ModelKey::file("/x")), None);
+    let untitled = service.open_untitled(None, None);
+    assert_eq!(service.begin_provider_reload(&untitled), None);
+    assert_eq!(service.begin_provider_reload(&ModelKey::new("git", "never/opened.rs")), None);
+
+    let first = service.begin_provider_reload(&key).unwrap();
+    let second = service.begin_provider_reload(&key).unwrap();
+    assert!(second != first);
+    assert!(!service.finish_provider_reload(&key, first, Some("stale")));
+    assert_eq!(service.model(&key).unwrap().file.text(), "one");
+    assert!(service.finish_provider_reload(&key, second, Some("two\nlines")));
+    assert_eq!(service.model(&key).unwrap().file.text(), "two\nlines");
+    assert!(!service.is_dirty(&key));
+    assert!(service.finish_provider_reload(&key, second, Some("two\nlines")));
+    assert!(!service.finish_provider_reload(&key, second, None));
+    assert!(!service.finish_provider_reload(&key, 9999, Some("unknown generation")));
+
+    let third = service.begin_provider_reload(&key).unwrap();
+    assert!(service.update_model(&key, "dirty", false));
+    assert!(!service.finish_provider_reload(&key, third, Some("ignored")));
+    assert_eq!(service.model(&key).unwrap().file.text(), "dirty");
+    assert_eq!(service.begin_provider_reload(&key), None);
+    assert!(!service.open_provider_model(&ModelKey::untitled("Untitled-9"), "x", None));
+}
+
+fn model_keys_resources_and_settings_defaults() {
+    assert_eq!(ModelKey::file("/tmp/a.txt").resource(), "file:///tmp/a.txt");
+    assert_eq!(ModelKey::untitled("Untitled-1").resource(), "untitled:Untitled-1");
+    assert_eq!(ModelKey::file("/tmp/a.txt").name(), "a.txt");
+    assert_eq!(ModelKey::untitled("Untitled-1").name(), "Untitled-1");
+    assert!(ModelKey::file("/tmp/a").is_on_disk());
+    assert!(ModelKey::new(USER_DATA_SCHEME, "/tmp/a").is_on_disk());
+    assert!(ModelKey::untitled("Untitled-1").is_untitled());
+    assert!(!ModelKey::new("git", "x").is_on_disk());
+    assert!(is_disk_scheme(FILE_SCHEME));
+    assert!(is_disk_scheme(USER_DATA_SCHEME));
+    assert!(!is_disk_scheme(UNTITLED_SCHEME));
+
+    let settings = TextFileSettings::default();
+    assert_eq!(SAVE_CONFLICT_SETTING, "files.saveConflictResolution");
+    assert_eq!(CLOSE_ON_FILE_DELETE_SETTING, "workbench.editor.closeOnFileDelete");
+    assert_eq!(DEFAULT_LANGUAGE_SETTING, "files.defaultLanguage");
+    assert_eq!(UNTITLED_LABEL_FORMAT_SETTING, "workbench.editor.untitled.labelFormat");
+    assert_eq!(LARGE_FILE_SETTING, "workbench.editorLargeFileConfirmation");
+    assert_eq!(UNTITLED_NAME_MAX_UTF16, 40);
+    assert_eq!(UNTITLED_NAME_CANDIDATE_MAX_UTF16, 400);
+    assert!(settings.prevent_conflicts);
+    assert!(!settings.close_on_file_delete);
+    assert_eq!(settings.default_language, None);
+    assert!(settings.untitled_label_from_content);
+    assert_eq!(settings.large_file_limit_mb, DEFAULT_LARGE_FILE_LIMIT_MB);
+    assert_eq!(settings.registered_languages.len(), 0);
+    let mut settings = TextFileSettings::default();
+    settings.set_conflict_resolution(Some(SAVE_CONFLICT_OVERWRITE));
+    assert!(!settings.prevent_conflicts);
+    settings.set_conflict_resolution(None);
+    assert!(settings.prevent_conflicts);
+    settings.set_conflict_resolution(Some("ask"));
+    assert!(settings.prevent_conflicts);
+    settings.set_untitled_label_format(Some(UNTITLED_LABEL_NAME));
+    assert!(!settings.untitled_label_from_content);
+    settings.set_untitled_label_format(Some("content"));
+    assert!(settings.untitled_label_from_content);
+    settings.set_untitled_label_format(None);
+    assert!(settings.untitled_label_from_content);
+
+    let mut service = TextFileService::new();
+    assert_eq!(service.open_count(), 0);
+    assert!(service.keys().is_empty());
+    assert_eq!(service.save_error_count(), 0);
+    assert_eq!(service.pending_save_count(), 0);
+    assert_eq!(service.conflict_help_requests(), 0);
+    assert!(disk_stat(Path::new("/definitely/not/a/real/path")).is_none());
+    assert!(!service.is_dirty(&ModelKey::file("/not/open")));
+    assert!(service.editor_mut(&ModelKey::file("/not/open")).is_none());
+    assert_eq!(service.save_error(&ModelKey::file("/not/open")), None);
+}
+
+fn language_reassignment_respects_preferred_language() {
+    let root = temp_root("language");
+    let path = root.join("a.txt");
+    let mut service = TextFileService::new();
+    let key = open_written(&mut service, &path, "one", 1_000_000);
+    assert_eq!(service.reassign_language(&key, "rust"), Some("rust".to_owned()));
+    assert_eq!(service.model(&key).unwrap().file.editor.document().language_id(), "rust");
+    assert_eq!(service.reassign_language(&key, "rust"), None);
+    assert!(service.mark_preferred_language(&key));
+    assert_eq!(service.reassign_language(&key, "markdown"), None);
+    assert_eq!(service.model(&key).unwrap().file.editor.document().language_id(), "rust");
+    assert!(!service.mark_preferred_language(&ModelKey::file("/missing")));
+    assert!(!service.set_language(&ModelKey::file("/missing"), "rust", false));
+    assert!(service.set_language(&key, "json", false));
+    assert_eq!(service.model(&key).unwrap().file.editor.document().language_id(), "json");
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+fn a_force_save_with_participants_writes_a_clean_model() {
+    let root = temp_root("force-participants");
+    let path = root.join("clean.txt");
+    let mut service = TextFileService::new();
+    service.participants.trim_trailing_whitespace = true;
+    let key = open_written(&mut service, &path, "text  \n", 1_000_000);
+    assert!(!service.is_dirty(&key));
+    let outcome = service.save(&key, &SaveOptions { force: true, ..SaveOptions::default() });
+    assert_eq!(outcome, SaveOutcome::Saved { bytes: 5, created: false });
+    assert_eq!(read_text(&path), "text\n");
+    assert_eq!(service.model(&key).unwrap().file.text(), "text\n");
+    assert!(!service.is_dirty(&key));
+
+    // A read-only model is refused silently (no save error notification), as upstream's readonly() does.
+    service.set_language(&key, "rust", false);
+    type_at_start(&mut service, &key, "x");
+    service.model_mut(&key).unwrap().file.readonly = true;
+    let outcome = service.save(&key, &SaveOptions::default());
+    assert_eq!(outcome, SaveOutcome::Refused);
+    assert!(service.save_error(&key).is_none());
+    assert_eq!(read_text(&path), "text\n");
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+pub fn run() {
+    open_reads_encodings_eol_and_stat();
+    editing_then_save_persists_and_cleans_the_model();
+    save_participants_trim_and_final_newline_unless_skipped();
+    stale_write_conflict_is_explained_and_ignored_on_request();
+    a_conflict_needs_a_newer_mtime_and_a_different_size();
+    save_error_notices_carry_upstream_messages_and_actions();
+    a_save_from_the_conflict_editor_asks_for_conflict_help_instead();
+    write_error_classification_and_unlock();
+    revert_reloads_or_cleans_a_missing_file();
+    revert_untitled_empties_the_draft();
+    update_model_uses_one_minimal_edit_and_keeps_undo();
+    split_lines_and_an_eol_change_rebuild_the_editor();
+    reload_model_ignores_an_unchanged_stat_and_dirty_models();
+    files_changed_reloads_clean_models_and_orphans_deleted_ones();
+    file_deleted_closes_clean_models_when_configured();
+    placeholder_models_reopen_when_the_file_appears();
+    binary_large_and_as_text_placeholders();
+    untitled_names_are_the_first_free_number();
+    untitled_language_uses_explicit_default_and_active_editor_language();
+    first_line_words_match_upstream_cases();
+    untitled_names_from_content_and_save_path_suggestions();
+    suggest_file_name_uses_language_extensions_or_filenames();
+    save_as_moves_text_encoding_eol_indentation_and_language_to_the_target();
+    save_as_confirmations_ask_for_read_only_targets();
+    save_as_overwrites_targets_and_reports_a_missing_folder();
+    an_associated_untitled_draft_asks_to_replace_and_becomes_a_file();
+    save_dispatches_special_schemes_and_plain_untitled_drafts();
+    close_model_prunes_state_and_destinations_check_open_and_pending_saves();
+    closing_draft_messages_match_upstream();
+    provider_reload_generation_guard();
+    model_keys_resources_and_settings_defaults();
+    language_reassignment_respects_preferred_language();
+    a_force_save_with_participants_writes_a_clean_model();
+}

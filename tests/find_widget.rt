@@ -1,0 +1,1152 @@
+use super::*;
+use crate::document_editor::EditReason;
+use crate::editor_coords::Selection;
+use crate::json_value::parse_strict;
+
+fn new_editor(text: &str, eol: &'static str) -> Editor {
+    Editor::new(text, eol, 8 * 1024 * 1024).expect("editor")
+}
+
+fn near(actual: f32, expected: f32) -> bool {
+    (actual - expected).abs() < 1.0e-4
+}
+
+fn type_find(widget: &mut FindWidget, editor: &mut Editor, value: &str, find_on_type: bool) -> InputEditResult {
+    widget.edit_find_input(editor, FindInputId::Find, find_on_type, |input| {
+        input.select_all();
+        input.insert(None, value);
+    })
+}
+
+fn type_replace(widget: &mut FindWidget, editor: &mut Editor, value: &str) -> InputEditResult {
+    widget.edit_find_input(editor, FindInputId::Replace, true, |input| {
+        input.select_all();
+        input.insert(None, value);
+    })
+}
+
+fn matches_labels_count_and_localization() {
+    assert_eq!(matches_label(0, 0), "No results");
+    assert_eq!(matches_label(0, 3), "? of 3");
+    assert_eq!(matches_label(1, 2), "1 of 2");
+    assert_eq!(matches_label(2, 2), "2 of 2");
+    assert_eq!(matches_label(1, MATCHES_LIMIT), format!("1 of {MATCHES_LIMIT}+"));
+    assert_eq!(matches_label(MATCHES_LIMIT, MATCHES_LIMIT + 7), format!("{MATCHES_LIMIT} of {}+", MATCHES_LIMIT + 7));
+    assert_eq!(
+        matches_limit_title(),
+        format!("Only the first {MATCHES_LIMIT} results are highlighted, but all find operations work on the entire text.")
+    );
+    {
+        let _pack = crate::nls::test_pack::set(
+            parse_strict(
+                r#"{"vs/editor/contrib/find/browser/findWidget":{"label.noResults":"Brak wyników","label.matchesLocation":"Z {1} wyników: {0}","title.matchesCountLimit":"Limitu {0}"}}"#,
+            )
+            .unwrap(),
+        );
+        assert_eq!(matches_label(0, 0), "Brak wyników");
+        assert_eq!(matches_label(1, 2), "Z 2 wyników: 1");
+        assert_eq!(matches_label(0, MATCHES_LIMIT), format!("Z {MATCHES_LIMIT}+ wyników: ?"));
+        assert_eq!(matches_limit_title(), format!("Limitu {MATCHES_LIMIT}"));
+    }
+    assert_eq!(matches_label(0, 0), "No results");
+    assert_eq!(matches_label(1, 2), "1 of 2");
+}
+
+fn announcements_describe_the_query_and_line() {
+    let mut state = FindState::default();
+    assert_eq!(find_announcement(&state, None), "No results found");
+    state.search_string = "x".to_string();
+    assert_eq!(find_announcement(&state, None), "No results found for 'x'");
+    state.matches_count = 2;
+    state.matches_position = 1;
+    assert_eq!(find_announcement(&state, None), "1 of 2 found for 'x'");
+    state.current_match = Some(Position::new(1, 2)..Position::new(1, 3));
+    assert_eq!(find_announcement(&state, Some("abcx")), "abcx, 1 of 2 found for 'x', at 2:3");
+    // The location column is UTF-16, so the emoji takes two units.
+    state.current_match = Some(Position::new(0, 1)..Position::new(0, 2));
+    assert_eq!(find_announcement(&state, Some("😀x")), "😀x, 1 of 2 found for 'x', at 1:3");
+    // A current match without a line falls back to the announcement without a line.
+    assert_eq!(find_announcement(&state, None), "1 of 2 found for 'x'");
+    state.current_match = None;
+    assert_eq!(find_announcement(&state, Some("abcx")), "1 of 2 found for 'x'");
+    // A literal placeholder in the query is not substituted again.
+    state.matches_count = 0;
+    state.matches_position = 0;
+    state.search_string = "query {0}".to_string();
+    assert_eq!(find_announcement(&state, None), "No results found for 'query {0}'");
+    {
+        let _pack = crate::nls::test_pack::set(
+            parse_strict(
+                r#"{"vs/editor/contrib/find/browser/findWidget":{"label.noResults":"Brak wyników","label.matchesLocation":"Z {1} wyników: {0}","ariaSearchNoResult":"{1} — {0}","ariaSearchNoResultWithLineNum":"{0} dla '{1}' w {2}","ariaSearchNoResultWithLineNumNoCurrentMatch":"{0} bez linii dla '{1}'"}}"#,
+            )
+            .unwrap(),
+        );
+        assert_eq!(matches_label(1, 2), "Z 2 wyników: 1");
+        assert_eq!(find_announcement(&state, None), "query {0} — Brak wyników");
+        let mut with_count = FindState::default();
+        with_count.search_string = "x".to_string();
+        with_count.matches_count = 2;
+        with_count.matches_position = 1;
+        with_count.current_match = Some(Position::new(0, 1)..Position::new(0, 2));
+        assert_eq!(find_announcement(&with_count, Some("ax")), "ax, Z 2 wyników: 1 dla 'x' w 1:2");
+        assert_eq!(find_announcement(&with_count, None), "Z 2 wyników: 1 bez linii dla 'x'");
+    }
+    assert_eq!(find_announcement(&state, None), "No results found for 'query {0}'");
+
+    let mut snapshot_state = FindState::default();
+    snapshot_state.is_revealed = true;
+    snapshot_state.search_string = "a".to_string();
+    snapshot_state.matches_count = 1;
+    snapshot_state.matches_position = 1;
+    let before = AnnouncementSnapshot::capture(&snapshot_state);
+    assert!(!should_announce(true, &snapshot_state, None));
+    assert!(!should_announce(true, &snapshot_state, Some(&before)));
+    assert!(should_announce(false, &snapshot_state, Some(&before)));
+    snapshot_state.search_string = "b".to_string();
+    assert!(should_announce(true, &snapshot_state, Some(&before)));
+    snapshot_state.search_string = "a".to_string();
+    snapshot_state.matches_count = 2;
+    assert!(should_announce(true, &snapshot_state, Some(&before)));
+    snapshot_state.matches_count = 1;
+    snapshot_state.matches_position = 0;
+    assert!(should_announce(true, &snapshot_state, Some(&before)));
+    snapshot_state.is_revealed = false;
+    assert!(!should_announce(false, &snapshot_state, Some(&before)));
+}
+
+fn go_to_match_parsing_validation_and_highlight() {
+    assert_eq!(find_match_index("2", 4), Some(1));
+    assert_eq!(find_match_index(" 3abc", 4), Some(2));
+    assert_eq!(find_match_index("   -2xyz", 4), Some(2));
+    assert_eq!(find_match_index("+2", 4), Some(1));
+    assert_eq!(find_match_index("4", 4), Some(3));
+    assert_eq!(find_match_index("-1", 4), Some(3));
+    assert_eq!(find_match_index("-4", 4), Some(0));
+    assert_eq!(find_match_index("5", 4), None);
+    assert_eq!(find_match_index("0", 4), None);
+    assert_eq!(find_match_index("-0", 4), None);
+    assert_eq!(find_match_index("x", 4), None);
+    assert_eq!(find_match_index("", 4), None);
+    assert_eq!(find_match_index("+", 4), None);
+    assert_eq!(find_match_index("2", 0), None);
+    assert_eq!(find_match_index("+2", 0), None);
+    assert_eq!(go_to_match_placeholder(4), "Type a number to go to a specific match (between 1 and 4)");
+    assert_eq!(go_to_match_validation(4), "Please type a number between 1 and 4");
+    assert_eq!(go_to_match_no_results(), "No matches. Try searching for something else.");
+
+    let mut editor = new_editor("foo bar foo baz foo", "\n");
+    let mut widget = FindWidget::default();
+    widget.run_command(&mut editor, FindCommand::Find);
+    type_find(&mut widget, &mut editor, "foo", true);
+    assert_eq!(widget.controller.state.matches_count, 3);
+    assert_eq!(widget.go_to_match_change(&mut editor, "2"), Some(1));
+    let current = widget.controller.state.current_match.clone().expect("current match");
+    assert_eq!(widget.controller.state.matches_position, 2);
+    assert_eq!(widget.go_to_match_highlight.as_ref(), Some(&current));
+    assert_eq!(widget.go_to_match_change(&mut editor, "9"), None);
+    assert!(widget.go_to_match_highlight.is_none());
+    assert_eq!(widget.go_to_match_change(&mut editor, "-1"), Some(2));
+    assert_eq!(widget.controller.state.matches_position, 3);
+    widget.go_to_match_hidden();
+    assert!(widget.go_to_match_highlight.is_none());
+    assert_eq!(widget.go_to_match_accept(&mut editor, "1"), Some(0));
+    assert_eq!(widget.controller.state.matches_position, 1);
+    assert_eq!(widget.go_to_match_accept(&mut editor, "x"), None);
+    let selected = widget.controller.state.current_match.clone().expect("current match");
+    assert_eq!(editor.selection().start(), selected.start);
+    assert_eq!(editor.selection().end(), selected.end);
+}
+
+fn merged_match_lines_join_matches_within_the_delta() {
+    let on = |start: usize, end: usize| Position::new(start, 0)..Position::new(end, 1);
+    assert_eq!(merged_match_lines(&[on(0, 0), on(2, 3), on(6, 6), on(9, 9)], 2), vec![0..3, 6..6, 9..9]);
+    assert_eq!(merged_match_lines(&[], 2), Vec::<Range<usize>>::new());
+    let ranges = [on(0, 0), on(1, 1), on(2, 3), on(5, 5)];
+    assert_eq!(merged_match_lines(&ranges, 0), vec![0..0, 1..1, 2..3, 5..5]);
+    assert_eq!(merged_match_lines(&ranges, 1), vec![0..3, 5..5]);
+    assert_eq!(merged_match_lines(&ranges, 6), vec![0..5]);
+    let inner = [Position::new(0, 4)..Position::new(5, 2), Position::new(3, 0)..Position::new(4, 1)];
+    assert_eq!(merged_match_lines(&inner, 0), vec![0..5]);
+    let covered = [Position::new(0, 0)..Position::new(2, 1), Position::new(1, 0)..Position::new(1, 3)];
+    assert_eq!(merged_match_lines(&covered, 0), vec![0..2]);
+}
+
+fn find_marks_switch_to_merged_lines_past_a_thousand() {
+    let ranges = |count: usize| -> Vec<Range<Position>> {
+        (0..count).map(|line| Position::new(line, 0)..Position::new(line, 1)).collect()
+    };
+    let exact = ranges(1000);
+    let marks = compute_find_marks(&exact, Some(5), 800.0, 1000);
+    assert_eq!(marks.len(), 1000);
+    assert_eq!(marks[0].range, exact[0]);
+    assert!(marks[0].in_minimap && !marks[0].current);
+    // index 5 is the highlighted match, skipped among the others
+    assert_eq!(marks[5].range, exact[6]);
+    let last = &marks[marks.len() - 1];
+    assert_eq!(last.range, exact[5]);
+    assert!(last.in_minimap && last.current);
+    assert_eq!(marks.iter().filter(|mark| mark.in_minimap).count(), 1000);
+    let none = compute_find_marks(&exact, None, 800.0, 1000);
+    assert_eq!(none.len(), 1000);
+    assert!(none.iter().all(|mark| mark.in_minimap && !mark.current));
+    assert!(compute_find_marks(&[], None, 800.0, 1).is_empty());
+
+    // Past 1000 matches the marks are merged line ranges for the ruler only, then the current match.
+    let many: Vec<Range<Position>> = (0..1001)
+        .map(|index| {
+            let line = index * 10;
+            Position::new(line, 0)..Position::new(line, 1)
+        })
+        .collect();
+    let far = compute_find_marks(&many, Some(500), 1.0e9, 10001);
+    assert_eq!(far.len(), 1002);
+    assert!(!far[0].in_minimap && !far[0].current);
+    assert_eq!(far[0].range, Position::new(0, 0)..Position::new(0, 0));
+    assert_eq!(far[1].range, Position::new(10, 0)..Position::new(10, 0));
+    assert_eq!(far[1000].range, Position::new(10000, 0)..Position::new(10000, 0));
+    let current = &far[1001];
+    assert_eq!(current.range, many[500]);
+    assert!(current.in_minimap && current.current);
+
+    let adjacent = ranges(1001);
+    let merged = compute_find_marks(&adjacent, Some(500), 100.0, 1001);
+    assert_eq!(merged.len(), 2);
+    assert_eq!(merged[0].range, Position::new(0, 0)..Position::new(1000, 0));
+    assert!(!merged[0].in_minimap && !merged[0].current);
+    assert_eq!(merged[1].range, adjacent[500]);
+    assert!(merged[1].in_minimap && merged[1].current);
+
+    // The widget only marks the model bound to the queried editor.
+    let mut editor = new_editor("foo foo foo", "\n");
+    let mut widget = FindWidget::default();
+    widget.run_command(&mut editor, FindCommand::Find);
+    type_find(&mut widget, &mut editor, "fo", true);
+    type_find(&mut widget, &mut editor, "foo", true);
+    assert_eq!(widget.controller.state.matches_count, 3);
+    assert!(widget.controller.model.as_ref().expect("model").highlighted.is_some());
+    widget.model_id = Some(7);
+    assert!(widget.find_marks(8, 90.0, 1).is_empty());
+    let bound = widget.find_marks(7, 90.0, 1);
+    assert_eq!(bound.len(), 3);
+    assert_eq!(bound.iter().filter(|mark| mark.current).count(), 1);
+    assert_eq!(bound[bound.len() - 1].range, widget.controller.state.current_match.clone().expect("current match"));
+}
+
+fn input_heights_textareas_and_widget_height() {
+    assert_eq!(find_input_height(""), 23.0);
+    assert_eq!(find_input_height("a"), 23.0);
+    assert_eq!(find_input_height("a\nb"), 42.0);
+    assert_eq!(find_input_height("a\nb\nc"), 61.0);
+    assert_eq!(find_input_height(&("x\n".repeat(20) + "x")), 118.0);
+    assert_eq!(find_input_height(&("x\n".repeat(4) + "x")), 99.0);
+    assert_eq!(find_input_height(&("x\n".repeat(7) + "x")), 118.0);
+    assert_eq!(textarea_value("ab\r\ncd"), "ab\ncd");
+    assert_eq!(textarea_value("a\rb"), "a\nb");
+    assert_eq!(textarea_value("a\r\n\r\nb"), "a\n\nb");
+    assert_eq!(textarea_value("a\r\nb\rc\nd"), "a\nb\nc\nd");
+    assert_eq!(find_widget_height("foo", "bar", false), 33.0);
+    assert_eq!(find_widget_height("foo", "bar", true), 62.0);
+    assert_eq!(find_widget_height("foo\nbar", "baz", false), 52.0);
+    assert_eq!(find_widget_height("foo\nbar", "baz\nqux", true), 100.0);
+    assert_eq!(FIND_INPUT_AREA_HEIGHT, find_widget_height("", "", false));
+    assert_eq!(find_widget_height(&("x\n".repeat(20) + "x"), "", false), 4.0 + 118.0 + 2.0 + 4.0);
+}
+
+fn overlay_widths_bounds_and_sash_resize() {
+    let wide = find_widget_widths(800.0, 80.0, None);
+    assert_eq!((wide.base, wide.max_width, wide.width, wide.actions_width, wide.input_width), (527.0, 677.0, 419.0, 146.0, 216.0));
+    assert!(!wide.reduced && !wide.narrow && !wide.collapsed);
+    let reduced = find_widget_widths(447.0, 0.0, None);
+    assert!(reduced.reduced && !reduced.narrow && !reduced.collapsed);
+    assert_eq!((reduced.max_width, reduced.width, reduced.actions_width, reduced.input_width), (404.0, 404.0, 74.0, 273.0));
+    let narrow = find_widget_widths(350.0, 0.0, None);
+    assert!(narrow.reduced && narrow.narrow && !narrow.collapsed);
+    assert_eq!((narrow.max_width, narrow.width, narrow.actions_width, narrow.input_width), (257.0, 257.0, 74.0, 126.0));
+    let collapsed = find_widget_widths(300.0, 0.0, None);
+    assert!(collapsed.reduced && collapsed.narrow && collapsed.collapsed);
+    assert_eq!((collapsed.max_width, collapsed.width, collapsed.actions_width, collapsed.input_width), (170.0, 170.0, 24.0, 89.0));
+    let resized = find_widget_widths(1000.0, 80.0, Some(500.0));
+    assert_eq!((resized.max_width, resized.width, resized.input_width), (877.0, 500.0, 297.0));
+    assert_eq!(find_widget_widths(1000.0, 80.0, Some(900.0)).width, 877.0);
+    assert_eq!(find_widget_widths(1000.0, 80.0, Some(300.0)).width, 300.0);
+    assert_eq!(find_widget_left(1000.0, 14.0, 80.0, 419.0), 473.0);
+
+    assert_eq!(toggle_sash_width(None, 677.0), 677.0);
+    assert_eq!(toggle_sash_width(Some(677.0), 677.0), 419.0);
+    assert_eq!(toggle_sash_width(Some(419.0), 677.0), 677.0);
+    assert_eq!(toggle_sash_width(Some(300.0), 677.0), 419.0);
+    assert_eq!(toggle_sash_width(None, 257.0), 257.0);
+    assert_eq!(drag_sash_width(419.0, 500.0, 400.0, 677.0), Some(519.0));
+    assert_eq!(drag_sash_width(419.0, 500.0, 200.0, 677.0), None);
+    assert_eq!(drag_sash_width(419.0, 500.0, 500.0, 677.0), Some(419.0));
+    assert_eq!(drag_sash_width(419.0, 500.0, 501.0, 677.0), None);
+    assert_eq!(drag_sash_width(419.0, 500.0, 242.0, 677.0), Some(677.0));
+
+    let mut widget = FindWidget::default();
+    assert_eq!(widget.sash_mouse_down(1, 419.0, 500.0, 677.0), None);
+    assert_eq!(widget.sash_drag, Some((419.0, 500.0)));
+    assert_eq!(widget.drag_find_sash(400.0, 677.0), Some(519.0));
+    assert_eq!(widget.resized_width, Some(519.0));
+    assert_eq!(widget.drag_find_sash(200.0, 677.0), None);
+    assert_eq!(widget.resized_width, Some(519.0));
+    widget.release_sash();
+    assert!(widget.sash_drag.is_none());
+    assert_eq!(widget.sash_mouse_down(2, 519.0, 0.0, 677.0), Some(419.0));
+    assert_eq!(widget.sash_mouse_down(2, 419.0, 0.0, 677.0), Some(677.0));
+    widget.sash_hover_changed(true);
+    assert!(!widget.sash_hovered && widget.sash_hover_pending);
+    assert!(widget.sash_hover_delay_elapsed());
+    assert!(widget.sash_hovered && !widget.sash_hover_pending);
+    assert!(!widget.sash_hover_delay_elapsed());
+    assert!(widget.view(false, false).sash_highlighted);
+    widget.sash_hover_changed(false);
+    assert!(!widget.sash_hovered && !widget.sash_hover_pending);
+    assert!(!widget.view(false, false).sash_highlighted);
+}
+
+fn slide_and_layout_geometry() {
+    let height = 33.0;
+    assert!(find_widget_slide(false, 200.0, height, false).is_none());
+    assert!(find_widget_slide(false, 250.0, height, false).is_none());
+    let shown = find_widget_slide(true, 200.0, height, false).unwrap();
+    assert_eq!((shown.progress, shown.hidden_fraction, shown.top, shown.animating), (1.0, 0.0, 4.0, false));
+    let entering = find_widget_slide(true, 100.0, height, false).unwrap();
+    assert!(near(entering.progress, 0.5) && near(entering.hidden_fraction, 0.5) && near(entering.top, -17.5) && entering.animating);
+    let leaving = find_widget_slide(false, 50.0, height, false).unwrap();
+    assert!(near(leaving.progress, 0.25) && near(leaving.hidden_fraction, 0.25) && near(leaving.top, -6.75) && leaving.animating);
+    // reduced motion shows and hides without the slide
+    assert!(find_widget_slide(false, 0.0, height, true).is_none());
+    let reduced = find_widget_slide(true, 0.0, height, true).unwrap();
+    assert_eq!((reduced.progress, reduced.hidden_fraction, reduced.top, reduced.animating), (1.0, 0.0, 4.0, false));
+    let stable = find_widget_slide(true, 1000.0, height, false).unwrap();
+    assert_eq!((stable.progress, stable.hidden_fraction, stable.top, stable.animating), (1.0, 0.0, 4.0, false));
+
+    let layout = layout_find_widget(1000.0, 100.0, 80.0, 14.0, "needle", "x", true, None, true, 200.0, false).unwrap();
+    assert_eq!((layout.width, layout.height, layout.find_height, layout.replace_height), (419.0, 62.0, 23.0, 23.0));
+    assert_eq!((layout.left, layout.widget_left, layout.top), (473.0, 373.0, 4.0));
+    assert_eq!((layout.max_width, layout.actions_width, layout.input_width), (877.0, 146.0, 216.0));
+    assert_eq!((layout.sash_height, layout.sash_highlight_height, layout.replace_toggle_height), (60.0, 54.0, 52.0));
+    assert!(!layout.animating && !layout.reduced && !layout.narrow && !layout.collapsed);
+    let hidden_layout = layout_find_widget(1000.0, 100.0, 80.0, 14.0, "needle", "x", true, None, false, 100.0, false).unwrap();
+    assert!(hidden_layout.animating);
+    assert!(near(hidden_layout.progress, 0.5));
+    assert!(near(hidden_layout.top, -32.0));
+    assert_eq!(hidden_layout.widget_left, 373.0);
+    assert!(layout_find_widget(1000.0, 100.0, 80.0, 14.0, "needle", "x", true, None, false, 200.0, false).is_none());
+    let resized_layout = layout_find_widget(1000.0, 0.0, 80.0, 14.0, "needle", "", false, Some(600.0), true, 200.0, false).unwrap();
+    assert_eq!((resized_layout.width, resized_layout.input_width, resized_layout.height), (600.0, 397.0, 33.0));
+    assert_eq!((resized_layout.left, resized_layout.widget_left), (292.0, 292.0));
+
+    let mut editor = new_editor("one two one", "\n");
+    let mut widget = FindWidget::default();
+    widget.run_command(&mut editor, FindCommand::Find);
+    widget.note_toggle(1000);
+    let entering = widget.layout(1000.0, 100.0, 80.0, 14.0, false, 1100, false).unwrap();
+    assert!(entering.animating && near(entering.progress, 0.5) && near(entering.top, -17.5));
+    assert_eq!((entering.widget_left, widget.widget_left), (373.0, 373.0));
+    let shown = widget.layout(1000.0, 100.0, 80.0, 14.0, false, 1200, false).unwrap();
+    assert_eq!((shown.top, shown.widget_left), (4.0, 373.0));
+    let reduced = widget.layout(1000.0, 100.0, 80.0, 14.0, false, 1100, true).unwrap();
+    assert_eq!(reduced.top, 4.0);
+    widget.run_command(&mut editor, FindCommand::Close);
+    widget.note_toggle(2000);
+    let closing = widget.layout(1000.0, 100.0, 80.0, 14.0, false, 2100, false).unwrap();
+    assert!(closing.animating && near(closing.progress, 0.5) && near(closing.top, -17.5));
+    assert!(widget.layout(1000.0, 100.0, 80.0, 14.0, false, 2300, false).is_none());
+}
+
+fn option_toggles_labels_state_and_focus() {
+    let ids: Vec<&str> = OptionToggle::ALL.iter().map(|toggle| toggle.id()).collect();
+    assert_eq!(ids, vec!["case-sensitive", "whole-word", "regex", "preserve-case"]);
+    let default_state = FindState::default();
+    for toggle in OptionToggle::ALL {
+        assert!(!toggle.checked(&default_state));
+        assert_eq!(toggle.focus_input(), if toggle == OptionToggle::PreserveCase { FindInputId::Replace } else { FindInputId::Find });
+    }
+    let toggle = OptionToggle::CaseSensitive.toggled(&default_state);
+    assert_eq!(toggle.match_case, Some(true));
+    assert_eq!(toggle.whole_word, None);
+    let toggle = OptionToggle::Regex.toggled(&default_state);
+    assert_eq!(toggle.is_regex, Some(true));
+    let toggle = OptionToggle::PreserveCase.toggled(&default_state);
+    assert_eq!(toggle.preserve_case, Some(true));
+    let mut enabled = FindState::default();
+    enabled.match_case = true;
+    enabled.whole_word = true;
+    enabled.is_regex = true;
+    enabled.preserve_case = true;
+    for toggle in OptionToggle::ALL {
+        assert!(toggle.checked(&enabled));
+    }
+
+    let mut editor = new_editor("Alpha alpha ALPHA", "\n");
+    let mut widget = FindWidget::with_options(FindOptions { cursor_move_on_type: false, ..FindOptions::default() }, QueryOptions::default());
+    widget.run_command(&mut editor, FindCommand::Find);
+    type_find(&mut widget, &mut editor, "alpha", true);
+    assert_eq!(widget.controller.state.matches_count, 3);
+    widget.find_input.select(1, 3);
+    widget.focus = FindFocus::Editor;
+    let changed = widget.toggle_option(&mut editor, OptionToggle::CaseSensitive, true).expect("state changed");
+    assert!(changed.match_case);
+    assert!(widget.controller.state.match_case);
+    assert_eq!(widget.controller.state.matches_count, 1);
+    // focus returns to the toggle's input without selecting its value
+    assert_eq!(widget.focus, FindFocus::FindInput);
+    assert_eq!(widget.find_input.selected_range(), 1..3);
+    widget.focus = FindFocus::Editor;
+    let changed = widget.toggle_option(&mut editor, OptionToggle::WholeWord, false).expect("state changed");
+    assert!(changed.whole_word && widget.controller.state.whole_word);
+    assert_eq!(widget.focus, FindFocus::Editor);
+    widget.toggle_option(&mut editor, OptionToggle::Regex, false).expect("state changed");
+    assert!(widget.controller.state.is_regex);
+    widget.toggle_option(&mut editor, OptionToggle::PreserveCase, true).expect("state changed");
+    assert!(widget.controller.state.preserve_case);
+    assert_eq!(widget.focus, FindFocus::ReplaceInput);
+    assert!(OptionToggle::CaseSensitive.checked(&widget.controller.state));
+    assert!(OptionToggle::WholeWord.checked(&widget.controller.state));
+    assert!(OptionToggle::Regex.checked(&widget.controller.state));
+    assert!(OptionToggle::PreserveCase.checked(&widget.controller.state));
+}
+
+fn history_update_limits_serialization_and_storage() {
+    let mut editor = new_editor("foo bar foo", "\n");
+    let mut widget = FindWidget::default();
+    widget.find_input.set_value("pending".to_string());
+    widget.update_history();
+    assert!(widget.find_history.elements().is_empty());
+    widget.run_command(&mut editor, FindCommand::Find);
+    type_find(&mut widget, &mut editor, "foo", true);
+    widget.update_history();
+    assert_eq!(widget.find_history.elements().to_vec(), vec!["foo".to_string()]);
+    widget.find_input.set_value("typed".to_string());
+    widget.update_history();
+    assert_eq!(widget.find_history.elements().to_vec(), vec!["foo".to_string(), "typed".to_string()]);
+    type_replace(&mut widget, &mut editor, "bar");
+    assert_eq!(widget.controller.state.replace_string, "bar");
+    widget.update_history();
+    assert_eq!(widget.replace_history.elements().to_vec(), vec!["bar".to_string()]);
+    widget.replace_input.set_value("other".to_string());
+    widget.update_history();
+    assert_eq!(widget.replace_history.elements().to_vec(), vec!["bar".to_string(), "other".to_string()]);
+    let mut quiet = FindWidget::default();
+    quiet.find_input.set_value("ignored".to_string());
+    quiet.replace_input.set_value("ignored".to_string());
+    quiet.update_history();
+    assert!(quiet.find_history.elements().is_empty() && quiet.replace_history.elements().is_empty());
+
+    for index in 0..105 {
+        widget.find_input.set_value(format!("v{index}"));
+        widget.update_history();
+    }
+    assert_eq!(widget.find_history.elements().len(), HISTORY_LIMIT);
+    assert_eq!(widget.find_history.elements().first().map(String::as_str), Some("v5"));
+    assert_eq!(widget.find_history.elements().last().map(String::as_str), Some("v104"));
+
+    let elements = vec!["a".to_string(), "b\"c\n".to_string(), "ω".to_string()];
+    let text = history_json(&elements);
+    let value = parse_strict(&text).unwrap();
+    let decoded: Vec<String> = value.as_array().unwrap().iter().map(|item| item.as_str().unwrap().to_string()).collect();
+    assert_eq!(decoded, elements);
+    assert_eq!(history_json(&[]), "[]");
+
+    let only_find = widget.history_storage_entries(Some("workspace"), Some("global"));
+    assert_eq!(only_find.len(), 1);
+    assert_eq!(only_find[0].0, FIND_HISTORY_KEY);
+    let both = widget.history_storage_entries(Some("workspace"), Some("workspace"));
+    assert_eq!(both.len(), 2);
+    assert_eq!(both[0].0, FIND_HISTORY_KEY);
+    assert_eq!(both[1].0, REPLACE_HISTORY_KEY);
+    let stored: Vec<String> = parse_strict(&both[0].1).unwrap().as_array().unwrap().iter().map(|item| item.as_str().unwrap().to_string()).collect();
+    assert_eq!(stored, widget.find_history.elements().to_vec());
+    assert!(widget.history_storage_entries(None, Some("global")).is_empty());
+
+    assert_eq!(parse_stored_history(Some("[\"one\",\"two\"]"), Some("workspace")), vec!["one".to_string(), "two".to_string()]);
+    assert_eq!(parse_stored_history(Some("[]"), Some("workspace")), Vec::<String>::new());
+    assert!(parse_stored_history(Some("[\"one\"]"), Some("global")).is_empty());
+    assert!(parse_stored_history(Some("[\"one\"]"), None).is_empty());
+    assert!(parse_stored_history(None, Some("workspace")).is_empty());
+    assert!(parse_stored_history(Some("not json"), Some("workspace")).is_empty());
+    assert!(parse_stored_history(Some("{\"a\":1}"), Some("workspace")).is_empty());
+    assert!(parse_stored_history(Some("[\"one\",2]"), Some("workspace")).is_empty());
+
+    widget.schedule_history_update();
+    assert!(widget.history_update_scheduled);
+    assert!(widget.history_update_delay_elapsed());
+    assert!(!widget.history_update_scheduled);
+    assert!(!widget.history_update_delay_elapsed());
+}
+
+fn history_navigation_edits_the_state_and_input() {
+    let mut editor = new_editor("foo bar foo", "\n");
+    let mut widget = FindWidget::default();
+    widget.run_command(&mut editor, FindCommand::Find);
+    type_find(&mut widget, &mut editor, "foo", true);
+    assert_eq!(widget.controller.state.matches_count, 2);
+    widget.update_history();
+    assert_eq!(widget.find_history.elements().to_vec(), vec!["foo".to_string()]);
+    type_find(&mut widget, &mut editor, "bar", true);
+    assert_eq!(widget.controller.state.search_string, "bar");
+    assert_eq!(widget.controller.state.matches_count, 1);
+    let step = widget.show_history_value(&mut editor, FindInputId::Find, true, true);
+    assert_eq!(step.value.as_deref(), Some("foo"));
+    assert!(matches!(step.edit, InputEditResult::Searched { changed: Some(_) }));
+    assert_eq!(widget.find_input.value, "foo");
+    assert_eq!(widget.controller.state.search_string, "foo");
+    assert_eq!(widget.controller.state.matches_count, 2);
+    assert_eq!(widget.find_history.elements().to_vec(), vec!["foo".to_string(), "bar".to_string()]);
+    let step = widget.show_history_value(&mut editor, FindInputId::Find, false, true);
+    assert_eq!(step.value.as_deref(), Some("bar"));
+    assert!(matches!(step.edit, InputEditResult::Searched { changed: Some(_) }));
+    assert_eq!(widget.controller.state.search_string, "bar");
+    assert_eq!(widget.controller.state.matches_count, 1);
+    let step = widget.show_history_value(&mut editor, FindInputId::Find, false, true);
+    assert_eq!(step.value.as_deref(), Some(""));
+    assert!(matches!(step.edit, InputEditResult::Searched { changed: Some(_) }));
+    assert_eq!(widget.find_input.value, "");
+    assert_eq!(widget.controller.state.search_string, "");
+    assert_eq!(widget.controller.state.matches_count, 0);
+    // with findOnType off the input takes the history value but the search waits for Enter
+    let step = widget.show_history_value(&mut editor, FindInputId::Find, true, false);
+    assert_eq!(step.value.as_deref(), Some("bar"));
+    assert_eq!(step.edit, InputEditResult::LayoutOnly);
+    assert_eq!(widget.find_input.value, "bar");
+    assert_eq!(widget.controller.state.search_string, "");
+
+    let mut replace_editor = new_editor("one two one", "\n");
+    let mut replace_widget = FindWidget::default();
+    replace_widget.run_command(&mut replace_editor, FindCommand::Find);
+    type_find(&mut replace_widget, &mut replace_editor, "one", true);
+    assert_eq!(replace_widget.controller.state.matches_count, 2);
+    replace_widget.replace_history.add("before");
+    replace_widget.replace_input.set_value("current".to_string());
+    let step = replace_widget.show_history_value(&mut replace_editor, FindInputId::Replace, true, true);
+    assert_eq!(step.value.as_deref(), Some("before"));
+    assert!(matches!(step.edit, InputEditResult::Searched { changed: Some(_) }));
+    assert_eq!(replace_widget.replace_input.value, "before");
+    assert_eq!(replace_widget.controller.state.replace_string, "before");
+    assert_eq!(replace_widget.controller.state.search_string, "one");
+    assert_eq!(replace_widget.controller.state.matches_count, 2);
+    let selected_before = replace_editor.selection();
+    let step = replace_widget.show_history_value(&mut replace_editor, FindInputId::Replace, true, true);
+    assert_eq!(step.value.as_deref(), Some("before"));
+    assert_eq!(step.edit, InputEditResult::Unchanged);
+    assert_eq!(replace_editor.selection(), selected_before);
+}
+
+fn query_state_persistence_and_restore() {
+    let before = QueryOptions::default();
+    let after = QueryOptions { match_case: true, whole_word: false, is_regex: true, preserve_case: false };
+    assert_eq!(query_state_writes(before, after), vec![(QUERY_STATE_KEYS[0], "true".to_string()), (QUERY_STATE_KEYS[2], "true".to_string())]);
+    assert!(query_state_writes(after, after).is_empty());
+    let changed_back = QueryOptions { match_case: false, whole_word: true, is_regex: false, preserve_case: true };
+    assert_eq!(
+        query_state_writes(after, changed_back),
+        vec![
+            (QUERY_STATE_KEYS[0], "false".to_string()),
+            (QUERY_STATE_KEYS[1], "true".to_string()),
+            (QUERY_STATE_KEYS[2], "false".to_string()),
+            (QUERY_STATE_KEYS[3], "true".to_string()),
+        ]
+    );
+    assert!(stored_bool(None, true));
+    assert!(!stored_bool(None, false));
+    assert!(stored_bool(Some("true"), false));
+    assert!(!stored_bool(Some("false"), true));
+    assert!(!stored_bool(Some("TRUE"), true));
+    assert!(!stored_bool(Some("1"), true));
+    assert!(!stored_bool(Some(""), true));
+    let stored = vec![
+        (QUERY_STATE_KEYS[0], "true".to_string()),
+        (QUERY_STATE_KEYS[1], "1".to_string()),
+        (QUERY_STATE_KEYS[2], "false".to_string()),
+    ];
+    let fallback = QueryOptions { match_case: false, whole_word: true, is_regex: true, preserve_case: true };
+    let query = stored_query_options(|key| stored.iter().find(|(stored_key, _)| *stored_key == key).map(|(_, value)| value.clone()), fallback);
+    assert!(query.match_case);
+    assert!(!query.whole_word);
+    assert!(!query.is_regex);
+    assert!(query.preserve_case);
+    assert_eq!(stored_query_options(|_| None, fallback), fallback);
+
+    let mut widget = FindWidget::default();
+    let prior = widget.controller.query_options();
+    widget.controller.state.change(NewFindState { is_regex: Some(true), ..NewFindState::default() }, false, true);
+    assert_eq!(widget.query_state_writes(prior), vec![(QUERY_STATE_KEYS[2], "true".to_string())]);
+
+    let mut editor = new_editor("foo foo", "\n");
+    widget.model_id = Some(12);
+    widget.controller.state.change(NewFindState { match_case: Some(true), ..NewFindState::default() }, false, false);
+    widget.restore_find_state(
+        |key| match key {
+            "editor.matchCase" => Some("false".to_string()),
+            "editor.wholeWord" => Some("true".to_string()),
+            "editor.isRegex" => Some("true".to_string()),
+            "editor.preserveCase" => Some("true".to_string()),
+            _ => None,
+        },
+        Some("workspace"),
+        Some("[\"old\"]"),
+        Some("global"),
+        Some("[\"ignored\"]"),
+    );
+    assert_eq!(widget.model_id, None);
+    assert!(!widget.controller.state.is_revealed);
+    assert_eq!(
+        (widget.controller.state.match_case, widget.controller.state.whole_word, widget.controller.state.is_regex, widget.controller.state.preserve_case),
+        (false, true, true, true)
+    );
+    assert_eq!(widget.controller.query_options(), QueryOptions { match_case: false, whole_word: true, is_regex: true, preserve_case: true });
+    assert_eq!(widget.find_history.elements().to_vec(), vec!["old".to_string()]);
+    assert!(widget.replace_history.elements().is_empty());
+    assert_eq!(editor.version(), 1);
+}
+
+fn find_on_type_off_waits_for_enter_then_next_moves() {
+    let mut editor = new_editor("the cat\nand the dog", "\n");
+    editor.set_selections(vec![Selection::caret(Position::new(1, 0))]);
+    let mut widget = FindWidget::with_options(FindOptions { cursor_move_on_type: false, ..FindOptions::default() }, QueryOptions::default());
+    let opened = widget.run_command(&mut editor, FindCommand::Find);
+    assert!(opened.revealed_changed);
+    assert_eq!(opened.focus_action, FocusAction::FocusFindInput);
+    assert_eq!(widget.controller.state.search_string, "and");
+    assert_eq!(widget.controller.state.matches_count, 1);
+    let head = editor.selection().head;
+    assert_eq!((head.line, head.column), (1, 0));
+    assert_eq!(widget.find_input.value, "and");
+    assert_eq!(widget.find_input.selected_range(), 0..3);
+    let typed = widget.edit_find_input(&mut editor, FindInputId::Find, false, |input| input.insert(None, "dog"));
+    assert_eq!(typed, InputEditResult::LayoutOnly);
+    assert_eq!(widget.find_input.value, "dog");
+    assert_eq!(widget.controller.state.search_string, "and");
+    assert_eq!(widget.controller.state.matches_count, 1);
+    let head = editor.selection().head;
+    assert_eq!((head.line, head.column), (1, 0));
+    assert!(widget.find_input_key_down(&mut editor, "enter", FindModifiers::default(), false).is_some());
+    assert_eq!(widget.controller.state.search_string, "dog");
+    assert_eq!(widget.controller.state.matches_count, 1);
+    // Enter searched without moving because cursorMoveOnType is off; Find Next moves to the match.
+    let head = editor.selection().head;
+    assert_eq!((head.line, head.column), (1, 0));
+    widget.run_command(&mut editor, FindCommand::NextMatch);
+    let head = editor.selection().head;
+    assert_eq!((head.line, head.column), (1, 11));
+    assert!(widget.find_input_key_down(&mut editor, "enter", FindModifiers { shift: true, ..FindModifiers::default() }, false).is_none());
+    assert!(widget.find_input_key_down(&mut editor, "enter", FindModifiers::default(), true).is_none());
+    widget.focus = FindFocus::ReplaceInput;
+    assert!(widget.find_input_key_down(&mut editor, "enter", FindModifiers::default(), false).is_none());
+}
+
+fn input_edits_search_or_replace_only_when_the_value_changes() {
+    let mut editor = new_editor("cat dog cat", "\n");
+    let mut widget = FindWidget::default();
+    widget.run_command(&mut editor, FindCommand::Find);
+    assert_eq!(widget.controller.state.search_string, "cat");
+    assert_eq!(widget.controller.state.matches_count, 2);
+    let unchanged = widget.edit_find_input(&mut editor, FindInputId::Find, true, |input| input.select_all());
+    assert_eq!(unchanged, InputEditResult::Unchanged);
+    assert_eq!(widget.controller.state.matches_count, 2);
+    let searched = widget.edit_find_input(&mut editor, FindInputId::Find, true, |input| {
+        input.select_all();
+        input.insert(None, "dog");
+    });
+    assert!(matches!(searched, InputEditResult::Searched { changed: Some(_) }));
+    assert_eq!(widget.controller.state.search_string, "dog");
+    assert_eq!(widget.controller.state.matches_count, 1);
+    let selected = widget.controller.state.current_match.clone().expect("moved to the match");
+    assert_eq!(editor.selection().start(), selected.start);
+    assert_eq!(editor.selection().end(), selected.end);
+    let before = editor.selection();
+    let replaced = widget.edit_find_input(&mut editor, FindInputId::Replace, true, |input| {
+        input.select_all();
+        input.insert(None, "fox");
+    });
+    assert!(matches!(replaced, InputEditResult::Searched { changed: Some(_) }));
+    assert_eq!(widget.controller.state.replace_string, "fox");
+    assert_eq!(widget.controller.state.search_string, "dog");
+    assert_eq!(widget.controller.state.matches_count, 1);
+    assert_eq!(editor.selection(), before);
+    let cleared = widget.edit_find_input(&mut editor, FindInputId::Find, true, |input| input.set_value(String::new()));
+    assert!(matches!(cleared, InputEditResult::Searched { changed: Some(_) }));
+    assert_eq!(widget.controller.state.search_string, "");
+    assert_eq!(widget.controller.state.matches_count, 0);
+
+    // findOnType off only defers the find input; the replace input still changes the replace string
+    let mut other_editor = new_editor("abc", "\n");
+    let mut other = FindWidget::default();
+    other.run_command(&mut other_editor, FindCommand::Find);
+    let replaced = other.edit_find_input(&mut other_editor, FindInputId::Replace, false, |input| input.insert(None, "x"));
+    assert!(matches!(replaced, InputEditResult::Searched { changed: Some(_) }));
+    assert_eq!(other.controller.state.replace_string, "x");
+}
+
+fn keyboard_navigation_tab_and_history_arrows() {
+    let mut input = InputBox::default();
+    input.set_value("ab\ncd".to_string());
+    input.select(2, 2);
+    assert!(input_keeps_arrow(&input, "up", false));
+    assert!(input_keeps_arrow(&input, "down", false));
+    assert!(!input_keeps_arrow(&input, "up", true));
+    assert!(!input_keeps_arrow(&input, "left", false));
+    input.select(0, 0);
+    assert!(!input_keeps_arrow(&input, "up", false));
+    assert!(input_keeps_arrow(&input, "down", false));
+    input.select(5, 5);
+    assert!(input_keeps_arrow(&input, "up", false));
+    assert!(!input_keeps_arrow(&input, "down", false));
+    input.select(0, 5);
+    assert!(!input_keeps_arrow(&input, "up", false));
+    assert!(!input_keeps_arrow(&input, "down", false));
+    let single = InputBox::new("abc".to_string());
+    assert!(!input_keeps_arrow(&single, "up", false));
+    let plain = FindModifiers::default();
+    assert!(!plain.modified());
+    let original_plain = FindModifiers::default();
+    assert!(!original_plain.modified());
+    let platform = FindModifiers { platform: true, ..FindModifiers::default() };
+    assert!(platform.modified());
+    assert_eq!(find_input_key(FindInputId::Find, "tab", plain, true), Some(FocusRequest::ReplaceInput));
+    assert_eq!(find_input_key(FindInputId::Find, "tab", plain, false), None);
+    assert_eq!(find_input_key(FindInputId::Find, "tab", FindModifiers { shift: true, ..FindModifiers::default() }, true), None);
+    assert_eq!(find_input_key(FindInputId::Replace, "tab", FindModifiers { shift: true, ..FindModifiers::default() }, true), Some(FocusRequest::FindInput));
+    assert_eq!(find_input_key(FindInputId::Replace, "tab", plain, true), None);
+    assert_eq!(find_input_key(FindInputId::Find, "down", platform, false), Some(FocusRequest::Editor));
+    assert_eq!(find_input_key(FindInputId::Find, "down", FindModifiers { platform: true, shift: true, ..FindModifiers::default() }, false), None);
+    assert_eq!(find_input_key(FindInputId::Find, "down", FindModifiers { platform: true, alt: true, ..FindModifiers::default() }, false), None);
+    assert_eq!(find_input_key(FindInputId::Find, "down", plain, false), None);
+    assert_eq!(find_input_key(FindInputId::Find, "down", FindModifiers { platform: true, control: true, ..FindModifiers::default() }, false), Some(FocusRequest::Editor));
+
+    let mut editor = new_editor("cat dog", "\n");
+    let mut widget = FindWidget::default();
+    widget.run_command(&mut editor, FindCommand::Find);
+    assert_eq!(widget.focus, FindFocus::FindInput);
+    assert_eq!(widget.focused_input(), Some(FindInputId::Find));
+    assert_eq!(widget.input_key(FindInputId::Find, "tab", plain, false), None);
+    assert_eq!(widget.focus, FindFocus::FindInput);
+    widget.toggle_replace(&mut editor);
+    assert!(widget.controller.state.is_replace_revealed);
+    assert_eq!(widget.input_key(FindInputId::Find, "tab", plain, false), Some(FocusRequest::ReplaceInput));
+    assert_eq!(widget.focus, FindFocus::ReplaceInput);
+    assert_eq!(widget.focused_input(), Some(FindInputId::Replace));
+    assert_eq!(widget.input_key(FindInputId::Replace, "tab", FindModifiers { shift: true, ..FindModifiers::default() }, false), Some(FocusRequest::FindInput));
+    assert_eq!(widget.focus, FindFocus::FindInput);
+    widget.find_input.select(1, 2);
+    widget.focus_input_keeping_selection(FindInputId::Find);
+    assert_eq!(widget.find_input.selected_range(), 1..2);
+    widget.focus_input_select_all(FindInputId::Find);
+    assert_eq!(widget.find_input.selected_range(), 0..widget.find_input.len());
+    widget.focus_button(FindButton::FindNext);
+    assert_eq!(widget.focus, FindFocus::Button(FindButton::FindNext));
+    assert!(!widget.find_input_keeps_arrow("up", false));
+    assert_eq!(widget.input_key(FindInputId::Find, "down", platform, false), Some(FocusRequest::Editor));
+    assert_eq!(widget.focus, FindFocus::Editor);
+    assert!(!widget.controller.find_input_focused);
+    widget.find_input.set_value("ab\ncd".to_string());
+    widget.find_input.select(2, 2);
+    widget.focus_input_keeping_selection(FindInputId::Find);
+    assert!(widget.find_input_keeps_arrow("up", false));
+    assert!(widget.find_input_keeps_arrow("down", false));
+    assert!(!widget.find_input_keeps_arrow("up", true));
+}
+
+fn view_labels_enablement_placeholders_and_reveal() {
+    let mut editor = new_editor("foo bar foo", "\n");
+    let mut widget = FindWidget::default();
+    let initial = widget.view(false, false);
+    assert_eq!(initial.focus, FindFocus::Editor);
+    assert!(!initial.replace_visible && initial.replace_toggle_visible);
+    assert!(!initial.searching && !initial.has_matches);
+    assert_eq!(initial.matches_label, "No results");
+    assert!(!initial.matches_error && initial.matches_limit_title.is_none());
+    assert!(!initial.prev_enabled && !initial.next_enabled && !initial.replace_enabled && !initial.replace_all_enabled);
+    assert!(!initial.selection_checked && !initial.selection_enabled && initial.close_enabled);
+    assert_eq!(initial.find_placeholder, "Find");
+    assert_eq!(initial.replace_placeholder, "Replace");
+    assert_eq!((initial.find_controls_width, initial.replace_controls_width), (66.0, 22.0));
+    assert_eq!((initial.find_input_height, initial.replace_input_height, initial.widget_height), (23.0, 23.0, 33.0));
+    assert!(!initial.find_focused && !initial.replace_focused && !initial.sash_highlighted);
+    widget.run_command(&mut editor, FindCommand::Find);
+    type_find(&mut widget, &mut editor, "foo", true);
+    let found = widget.view(false, false);
+    assert!(found.searching && found.has_matches);
+    assert_eq!(found.matches_label, matches_label(widget.controller.state.matches_position, 2));
+    assert!(!found.matches_error);
+    assert!(found.prev_enabled && found.next_enabled);
+    assert!(found.replace_enabled && found.replace_all_enabled && found.close_enabled);
+    assert!(!found.selection_checked && !found.selection_enabled);
+    assert!(found.find_focused && !found.replace_focused);
+    assert_eq!(found.focus, FindFocus::FindInput);
+    widget.controller.state.change(NewFindState { is_loop: Some(false), ..NewFindState::default() }, false, false);
+    widget.controller.state.change_match_info(1, 2, None);
+    let first = widget.view(false, false);
+    assert!(!first.prev_enabled && first.next_enabled);
+    widget.controller.state.change_match_info(2, 2, None);
+    let last = widget.view(false, false);
+    assert!(last.prev_enabled && !last.next_enabled);
+    assert!(widget.view(false, true).selection_enabled);
+    assert!(!widget.view(false, false).selection_enabled);
+    widget.controller.state.search_scope = Some(vec![Position::new(0, 0)..Position::new(0, 2)]);
+    let scoped = widget.view(false, false);
+    assert!(scoped.selection_checked && scoped.selection_enabled);
+    widget.controller.state.is_replace_revealed = true;
+    let replacing = widget.view(false, false);
+    assert!(replacing.replace_visible && replacing.replace_toggle_visible);
+    assert_eq!(replacing.widget_height, 62.0);
+    let read_only = widget.view(true, false);
+    assert!(!read_only.replace_visible && !read_only.replace_toggle_visible);
+    assert_eq!(read_only.widget_height, 33.0);
+    widget.focus = FindFocus::FindInput;
+    widget.find_history.add("foo");
+    assert_eq!(widget.view(false, false).find_placeholder, "Find (⇅ for history)");
+    assert_eq!(widget.view(false, false).replace_placeholder, "Replace");
+    widget.replace_history.add("bar");
+    widget.focus = FindFocus::ReplaceInput;
+    assert_eq!(widget.view(false, false).replace_placeholder, "Replace (⇅ for history)");
+    assert_eq!(widget.view(false, false).find_placeholder, "Find");
+    widget.focus = FindFocus::FindInput;
+    type_find(&mut widget, &mut editor, "zzz", true);
+    let missing = widget.view(false, false);
+    assert!(missing.searching && !missing.has_matches);
+    assert_eq!(missing.matches_label, "No results");
+    assert!(missing.matches_error);
+    assert!(!missing.prev_enabled && !missing.next_enabled);
+    assert!(missing.replace_enabled && missing.replace_all_enabled);
+    widget.controller.state.change_match_info(1, MATCHES_LIMIT, None);
+    let limited = widget.view(false, false);
+    assert_eq!(limited.matches_label, format!("1 of {MATCHES_LIMIT}+"));
+    let title = matches_limit_title();
+    assert_eq!(limited.matches_limit_title.as_deref(), Some(title.as_str()));
+    let was = widget.controller.state.is_replace_revealed;
+    widget.toggle_replace(&mut editor);
+    assert_eq!(widget.controller.state.is_replace_revealed, !was);
+}
+
+fn control_ids_labels_commands_and_titles() {
+    let ids: Vec<&str> = FindButton::ALL.iter().map(|button| button.id()).collect();
+    assert_eq!(ids, BUTTON_IDS.to_vec());
+    let labels: Vec<String> = FindButton::ALL.iter().map(|button| button.label()).collect();
+    assert_eq!(
+        labels,
+        vec!["Toggle Replace", "Previous Match", "Next Match", "Find in Selection", "Close", "Replace", "Replace All"]
+            .into_iter()
+            .map(String::from)
+            .collect::<Vec<String>>()
+    );
+    assert_eq!(FindButton::FindReplaceToggle.command(), "");
+    assert_eq!(FindButton::FindPrevious.command(), "editor.action.previousMatchFindAction");
+    assert_eq!(FindButton::FindNext.command(), "editor.action.nextMatchFindAction");
+    assert_eq!(FindButton::FindSelection.command(), "toggleFindInSelection");
+    assert_eq!(FindButton::FindClose.command(), "closeFindWidget");
+    assert_eq!(FindButton::Replace.command(), "editor.action.replaceOne");
+    assert_eq!(FindButton::ReplaceAll.command(), "editor.action.replaceAll");
+    assert_eq!(button_title(FindButton::FindNext, Some("F3")), "Next Match (F3)");
+    assert_eq!(button_title(FindButton::FindNext, None), "Next Match");
+    assert_eq!(button_title(FindButton::FindReplaceToggle, Some("F3")), "Toggle Replace");
+    assert_eq!(button_title(FindButton::FindSelection, Some("Alt+L")), "Find in Selection (Alt+L)");
+    let labels: Vec<String> = OptionToggle::ALL.iter().map(|toggle| toggle.label()).collect();
+    assert_eq!(
+        labels,
+        vec!["Match Case", "Match Whole Word", "Use Regular Expression", "Preserve Case"]
+            .into_iter()
+            .map(String::from)
+            .collect::<Vec<String>>()
+    );
+    assert_eq!(OptionToggle::CaseSensitive.command(), "toggleFindCaseSensitive");
+    assert_eq!(OptionToggle::WholeWord.command(), "toggleFindWholeWord");
+    assert_eq!(OptionToggle::Regex.command(), "toggleFindRegex");
+    assert_eq!(OptionToggle::PreserveCase.command(), "togglePreserveCase");
+    assert_eq!(option_title(OptionToggle::Regex, Some("Alt+R")), "Use Regular Expression (Alt+R)");
+    assert_eq!(option_title(OptionToggle::PreserveCase, None), "Preserve Case");
+    {
+        let _pack = crate::nls::test_pack::set(
+            parse_strict(r#"{"vs/base/browser/ui/findinput/findInputToggles":{"caseDescription":"Wielkość liter"}}"#).unwrap(),
+        );
+        assert_eq!(OptionToggle::CaseSensitive.label(), "Wielkość liter");
+        assert_eq!(OptionToggle::WholeWord.label(), "Match Whole Word");
+    }
+    assert_eq!(OptionToggle::CaseSensitive.label(), "Match Case");
+}
+
+fn commands_register_dispatch_and_focus() {
+    let ids: Vec<&str> = FindCommand::ALL.iter().map(|command| command.id()).collect();
+    assert_eq!(
+        ids,
+        vec![
+            "actions.find",
+            "editor.action.startFindReplaceAction",
+            "actions.findWithSelection",
+            "editor.action.nextMatchFindAction",
+            "editor.action.previousMatchFindAction",
+            "editor.action.nextSelectionMatchFindAction",
+            "editor.action.previousSelectionMatchFindAction",
+            "closeFindWidget",
+            "toggleFindCaseSensitive",
+            "toggleFindWholeWord",
+            "toggleFindRegex",
+            "toggleFindInSelection",
+            "togglePreserveCase",
+            "editor.action.replaceOne",
+            "editor.action.replaceAll",
+            "editor.action.selectAllMatches",
+        ]
+    );
+    for command in FindCommand::ALL {
+        assert_eq!(FindCommand::from_id(command.id()), Some(command));
+    }
+    assert_eq!(FindCommand::from_id("no.such.command"), None);
+    assert!(read_only_blocks_command("editor.action.startFindReplaceAction"));
+    assert!(read_only_blocks_command("editor.action.changeAll"));
+    assert!(!read_only_blocks_command("actions.find"));
+    assert_eq!(MULTICURSOR_FIND_COMMANDS[0], ("editor.action.addSelectionToNextFindMatch", true, true));
+    assert_eq!(MULTICURSOR_FIND_COMMANDS[1], ("editor.action.addSelectionToPreviousFindMatch", false, true));
+    assert_eq!(MULTICURSOR_FIND_COMMANDS[2], ("editor.action.moveSelectionToNextFindMatch", true, false));
+    assert_eq!(MULTICURSOR_FIND_COMMANDS[3], ("editor.action.moveSelectionToPreviousFindMatch", false, false));
+    assert_eq!(SELECT_HIGHLIGHTS_COMMANDS, ["editor.action.selectHighlights", "editor.action.changeAll"]);
+    assert_eq!(FIND_WITH_ARGS_COMMAND, "editor.actions.findWithArgs");
+    assert_eq!(GO_TO_MATCH_COMMAND, "editor.action.goToMatchFindAction");
+
+    let mut editor = new_editor("one two one two one", "\n");
+    let mut widget = FindWidget::default();
+    let opened = widget.run_command(&mut editor, FindCommand::Find);
+    assert_eq!(opened.focus_action, FocusAction::FocusFindInput);
+    assert!(opened.revealed_changed && !opened.focus_editor_after && opened.changed.is_none());
+    assert_eq!(widget.controller.state.search_string, "one");
+    assert_eq!(widget.controller.state.matches_count, 3);
+    assert_eq!(widget.focus, FindFocus::FindInput);
+    assert_eq!(widget.find_input.value, "one");
+    type_find(&mut widget, &mut editor, "two", true);
+    assert_eq!(widget.controller.state.matches_count, 2);
+    let previous_selection = editor.selection();
+    let next = widget.run_command(&mut editor, FindCommand::NextMatch);
+    assert!(!next.revealed_changed);
+    assert_ne!(editor.selection(), previous_selection);
+    widget.run_command(&mut editor, FindCommand::PreviousMatch);
+    assert_eq!(editor.selection(), previous_selection);
+    let selected_all = widget.run_command(&mut editor, FindCommand::SelectAllMatches);
+    assert_eq!(editor.selections().len(), 2);
+    assert!(selected_all.focus_editor_after);
+    assert_eq!(widget.focus, FindFocus::Editor);
+    let before_regex = widget.controller.state.is_regex;
+    widget.run_command(&mut editor, FindCommand::ToggleRegex);
+    assert_eq!(widget.controller.state.is_regex, !before_regex);
+    let before_case = widget.controller.state.match_case;
+    widget.run_command(&mut editor, FindCommand::ToggleCaseSensitive);
+    assert_eq!(widget.controller.state.match_case, !before_case);
+    let before_word = widget.controller.state.whole_word;
+    widget.run_command(&mut editor, FindCommand::ToggleWholeWord);
+    assert_eq!(widget.controller.state.whole_word, !before_word);
+    let before_preserve = widget.controller.state.preserve_case;
+    widget.run_command(&mut editor, FindCommand::TogglePreserveCase);
+    assert_eq!(widget.controller.state.preserve_case, !before_preserve);
+    assert!(widget.controller.state.search_scope.is_none());
+    widget.run_command(&mut editor, FindCommand::ToggleFindInSelection);
+    assert!(widget.controller.state.search_scope.is_some());
+    widget.run_command(&mut editor, FindCommand::ToggleFindInSelection);
+    assert!(widget.controller.state.search_scope.is_none());
+
+    let mut replace_editor = new_editor("one two", "\n");
+    replace_editor.set_selections(vec![Selection { anchor: Position::new(0, 0), head: Position::new(0, 3) }]);
+    let mut replace_widget = FindWidget::default();
+    let opened_replace = replace_widget.run_command(&mut replace_editor, FindCommand::StartFindReplace);
+    assert_eq!(opened_replace.focus_action, FocusAction::FocusReplaceInput);
+    assert!(replace_widget.controller.state.is_revealed && replace_widget.controller.state.is_replace_revealed);
+    assert_eq!(replace_widget.controller.state.search_string, "one");
+    assert_eq!(replace_widget.focus, FindFocus::ReplaceInput);
+    assert!(opened_replace.revealed_changed);
+    let closed = replace_widget.run_command(&mut replace_editor, FindCommand::Close);
+    assert!(closed.revealed_changed);
+    assert!(!replace_widget.controller.state.is_revealed);
+    assert_eq!(replace_widget.focus, FindFocus::Editor);
+
+    let mut multi = new_editor("ab\ncd\nef", "\n");
+    multi.set_selections(vec![Selection { anchor: Position::new(0, 0), head: Position::new(1, 2) }]);
+    let mut multi_widget = FindWidget::default();
+    let selection_run = multi_widget.run_command(&mut multi, FindCommand::FindWithSelection);
+    assert_eq!(selection_run.focus_action, FocusAction::NoFocusChange);
+    assert!(multi_widget.controller.state.is_revealed);
+    assert_eq!(multi_widget.controller.state.search_string, "ab\ncd");
+
+    let mut replace_all_editor = new_editor("a1 a2", "\n");
+    let mut replace_all_widget = FindWidget::default();
+    replace_all_widget.run_command(&mut replace_all_editor, FindCommand::Find);
+    type_find(&mut replace_all_widget, &mut replace_all_editor, "a", true);
+    type_replace(&mut replace_all_widget, &mut replace_all_editor, "b");
+    let replaced_all = replace_all_widget.run_command(&mut replace_all_editor, FindCommand::ReplaceAll);
+    assert!(replaced_all.changed.is_some());
+    assert_eq!(replace_all_editor.document().lines()[0], "b1 b2");
+
+    let mut one_editor = new_editor("a1 a2", "\n");
+    let mut one_widget = FindWidget::default();
+    one_widget.run_command(&mut one_editor, FindCommand::Find);
+    type_find(&mut one_widget, &mut one_editor, "a", true);
+    type_replace(&mut one_widget, &mut one_editor, "b");
+    let first = one_widget.run_command(&mut one_editor, FindCommand::ReplaceOne);
+    assert!(first.changed.is_some());
+    assert_eq!(one_editor.document().lines()[0], "b1 a2");
+    let second = one_widget.run_command(&mut one_editor, FindCommand::ReplaceOne);
+    assert!(second.changed.is_some());
+    assert_eq!(one_editor.document().lines()[0], "b1 b2");
+}
+
+fn editor_binding_tracks_model_version_and_own_changes() {
+    let mut editor = new_editor("aaa bbb aaa ccc", "\n");
+    let mut widget = FindWidget::default();
+    widget.run_command(&mut editor, FindCommand::Find);
+    type_find(&mut widget, &mut editor, "fo", true);
+    type_find(&mut widget, &mut editor, "aaa", true);
+    assert_eq!(widget.controller.state.matches_count, 2);
+    let binding = widget.find_editor_changed(7, &mut editor, QueryOptions::default());
+    assert_eq!(binding, EditorBinding::ChangedModel);
+    assert_eq!(widget.model_id, Some(7));
+    assert_eq!(widget.version_id, editor.version());
+    assert_eq!(widget.controller.state.search_string, "aaa");
+    assert_eq!(widget.controller.state.matches_count, 2);
+    assert_eq!(widget.find_editor_changed(7, &mut editor, QueryOptions::default()), EditorBinding::Unchanged);
+    let _change = editor
+        .execute_edits(vec![(Position::new(0, 4), Position::new(0, 7), "aaa".to_string(), false)], None, EditReason::Unknown("test"))
+        .expect("edit");
+    assert_eq!(widget.find_editor_changed(7, &mut editor, QueryOptions::default()), EditorBinding::EditedElsewhere);
+    assert_eq!(widget.version_id, editor.version());
+    assert_eq!(widget.controller.state.matches_count, 3);
+    assert_eq!(widget.find_editor_changed(8, &mut editor, QueryOptions::default()), EditorBinding::ChangedModel);
+    assert_eq!(widget.model_id, Some(8));
+    widget.find_editor_unbound();
+    assert_eq!(widget.model_id, None);
+    assert!(widget.controller.model.is_none());
+}
+
+fn editor_edits_update_matches_unless_they_are_the_finds_own() {
+    let mut editor = new_editor("one two one", "\n");
+    let mut widget = FindWidget::default();
+    widget.run_command(&mut editor, FindCommand::Find);
+    type_find(&mut widget, &mut editor, "fo", true);
+    type_find(&mut widget, &mut editor, "one", true);
+    assert_eq!(widget.controller.state.matches_count, 2);
+    widget.version_id = editor.version();
+    let change = editor
+        .execute_edits(vec![(Position::new(0, 11), Position::new(0, 11), " one".to_string(), false)], None, EditReason::Unknown("test"))
+        .expect("edit");
+    assert!(widget.find_editor_edited(&mut editor, Some(&change), "findOptions"));
+    assert_eq!(widget.controller.state.matches_count, 3);
+    assert_eq!(widget.version_id, editor.version());
+    let version = widget.version_id;
+    widget.ignore_own_change = true;
+    let own = editor
+        .execute_edits(vec![(Position::new(0, 15), Position::new(0, 15), " one".to_string(), false)], None, EditReason::Unknown("test"))
+        .expect("edit");
+    assert!(!widget.find_editor_edited(&mut editor, Some(&own), "findOptions"));
+    assert_eq!(widget.version_id, version);
+    assert_eq!(widget.controller.state.matches_count, 3);
+    widget.ignore_own_change = false;
+    let external = editor
+        .execute_edits(vec![(Position::new(0, 19), Position::new(0, 19), " one".to_string(), false)], None, EditReason::Unknown("test"))
+        .expect("edit");
+    assert!(widget.find_editor_edited(&mut editor, Some(&external), "findOptions"));
+    assert_eq!(widget.controller.state.matches_count, 5);
+    assert_eq!(widget.version_id, editor.version());
+    let version = widget.version_id;
+    assert!(widget.find_editor_edited(&mut editor, None, "findOptions"));
+    assert_eq!(widget.version_id, version);
+    assert_eq!(widget.controller.state.matches_count, 5);
+}
+
+fn find_with_args_and_find_options_settings() {
+    let object = parse_strict(
+        r#"{"searchString":"foo","replaceString":"bar","isRegex":true,"matchWholeWord":true,"isCaseSensitive":true,"preserveCase":true,"findInSelection":true}"#,
+    )
+    .unwrap();
+    let (state, find_in_selection) = find_state_from_args(Some(&object));
+    assert_eq!(state.search_string.as_deref(), Some("foo"));
+    assert_eq!(state.replace_string.as_deref(), Some("bar"));
+    assert_eq!(state.is_replace_revealed, Some(true));
+    assert_eq!(state.is_regex, Some(true));
+    assert_eq!(state.whole_word, Some(true));
+    assert_eq!(state.match_case, Some(true));
+    assert_eq!(state.preserve_case, Some(true));
+    assert!(find_in_selection);
+    let no_replace = parse_strict(r#"{"searchString":"only"}"#).unwrap();
+    let (state, find_in_selection) = find_state_from_args(Some(&no_replace));
+    assert_eq!(state.search_string.as_deref(), Some("only"));
+    assert_eq!(state.replace_string.as_deref(), None);
+    assert_eq!(state.is_replace_revealed, Some(false));
+    assert_eq!(state.is_regex, None);
+    assert_eq!(state.is_loop, None);
+    assert!(!find_in_selection);
+    let empty = parse_strict("{}").unwrap();
+    let (state, _) = find_state_from_args(Some(&empty));
+    assert_eq!(state.search_string, None);
+    assert_eq!(state.replace_string, None);
+    assert_eq!(state.is_replace_revealed, Some(false));
+    let non_object = parse_strict("\"text\"").unwrap();
+    let (state, find_in_selection) = find_state_from_args(Some(&non_object));
+    assert_eq!(state.search_string, None);
+    assert_eq!(state.is_replace_revealed, None);
+    assert!(!find_in_selection);
+    let (state, _) = find_state_from_args(None);
+    assert_eq!(state.search_string, None);
+    assert_eq!(state.is_replace_revealed, None);
+
+    let options = find_options_from_settings(None, None, true, true, false, "sep".to_string(), vec!["en".to_string()]);
+    assert_eq!(options.seed_search_string_from_selection, SeedFromSelection::Always);
+    assert_eq!(options.auto_find_in_selection, AutoFindInSelection::Never);
+    assert!(options.is_loop && options.cursor_move_on_type && !options.global_find_clipboard && !options.close_on_result);
+    assert_eq!(options.word_separators, "sep");
+    assert_eq!(options.word_segmenter_locales, vec!["en".to_string()]);
+    assert_eq!(seed_from_selection_setting(Some("never")), SeedFromSelection::Never);
+    assert_eq!(seed_from_selection_setting(Some("selection")), SeedFromSelection::Selection);
+    assert_eq!(seed_from_selection_setting(Some("other")), SeedFromSelection::Always);
+    assert_eq!(seed_from_selection_setting(None), SeedFromSelection::Always);
+    assert_eq!(auto_find_in_selection_setting(Some("always")), AutoFindInSelection::Always);
+    assert_eq!(auto_find_in_selection_setting(Some("multiline")), AutoFindInSelection::Multiline);
+    assert_eq!(auto_find_in_selection_setting(Some("other")), AutoFindInSelection::Never);
+    assert_eq!(auto_find_in_selection_setting(None), AutoFindInSelection::Never);
+    let options = find_options_from_settings(Some("never"), Some("multiline"), false, false, true, "x".to_string(), Vec::new());
+    assert_eq!(options.seed_search_string_from_selection, SeedFromSelection::Never);
+    assert_eq!(options.auto_find_in_selection, AutoFindInSelection::Multiline);
+    assert!(!options.is_loop && !options.cursor_move_on_type && options.global_find_clipboard);
+}
+
+fn sync_inputs_normalizes_crlf_seed_and_keeps_unchanged_selection() {
+    let mut editor = new_editor("ab\r\ncd\r\nab\r\ncd\r\n", "\r\n");
+    editor.set_selections(vec![Selection { anchor: Position::new(2, 0), head: Position::new(3, 2) }]);
+    let mut widget = FindWidget::default();
+    widget.run_command(&mut editor, FindCommand::FindWithSelection);
+    assert_eq!(widget.controller.state.search_string, "ab\r\ncd");
+    assert_eq!(widget.find_input.value, "ab\ncd");
+    assert_eq!(widget.replace_input.value, "");
+    widget.find_input.select(1, 3);
+    widget.sync_find_inputs();
+    assert_eq!(widget.find_input.selected_range(), 1..3);
+    widget.controller.state.search_string = "xy".to_string();
+    widget.sync_find_inputs();
+    assert_eq!(widget.find_input.value, "xy");
+    assert_eq!(widget.find_input.selected_range(), 2..2);
+    widget.controller.state.replace_string = "r1\r\nr2".to_string();
+    widget.sync_find_inputs();
+    assert_eq!(widget.replace_input.value, "r1\nr2");
+    assert_eq!(widget.replace_input.selection, (5, 5));
+}
+
+pub fn run() {
+    matches_labels_count_and_localization();
+    announcements_describe_the_query_and_line();
+    go_to_match_parsing_validation_and_highlight();
+    merged_match_lines_join_matches_within_the_delta();
+    find_marks_switch_to_merged_lines_past_a_thousand();
+    input_heights_textareas_and_widget_height();
+    overlay_widths_bounds_and_sash_resize();
+    slide_and_layout_geometry();
+    option_toggles_labels_state_and_focus();
+    history_update_limits_serialization_and_storage();
+    history_navigation_edits_the_state_and_input();
+    query_state_persistence_and_restore();
+    find_on_type_off_waits_for_enter_then_next_moves();
+    input_edits_search_or_replace_only_when_the_value_changes();
+    keyboard_navigation_tab_and_history_arrows();
+    view_labels_enablement_placeholders_and_reveal();
+    control_ids_labels_commands_and_titles();
+    commands_register_dispatch_and_focus();
+    editor_binding_tracks_model_version_and_own_changes();
+    editor_edits_update_matches_unless_they_are_the_finds_own();
+    find_with_args_and_find_options_settings();
+    sync_inputs_normalizes_crlf_seed_and_keeps_unchanged_selection();
+}

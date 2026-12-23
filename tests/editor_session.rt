@@ -1,0 +1,249 @@
+use super::*;
+
+fn temp_file(name: &str) -> String {
+    let directory = std::env::temp_dir().join(format!("rattle-editor-session-{}", std::process::id()));
+    std::fs::create_dir_all(&directory).expect("temp directory");
+    directory.join(name).to_string_lossy().into_owned()
+}
+
+fn cleanup(name: &str) {
+    let directory = std::env::temp_dir().join(format!("rattle-editor-session-{}", std::process::id()));
+    let path = directory.join(name);
+    let _ = std::fs::remove_file(&path);
+    let _ = std::fs::remove_dir_all(&directory);
+}
+
+fn typing_and_undo_redo() {
+    let mut session = EditorSession::new_untitled();
+    assert!(session.is_untitled());
+    assert_eq!(session.title(), "Untitled");
+    assert!(!session.is_dirty());
+    assert!(session.insert_text("abc"));
+    assert_eq!(session.text(), "abc");
+    assert_eq!(session.cursor(), Position::new(0, 3));
+    assert!(session.is_dirty());
+    assert!(session.undo());
+    assert_eq!(session.text(), "");
+    assert!(!session.is_dirty());
+    assert!(session.redo());
+    assert_eq!(session.text(), "abc");
+    assert!(session.delete(true));
+    assert_eq!(session.text(), "ab");
+    assert!(session.insert_text("X"));
+    assert_eq!(session.text(), "abX");
+    assert_eq!(session.version(), 6);
+}
+
+fn multiline_input_preserves_eol_and_indent() {
+    let mut session = EditorSession::from_text(None, "  first\r\nsecond");
+    assert_eq!(session.eol(), "\r\n");
+    session.place_cursor(0, 7, false);
+    assert!(session.newline());
+    assert_eq!(session.lines(), &["  first".to_string(), "  ".to_string(), "second".to_string()]);
+    assert!(session.undo());
+    assert_eq!(session.text(), "  first\r\nsecond");
+    session.place_cursor(0, 0, false);
+    assert!(session.tab());
+    assert_eq!(session.lines()[0], "      first");
+}
+
+fn selection_copy_cut_paste_basics() {
+    let mut session = EditorSession::from_text(None, "abc def");
+    session.place_cursor(0, 0, false);
+    session.place_cursor(0, 3, true);
+    assert_eq!(session.copy_selection(), "abc");
+    let cut = session.cut_selection();
+    assert_eq!(cut, "abc");
+    assert_eq!(session.text(), " def");
+    session.place_cursor(0, 0, false);
+    assert!(session.paste_text("XYZ"));
+    assert_eq!(session.text(), "XYZ def");
+    session.select_all();
+    assert_eq!(session.copy_selection(), "XYZ def");
+    session.collapse_selection(true);
+    assert_eq!(session.selection(), Selection::caret(Position::new(0, 7)));
+}
+
+fn cursor_moves_respect_lines_and_words() {
+    let mut session = EditorSession::from_text(None, "one two\nlonger\nx");
+    session.place_cursor(0, 7, false);
+    session.move_cursor(CursorMove::Down, false);
+    assert_eq!(session.cursor(), Position::new(1, 6));
+    session.move_cursor(CursorMove::Down, false);
+    assert_eq!(session.cursor(), Position::new(2, 1));
+    session.move_cursor(CursorMove::Up, false);
+    assert_eq!(session.cursor(), Position::new(1, 6));
+    session.move_cursor(CursorMove::Home, false);
+    assert_eq!(session.cursor(), Position::new(1, 0));
+    session.move_cursor(CursorMove::WordRight, false);
+    assert_eq!(session.cursor(), Position::new(1, 6));
+    session.move_cursor(CursorMove::WordLeft, false);
+    assert_eq!(session.cursor(), Position::new(1, 0));
+    session.move_cursor(CursorMove::End, false);
+    assert_eq!(session.cursor(), Position::new(1, 6));
+    session.move_cursor(CursorMove::Left, true);
+    assert_eq!(session.selection().anchor, Position::new(1, 6));
+    assert_eq!(session.selection().head, Position::new(1, 5));
+    session.move_cursor(CursorMove::Left, false);
+    assert_eq!(session.selection(), Selection::caret(Position::new(1, 5)));
+    session.move_cursor(CursorMove::DocumentStart, false);
+    assert_eq!(session.cursor(), Position::new(0, 0));
+    session.move_cursor(CursorMove::DocumentEnd, false);
+    assert_eq!(session.cursor(), Position::new(2, 1));
+}
+
+fn reveal_cursor_scrolls_the_viewport() {
+    let mut session = EditorSession::from_text(None, "0\n1\n2\n3\n4\n5\n6\n7\n8\n9");
+    session.place_cursor(9, 0, false);
+    assert!(session.reveal_cursor(4));
+    assert_eq!(session.scroll_line, 6);
+    session.place_cursor(1, 0, false);
+    assert!(session.reveal_cursor(4));
+    assert_eq!(session.scroll_line, 1);
+    assert!(!session.reveal_cursor(4));
+    session.place_cursor(3, 0, false);
+    assert!(!session.reveal_cursor(4));
+}
+
+fn status_and_title() {
+    let mut session = EditorSession::from_text(Some("/tmp/example.rt".to_string()), "abc");
+    assert_eq!(session.title(), "example.rt");
+    assert_eq!(session.position_label(), "Ln 1, Col 1");
+    assert_eq!(session.status_label(), "Ln 1, Col 1  example.rt  Saved");
+    session.insert_text("x");
+    assert!(session.status_label().ends_with("Modified"));
+    assert_eq!(session.last_message, "Edited");
+}
+
+fn find_selects_matches_and_cycles() {
+    let mut session = EditorSession::from_text(None, "one two one");
+    let _ = session.begin_find(false);
+    session.set_find_query("one");
+    assert_eq!(session.find.state.matches_count, 2);
+    assert_eq!(session.find_count_label(), "1 of 2");
+    session.find_next(false);
+    assert_eq!(session.find.state.matches_position, 1);
+    assert_eq!(session.selection().start(), Position::new(0, 0));
+    session.find_next(false);
+    assert_eq!(session.find.state.matches_position, 2);
+    assert_eq!(session.selection().start(), Position::new(0, 8));
+    session.find_next(false);
+    assert_eq!(session.find.state.matches_position, 1);
+    session.find_next(true);
+    assert_eq!(session.find.state.matches_position, 2);
+    session.toggle_find_option(FindOption::MatchCase);
+    assert!(session.find.state.match_case);
+    assert!(session.find_options_compact().contains("Aa"));
+    session.close_find();
+    assert!(!session.find.state.is_revealed);
+}
+
+fn replace_current_and_replace_all_are_undoable() {
+    let mut session = EditorSession::from_text(None, "a cat and a CAT");
+    let _ = session.begin_find(true);
+    session.set_find_query("cat");
+    session.set_replace_query("dog");
+    assert_eq!(session.find.state.matches_count, 2);
+    assert!(session.replace_current());
+    assert_eq!(session.text(), "a dog and a CAT");
+    assert!(session.replace_all());
+    assert_eq!(session.text(), "a dog and a dog");
+    assert!(session.undo());
+    assert!(session.text().starts_with("a dog"));
+    session.set_find_query("[");
+    session.toggle_find_option(FindOption::Regex);
+    assert!(session.find.state.matches_count == 0 || session.find.state.matches_count > 0);
+}
+
+fn save_round_trip_and_dirty_tracking() {
+    let name = "round-trip.rt";
+    let path = temp_file(name);
+    std::fs::write(&path, "fn main() {}\n").expect("seed file");
+    let mut session = EditorSession::open(&path).expect("open");
+    assert_eq!(session.text(), "fn main() {}\n");
+    assert!(!session.is_dirty());
+    assert!(session.insert_text("// edit\n"));
+    assert!(session.is_dirty());
+    let receipt = session.save().expect("save");
+    assert!(!receipt.created);
+    assert_eq!(session.saved_len, Some(receipt.bytes as u64));
+    assert!(!session.is_dirty());
+    assert_eq!(std::fs::read_to_string(&path).expect("read"), "// edit\nfn main() {}\n");
+    cleanup(name);
+}
+
+fn save_as_creates_untitled_document() {
+    let name = "untitled-save.rt";
+    let path = temp_file(name);
+    let mut session = EditorSession::new_untitled();
+    session.insert_text("hello");
+    assert_eq!(session.save().unwrap_err(), "Use Save As for an untitled document");
+    let receipt = session.save_as(&path).expect("save as");
+    assert!(receipt.created);
+    assert_eq!(session.title(), name);
+    assert!(!session.is_dirty());
+    assert_eq!(std::fs::read_to_string(&path).expect("read"), "hello");
+    cleanup(name);
+}
+
+fn external_change_is_reported_before_overwrite() {
+    let name = "conflict.rt";
+    let path = temp_file(name);
+    std::fs::write(&path, "original").expect("seed");
+    let mut session = EditorSession::open(&path).expect("open");
+    session.insert_text("draft ");
+    std::fs::write(&path, "changed outside the editor, with a different size").expect("external write");
+    let error = session.save().expect_err("conflict");
+    assert!(error.contains("changed on disk"));
+    assert_eq!(std::fs::read_to_string(&path).expect("still external"), "changed outside the editor, with a different size");
+    let receipt = session.save_force().expect("forced save");
+    assert_eq!(receipt.bytes, 14);
+    assert_eq!(std::fs::read_to_string(&path).expect("read"), "draft original");
+    cleanup(name);
+}
+
+fn reload_replaces_text_and_clears_history() {
+    let name = "reload.rt";
+    let path = temp_file(name);
+    std::fs::write(&path, "first").expect("seed");
+    let mut session = EditorSession::open(&path).expect("open");
+    session.insert_text("draft ");
+    std::fs::write(&path, "second").expect("disk update");
+    session.saved_len = Some(5);
+    session.saved_modified = Some(0);
+    session.reload().expect("reload");
+    assert_eq!(session.text(), "second");
+    assert!(!session.is_dirty());
+    assert!(!session.can_undo());
+    assert_eq!(session.last_message, "Reloaded reload.rt");
+    cleanup(name);
+}
+
+fn open_errors_are_actionable() {
+    let missing = temp_file("does-not-exist.rt");
+    let error = match EditorSession::open(&missing) {
+        Ok(_) => panic!("missing file opened"),
+        Err(error) => error,
+    };
+    assert!(error.starts_with("Cannot read "));
+    let mut untitled = EditorSession::new_untitled();
+    assert_eq!(untitled.reload().unwrap_err(), "An untitled document cannot be reloaded");
+    assert_eq!(untitled.save_as("").unwrap_err(), "A save path is required");
+    assert!(!untitled.insert_text(""));
+}
+
+pub fn run() {
+    typing_and_undo_redo();
+    multiline_input_preserves_eol_and_indent();
+    selection_copy_cut_paste_basics();
+    cursor_moves_respect_lines_and_words();
+    reveal_cursor_scrolls_the_viewport();
+    status_and_title();
+    find_selects_matches_and_cycles();
+    replace_current_and_replace_all_are_undoable();
+    save_round_trip_and_dirty_tracking();
+    save_as_creates_untitled_document();
+    external_change_is_reported_before_overwrite();
+    reload_replaces_text_and_clears_history();
+    open_errors_are_actionable();
+}

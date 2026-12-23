@@ -1,0 +1,1535 @@
+// Adapted from RSCode: native/crates/app/src/workbench/find_widget.rs
+//! Renderer-agnostic view model of the editor find widget (findWidget.ts, findWidget.css, findInput.ts,
+//! replaceInput.ts, toggle.css): the find and replace inputs, their option toggles, match labels and
+//! announcements, history, the overlay's position and resize bounds, focus and keyboard navigation, button
+//! enablement and command dispatch.
+//!
+//! The port keeps the decisions of the GPUI widget and leaves drawing to the caller. Focus handles are a
+//! `FindFocus` value; `Instant`/`Duration` timers are caller-driven millisecond timestamps; the controller
+//! actions have no `Viewport` argument because Rattle's `FindController` has none. Workspace storage is I/O,
+//! so the boolean query writes and history JSON are returned to the caller instead of written.
+//!
+//! Not ported: GPUI element construction (`find_widget`, `find_line_decorations`, option/button/sash
+//! elements and hover tooltips), the multicursor selection-highlight cache, Workbench-level model events and
+//! notebook routing, the InputView scroll state, and the workspace-storage reads themselves.
+
+use std::ops::Range;
+
+use crate::document_editor::{ContentChanged, Editor};
+use crate::editor_coords::{utf16_column, Position};
+use crate::find_controller::{AutoFindInSelection, FindController, FindOptions, FocusAction, QueryOptions, SeedFromSelection};
+use crate::find_state::{FindState, FindStateChanged, NewFindState, MATCHES_LIMIT};
+use crate::history::HistoryNavigator;
+use crate::input_box::InputBox;
+use crate::json_value::Value;
+
+/// The initial overlay width; the sash resizes past it up to the current maximum.
+pub const FIND_WIDGET_INITIAL_WIDTH: f32 = 419.0;
+/// `new HistoryNavigator<string>(options.history, 100)` of `HistoryInputBox`.
+pub const HISTORY_LIMIT: usize = 100;
+pub const FIND_HISTORY_KEY: &str = "workbench.find.history";
+pub const REPLACE_HISTORY_KEY: &str = "workbench.replace.history";
+/// The workspace storage keys of `saveQueryState`, in `QueryOptions` field order.
+pub const QUERY_STATE_KEYS: [&str; 4] = ["editor.matchCase", "editor.wholeWord", "editor.isRegex", "editor.preserveCase"];
+pub const MAX_MATCHES_COUNT_WIDTH: f32 = 69.0;
+/// `_getHeight`: 4 + the input's 23 + its 2px border + 4, plus 4 + 25 with the replace input.
+pub const FIND_INPUT_AREA_HEIGHT: f32 = 33.0;
+/// findWidget.css `transition: transform 200ms linear`.
+pub const SLIDE_MILLIS: u64 = 200;
+/// `_updateHistoryDelayer` of the widget.
+pub const HISTORY_UPDATE_DELAY_MILLIS: u64 = 500;
+/// `--vscode-shadow-lg` (style.css) blurs 12px; CSS takes sigma as half the blur, GPUI's blur_radius is sigma.
+pub const SHADOW_BLUR: f32 = 6.0;
+/// `transform: translateY(calc(-100% - 10px))` when hidden: the shadow's 10px.
+pub const FIND_WIDGET_SLIDE_GAP: f32 = 10.0;
+/// The widget's top when shown.
+pub const FIND_WIDGET_TOP: f32 = 4.0;
+pub const REPLACE_TOGGLE_LEFT: f32 = 5.0;
+pub const REPLACE_TOGGLE_TOP: f32 = 4.0;
+pub const CLOSE_BUTTON_TOP: f32 = 5.0;
+pub const CLOSE_BUTTON_RIGHT: f32 = 4.0;
+pub const SASH_WIDTH: f32 = 2.0;
+pub const SASH_HIGHLIGHT_TOP: f32 = 3.0;
+pub const SASH_HIGHLIGHT_WIDTH: f32 = 3.0;
+pub const SASH_HIGHLIGHT_INSET: f32 = 8.0;
+/// findWidget.css `flexibleHeight`: a line is 19px, the mirror has 2px padding above and below, at most 118.
+pub const FIND_INPUT_LINE_HEIGHT: f32 = 19.0;
+pub const FIND_INPUT_MAX_HEIGHT: f32 = 118.0;
+/// The find input's toggles occupy 66px, the replace input's preserve-case toggle 22px.
+pub const FIND_INPUT_CONTROLS_WIDTH: f32 = 66.0;
+pub const REPLACE_INPUT_CONTROLS_WIDTH: f32 = 22.0;
+/// `findDecorations.ts`: past 1000 matches only the overview ruler marks their merged line ranges.
+pub const MINIMAP_MARKS_LIMIT: usize = 1000;
+/// The `SimpleButton`s and the Find in Selection toggle by id: a click focuses them (tabIndex 0).
+pub const BUTTON_IDS: [&str; 7] = ["find-replace-toggle", "find-previous", "find-next", "find-selection", "find-close", "replace", "replace-all"];
+/// `register_find_commands`' multicursor actions: (id, next, add).
+pub const MULTICURSOR_FIND_COMMANDS: [(&str, bool, bool); 4] = [
+    ("editor.action.addSelectionToNextFindMatch", true, true),
+    ("editor.action.addSelectionToPreviousFindMatch", false, true),
+    ("editor.action.moveSelectionToNextFindMatch", true, false),
+    ("editor.action.moveSelectionToPreviousFindMatch", false, false),
+];
+/// The two commands routed to `multicursor::select_all`.
+pub const SELECT_HIGHLIGHTS_COMMANDS: [&str; 2] = ["editor.action.selectHighlights", "editor.action.changeAll"];
+pub const FIND_WITH_ARGS_COMMAND: &str = "editor.actions.findWithArgs";
+pub const GO_TO_MATCH_COMMAND: &str = "editor.action.goToMatchFindAction";
+pub const HISTORY_PREVIOUS_COMMAND: &str = "history.showPrevious";
+pub const HISTORY_NEXT_COMMAND: &str = "history.showNext";
+
+/// The two text fields the widget owns. Upstream `InputId` also names inputs of other parts.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FindInputId {
+    Find,
+    Replace,
+}
+
+impl FindInputId {
+    /// The localized base placeholder of the input box (`find_input_box`'s argument).
+    pub fn placeholder(self) -> String {
+        match self {
+            FindInputId::Find => crate::nls::localize_key(Some("vs/editor/contrib/find/browser/findWidget#placeholder.find"), "Find").into_owned(),
+            FindInputId::Replace => crate::nls::localize_key(Some("vs/editor/contrib/find/browser/findWidget#placeholder.replace"), "Replace").into_owned(),
+        }
+    }
+
+    /// `controls_width` of `find_input_box`: the toggles laid over the right of the input.
+    pub fn controls_width(self) -> f32 {
+        match self {
+            FindInputId::Find => FIND_INPUT_CONTROLS_WIDTH,
+            FindInputId::Replace => REPLACE_INPUT_CONTROLS_WIDTH,
+        }
+    }
+}
+
+/// The keystroke modifiers the widget decisions read (`gpui::Modifiers` without its platform extras).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct FindModifiers {
+    pub control: bool,
+    pub shift: bool,
+    pub alt: bool,
+    pub platform: bool,
+}
+
+impl FindModifiers {
+    /// `Keystroke::modifiers.modified()`: any of the four modifiers is held.
+    pub fn modified(self) -> bool {
+        self.control || self.shift || self.alt || self.platform
+    }
+}
+
+/// Where a handled find-input key asks the host to move the focus.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FocusRequest {
+    Editor,
+    FindInput,
+    ReplaceInput,
+}
+
+/// The widgets a renderer can focus. Upstream keeps a `FocusHandle` for each button and both inputs; the
+/// editor focus stays in the host.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FindFocus {
+    Editor,
+    FindInput,
+    ReplaceInput,
+    Button(FindButton),
+}
+
+impl Default for FindFocus {
+    fn default() -> Self {
+        FindFocus::Editor
+    }
+}
+
+/// The focusable buttons (`SimpleButton`) and the replace chevron.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FindButton {
+    FindReplaceToggle,
+    FindPrevious,
+    FindNext,
+    FindSelection,
+    FindClose,
+    Replace,
+    ReplaceAll,
+}
+
+impl FindButton {
+    pub const ALL: [FindButton; 7] = [
+        FindButton::FindReplaceToggle,
+        FindButton::FindPrevious,
+        FindButton::FindNext,
+        FindButton::FindSelection,
+        FindButton::FindClose,
+        FindButton::Replace,
+        FindButton::ReplaceAll,
+    ];
+
+    /// The element id, also the hover-target id of `find_control_hover`.
+    pub fn id(self) -> &'static str {
+        match self {
+            FindButton::FindReplaceToggle => "find-replace-toggle",
+            FindButton::FindPrevious => "find-previous",
+            FindButton::FindNext => "find-next",
+            FindButton::FindSelection => "find-selection",
+            FindButton::FindClose => "find-close",
+            FindButton::Replace => "replace",
+            FindButton::ReplaceAll => "replace-all",
+        }
+    }
+
+    /// The button's label, `findWidget.ts` button labels.
+    pub fn label(self) -> String {
+        match self {
+            FindButton::FindReplaceToggle => crate::nls::localize_key(Some("vs/editor/contrib/find/browser/findWidget#label.toggleReplaceButton"), "Toggle Replace").into_owned(),
+            FindButton::FindPrevious => crate::nls::localize_key(Some("vs/editor/contrib/find/browser/findWidget#label.previousMatchButton"), "Previous Match").into_owned(),
+            FindButton::FindNext => crate::nls::localize_key(Some("vs/editor/contrib/find/browser/findWidget#label.nextMatchButton"), "Next Match").into_owned(),
+            FindButton::FindSelection => crate::nls::localize_key(Some("vs/editor/contrib/find/browser/findWidget#label.toggleSelectionFind"), "Find in Selection").into_owned(),
+            FindButton::FindClose => crate::nls::localize_key(Some("vs/editor/contrib/find/browser/findWidget#label.closeButton"), "Close").into_owned(),
+            FindButton::Replace => crate::nls::localize_key(Some("vs/editor/contrib/find/browser/findWidget#label.replaceButton"), "Replace").into_owned(),
+            FindButton::ReplaceAll => crate::nls::localize_key(Some("vs/editor/contrib/find/browser/findWidget#label.replaceAllButton"), "Replace All").into_owned(),
+        }
+    }
+
+    /// The command the button triggers; the replace chevron has no command of its own.
+    pub fn command(self) -> &'static str {
+        match self {
+            FindButton::FindReplaceToggle => "",
+            FindButton::FindPrevious => "editor.action.previousMatchFindAction",
+            FindButton::FindNext => "editor.action.nextMatchFindAction",
+            FindButton::FindSelection => "toggleFindInSelection",
+            FindButton::FindClose => "closeFindWidget",
+            FindButton::Replace => "editor.action.replaceOne",
+            FindButton::ReplaceAll => "editor.action.replaceAll",
+        }
+    }
+}
+
+/// `find_control_hover` for a button: the label with the command's current primary shortcut appended, when
+/// the caller resolved one (`keybindings.resolver.append_keybinding`).
+pub fn button_title(button: FindButton, shortcut: Option<&str>) -> String {
+    let label = button.label();
+    if button.command().is_empty() {
+        return label;
+    }
+    match shortcut {
+        Some(shortcut) => format!("{label} ({shortcut})"),
+        None => label,
+    }
+}
+
+/// The four option toggles: three on the find input, preserve case on the replace input.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum OptionToggle {
+    CaseSensitive,
+    WholeWord,
+    Regex,
+    PreserveCase,
+}
+
+impl OptionToggle {
+    pub const ALL: [OptionToggle; 4] = [OptionToggle::CaseSensitive, OptionToggle::WholeWord, OptionToggle::Regex, OptionToggle::PreserveCase];
+
+    /// The element id and hover-target id.
+    pub fn id(self) -> &'static str {
+        match self {
+            OptionToggle::CaseSensitive => "case-sensitive",
+            OptionToggle::WholeWord => "whole-word",
+            OptionToggle::Regex => "regex",
+            OptionToggle::PreserveCase => "preserve-case",
+        }
+    }
+
+    /// The description `findInputToggles.ts` (and `replaceInput.ts` for preserve case) shows.
+    pub fn label(self) -> String {
+        match self {
+            OptionToggle::CaseSensitive => crate::nls::localize_key(Some("vs/base/browser/ui/findinput/findInputToggles#caseDescription"), "Match Case").into_owned(),
+            OptionToggle::WholeWord => crate::nls::localize_key(Some("vs/base/browser/ui/findinput/findInputToggles#wordsDescription"), "Match Whole Word").into_owned(),
+            OptionToggle::Regex => crate::nls::localize_key(Some("vs/base/browser/ui/findinput/findInputToggles#regexDescription"), "Use Regular Expression").into_owned(),
+            OptionToggle::PreserveCase => crate::nls::localize_key(Some("vs/editor/contrib/find/browser/replaceInput#label.preserveCaseToggle"), "Preserve Case").into_owned(),
+        }
+    }
+
+    /// The command the toggle runs.
+    pub fn command(self) -> &'static str {
+        match self {
+            OptionToggle::CaseSensitive => "toggleFindCaseSensitive",
+            OptionToggle::WholeWord => "toggleFindWholeWord",
+            OptionToggle::Regex => "toggleFindRegex",
+            OptionToggle::PreserveCase => "togglePreserveCase",
+        }
+    }
+
+    /// Whether the toggle draws checked for the state's effective options.
+    pub fn checked(self, state: &FindState) -> bool {
+        match self {
+            OptionToggle::CaseSensitive => state.match_case,
+            OptionToggle::WholeWord => state.whole_word,
+            OptionToggle::Regex => state.is_regex,
+            OptionToggle::PreserveCase => state.preserve_case,
+        }
+    }
+
+    /// The `NewFindState` the click builds from the current effective options.
+    pub fn toggled(self, state: &FindState) -> NewFindState {
+        match self {
+            OptionToggle::CaseSensitive => NewFindState { match_case: Some(!state.match_case), ..NewFindState::default() },
+            OptionToggle::WholeWord => NewFindState { whole_word: Some(!state.whole_word), ..NewFindState::default() },
+            OptionToggle::Regex => NewFindState { is_regex: Some(!state.is_regex), ..NewFindState::default() },
+            OptionToggle::PreserveCase => NewFindState { preserve_case: Some(!state.preserve_case), ..NewFindState::default() },
+        }
+    }
+
+    /// `fixFocusOnOptionClickEnabled`: a click returns the focus to the toggle's input, keeping its selection.
+    pub fn focus_input(self) -> FindInputId {
+        match self {
+            OptionToggle::PreserveCase => FindInputId::Replace,
+            _ => FindInputId::Find,
+        }
+    }
+}
+
+/// `find_control_hover` for an option toggle.
+pub fn option_title(toggle: OptionToggle, shortcut: Option<&str>) -> String {
+    let label = toggle.label();
+    match shortcut {
+        Some(shortcut) => format!("{label} ({shortcut})"),
+        None => label,
+    }
+}
+
+/// The sixteen `FIND_COMMANDS` of findModel.ts, in registration order.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FindCommand {
+    Find,
+    StartFindReplace,
+    FindWithSelection,
+    NextMatch,
+    PreviousMatch,
+    NextSelectionMatch,
+    PreviousSelectionMatch,
+    Close,
+    ToggleCaseSensitive,
+    ToggleWholeWord,
+    ToggleRegex,
+    ToggleFindInSelection,
+    TogglePreserveCase,
+    ReplaceOne,
+    ReplaceAll,
+    SelectAllMatches,
+}
+
+impl FindCommand {
+    pub const ALL: [FindCommand; 16] = [
+        FindCommand::Find,
+        FindCommand::StartFindReplace,
+        FindCommand::FindWithSelection,
+        FindCommand::NextMatch,
+        FindCommand::PreviousMatch,
+        FindCommand::NextSelectionMatch,
+        FindCommand::PreviousSelectionMatch,
+        FindCommand::Close,
+        FindCommand::ToggleCaseSensitive,
+        FindCommand::ToggleWholeWord,
+        FindCommand::ToggleRegex,
+        FindCommand::ToggleFindInSelection,
+        FindCommand::TogglePreserveCase,
+        FindCommand::ReplaceOne,
+        FindCommand::ReplaceAll,
+        FindCommand::SelectAllMatches,
+    ];
+
+    pub fn id(self) -> &'static str {
+        match self {
+            FindCommand::Find => "actions.find",
+            FindCommand::StartFindReplace => "editor.action.startFindReplaceAction",
+            FindCommand::FindWithSelection => "actions.findWithSelection",
+            FindCommand::NextMatch => "editor.action.nextMatchFindAction",
+            FindCommand::PreviousMatch => "editor.action.previousMatchFindAction",
+            FindCommand::NextSelectionMatch => "editor.action.nextSelectionMatchFindAction",
+            FindCommand::PreviousSelectionMatch => "editor.action.previousSelectionMatchFindAction",
+            FindCommand::Close => "closeFindWidget",
+            FindCommand::ToggleCaseSensitive => "toggleFindCaseSensitive",
+            FindCommand::ToggleWholeWord => "toggleFindWholeWord",
+            FindCommand::ToggleRegex => "toggleFindRegex",
+            FindCommand::ToggleFindInSelection => "toggleFindInSelection",
+            FindCommand::TogglePreserveCase => "togglePreserveCase",
+            FindCommand::ReplaceOne => "editor.action.replaceOne",
+            FindCommand::ReplaceAll => "editor.action.replaceAll",
+            FindCommand::SelectAllMatches => "editor.action.selectAllMatches",
+        }
+    }
+
+    pub fn from_id(id: &str) -> Option<FindCommand> {
+        match id {
+            "actions.find" => Some(FindCommand::Find),
+            "editor.action.startFindReplaceAction" => Some(FindCommand::StartFindReplace),
+            "actions.findWithSelection" => Some(FindCommand::FindWithSelection),
+            "editor.action.nextMatchFindAction" => Some(FindCommand::NextMatch),
+            "editor.action.previousMatchFindAction" => Some(FindCommand::PreviousMatch),
+            "editor.action.nextSelectionMatchFindAction" => Some(FindCommand::NextSelectionMatch),
+            "editor.action.previousSelectionMatchFindAction" => Some(FindCommand::PreviousSelectionMatch),
+            "closeFindWidget" => Some(FindCommand::Close),
+            "toggleFindCaseSensitive" => Some(FindCommand::ToggleCaseSensitive),
+            "toggleFindWholeWord" => Some(FindCommand::ToggleWholeWord),
+            "toggleFindRegex" => Some(FindCommand::ToggleRegex),
+            "toggleFindInSelection" => Some(FindCommand::ToggleFindInSelection),
+            "togglePreserveCase" => Some(FindCommand::TogglePreserveCase),
+            "editor.action.replaceOne" => Some(FindCommand::ReplaceOne),
+            "editor.action.replaceAll" => Some(FindCommand::ReplaceAll),
+            "editor.action.selectAllMatches" => Some(FindCommand::SelectAllMatches),
+            _ => None,
+        }
+    }
+
+    /// Runs the action on the controller and returns the focus it asks for and an edit, if any.
+    pub fn run(self, controller: &mut FindController, editor: &mut Editor) -> (FocusAction, Option<ContentChanged>) {
+        match self {
+            FindCommand::Find => (controller.start_find(editor), None),
+            FindCommand::StartFindReplace => (controller.start_find_replace(editor), None),
+            FindCommand::FindWithSelection => {
+                controller.start_find_with_selection(editor);
+                (FocusAction::NoFocusChange, None)
+            }
+            FindCommand::NextMatch => {
+                controller.match_find_action(editor, true);
+                (FocusAction::NoFocusChange, None)
+            }
+            FindCommand::PreviousMatch => {
+                controller.match_find_action(editor, false);
+                (FocusAction::NoFocusChange, None)
+            }
+            FindCommand::NextSelectionMatch => {
+                controller.selection_match_find_action(editor, true);
+                (FocusAction::NoFocusChange, None)
+            }
+            FindCommand::PreviousSelectionMatch => {
+                controller.selection_match_find_action(editor, false);
+                (FocusAction::NoFocusChange, None)
+            }
+            FindCommand::Close => {
+                controller.close_find_widget(editor);
+                (FocusAction::NoFocusChange, None)
+            }
+            FindCommand::ToggleCaseSensitive => {
+                controller.toggle_case_sensitive(editor);
+                (FocusAction::NoFocusChange, None)
+            }
+            FindCommand::ToggleWholeWord => {
+                controller.toggle_whole_words(editor);
+                (FocusAction::NoFocusChange, None)
+            }
+            FindCommand::ToggleRegex => {
+                controller.toggle_regex(editor);
+                (FocusAction::NoFocusChange, None)
+            }
+            FindCommand::ToggleFindInSelection => {
+                controller.toggle_search_scope(editor);
+                (FocusAction::NoFocusChange, None)
+            }
+            FindCommand::TogglePreserveCase => {
+                controller.toggle_preserve_case(editor);
+                (FocusAction::NoFocusChange, None)
+            }
+            FindCommand::ReplaceOne => (FocusAction::NoFocusChange, controller.replace(editor)),
+            FindCommand::ReplaceAll => (FocusAction::NoFocusChange, controller.replace_all(editor)),
+            FindCommand::SelectAllMatches => {
+                controller.select_all_matches(editor);
+                (FocusAction::NoFocusChange, None)
+            }
+        }
+    }
+}
+
+/// `findController.ts`: StartFindReplaceAction does not run on a read-only editor, and `changeAll` is
+/// writable-only (`CompatChangeAll` precondition). The caller drops these command ids when read-only.
+pub fn read_only_blocks_command(id: &str) -> bool {
+    matches!(id, "editor.action.startFindReplaceAction" | "editor.action.changeAll")
+}
+
+/// `editor.actions.findWithArgs`: the object's fields become the new find state; only an object counts.
+pub fn find_state_from_args(args: Option<&Value>) -> (NewFindState, bool) {
+    let object = args.filter(|value| value.is_object());
+    let text = |key: &str| object.and_then(|value| value.get(key)).and_then(Value::as_str).map(|text| text.to_string());
+    let flag = |key: &str| object.and_then(|value| value.get(key)).and_then(Value::as_bool);
+    let find_in_selection = flag("findInSelection").unwrap_or(false);
+    let new = match object {
+        None => NewFindState::default(),
+        Some(_) => NewFindState {
+            search_string: text("searchString"),
+            replace_string: text("replaceString"),
+            is_replace_revealed: Some(text("replaceString").is_some()),
+            is_regex: flag("isRegex"),
+            whole_word: flag("matchWholeWord"),
+            match_case: flag("isCaseSensitive"),
+            preserve_case: flag("preserveCase"),
+            ..NewFindState::default()
+        },
+    };
+    (new, find_in_selection)
+}
+
+/// `find_options`' `editor.find.seedSearchStringFromSelection` mapping.
+pub fn seed_from_selection_setting(value: Option<&str>) -> SeedFromSelection {
+    match value {
+        Some("never") => SeedFromSelection::Never,
+        Some("selection") => SeedFromSelection::Selection,
+        _ => SeedFromSelection::Always,
+    }
+}
+
+/// `find_options`' `editor.find.autoFindInSelection` mapping.
+pub fn auto_find_in_selection_setting(value: Option<&str>) -> AutoFindInSelection {
+    match value {
+        Some("always") => AutoFindInSelection::Always,
+        Some("multiline") => AutoFindInSelection::Multiline,
+        _ => AutoFindInSelection::Never,
+    }
+}
+
+/// The portable part of `find_options()`: the five editor.find booleans and the editor's word separators.
+/// The remaining `FindOptions` fields keep their defaults, as `..FindOptions::default()` did upstream.
+pub fn find_options_from_settings(
+    seed_setting: Option<&str>,
+    auto_find_setting: Option<&str>,
+    is_loop: bool,
+    cursor_move_on_type: bool,
+    global_find_clipboard: bool,
+    word_separators: String,
+    word_segmenter_locales: Vec<String>,
+) -> FindOptions {
+    FindOptions {
+        seed_search_string_from_selection: seed_from_selection_setting(seed_setting),
+        auto_find_in_selection: auto_find_in_selection_setting(auto_find_setting),
+        is_loop,
+        global_find_clipboard,
+        cursor_move_on_type,
+        word_separators,
+        word_segmenter_locales,
+        ..FindOptions::default()
+    }
+}
+
+fn bool_text(value: bool) -> String {
+    if value { "true".to_string() } else { "false".to_string() }
+}
+
+/// `saveQueryState`: the options that changed, as workspace storage booleans, in `QUERY_STATE_KEYS` order.
+pub fn query_state_writes(before: QueryOptions, after: QueryOptions) -> Vec<(&'static str, String)> {
+    let mut writes = Vec::new();
+    if before.match_case != after.match_case {
+        writes.push((QUERY_STATE_KEYS[0], bool_text(after.match_case)));
+    }
+    if before.whole_word != after.whole_word {
+        writes.push((QUERY_STATE_KEYS[1], bool_text(after.whole_word)));
+    }
+    if before.is_regex != after.is_regex {
+        writes.push((QUERY_STATE_KEYS[2], bool_text(after.is_regex)));
+    }
+    if before.preserve_case != after.preserve_case {
+        writes.push((QUERY_STATE_KEYS[3], bool_text(after.preserve_case)));
+    }
+    writes
+}
+
+/// `storage.get(key).map_or(fallback, |value| value == "true")`: only the exact text "true" is true.
+pub fn stored_bool(value: Option<&str>, fallback: bool) -> bool {
+    match value {
+        Some(value) => value == "true",
+        None => fallback,
+    }
+}
+
+/// `stored_query_options`: each stored key overrides the fallback only when it is present.
+pub fn stored_query_options(get: impl Fn(&str) -> Option<String>, fallback: QueryOptions) -> QueryOptions {
+    let match_case = get(QUERY_STATE_KEYS[0]);
+    let whole_word = get(QUERY_STATE_KEYS[1]);
+    let is_regex = get(QUERY_STATE_KEYS[2]);
+    let preserve_case = get(QUERY_STATE_KEYS[3]);
+    QueryOptions {
+        match_case: stored_bool(match_case.as_deref(), fallback.match_case),
+        whole_word: stored_bool(whole_word.as_deref(), fallback.whole_word),
+        is_regex: stored_bool(is_regex.as_deref(), fallback.is_regex),
+        preserve_case: stored_bool(preserve_case.as_deref(), fallback.preserve_case),
+    }
+}
+
+/// The workspace's stored history array: only when the setting is "workspace", the JSON is an array of
+/// strings, and every element is a string (`serde_json::from_str::<Vec<String>>`).
+pub fn parse_stored_history(raw: Option<&str>, setting: Option<&str>) -> Vec<String> {
+    if setting != Some("workspace") {
+        return Vec::new();
+    }
+    let Some(raw) = raw else {
+        return Vec::new();
+    };
+    let Ok(value) = crate::json_value::parse_strict(raw) else {
+        return Vec::new();
+    };
+    let Some(items) = value.as_array() else {
+        return Vec::new();
+    };
+    let mut elements = Vec::new();
+    for item in items {
+        match item.as_str() {
+            Some(text) => elements.push(text.to_string()),
+            None => return Vec::new(),
+        }
+    }
+    elements
+}
+
+/// `serde_json::to_string(history.elements())` for the saved histories.
+pub fn history_json(elements: &[String]) -> String {
+    let items: Vec<Value> = elements.iter().map(|element| Value::String(element.clone())).collect();
+    crate::json_value::stringify(&Value::Array(items))
+}
+
+/// `matches_label`: "No results", or "position of total", with "?" for no current match and "+" from
+/// `MATCHES_LIMIT` on, which `_updateMatchesCount` keeps with the total.
+pub fn matches_label(position: usize, count: usize) -> String {
+    if count == 0 {
+        return crate::nls::localize_key(Some("vs/editor/contrib/find/browser/findWidget#label.noResults"), "No results").into_owned();
+    }
+    let position = if position == 0 { "?".to_string() } else { position.to_string() };
+    let total = if count >= MATCHES_LIMIT { format!("{count}+") } else { count.to_string() };
+    crate::nls::localize_args("vs/editor/contrib/find/browser/findWidget#label.matchesLocation", "{0} of {1}", &[&position, &total])
+}
+
+/// The hover text of the count once it reaches `MATCHES_LIMIT` (`title.matchesCountLimit`).
+pub fn matches_limit_title() -> String {
+    crate::nls::localize_args(
+        "vs/editor/contrib/find/browser/findWidget#title.matchesCountLimit",
+        "Only the first {0} results are highlighted, but all find operations work on the entire text.",
+        &[&MATCHES_LIMIT.to_string()],
+    )
+}
+
+/// findWidget.ts `_getAriaLabel`: preserve the query and the matching line, including literal placeholders.
+/// `current_line` is the text of the line the state's `current_match` starts on, when an editor supplies it.
+pub fn find_announcement(state: &FindState, current_line: Option<&str>) -> String {
+    let label = matches_label(state.matches_position, state.matches_count);
+    let query = &state.search_string;
+    if state.matches_count == 0 {
+        return if query.is_empty() {
+            crate::nls::localize_args("vs/editor/contrib/find/browser/findWidget#ariaSearchNoResultEmpty", "{0} found", &[&label])
+        } else {
+            crate::nls::localize_args("vs/editor/contrib/find/browser/findWidget#ariaSearchNoResult", "{0} found for '{1}'", &[&label, query])
+        };
+    }
+    if let (Some(range), Some(line)) = (&state.current_match, current_line) {
+        let location = format!("{}:{}", range.start.line + 1, utf16_column(line, range.start.column) + 1);
+        let announcement = crate::nls::localize_args(
+            "vs/editor/contrib/find/browser/findWidget#ariaSearchNoResultWithLineNum",
+            "{0} found for '{1}', at {2}",
+            &[&label, query, &location],
+        );
+        return format!("{line}, {announcement}");
+    }
+    crate::nls::localize_args("vs/editor/contrib/find/browser/findWidget#ariaSearchNoResultWithLineNumNoCurrentMatch", "{0} found for '{1}'", &[&label, query])
+}
+
+/// What the screen reader last learned about the find: position, count and search string (`run_find`'s
+/// `before`). Only captured when screen-reader optimization is on.
+#[derive(Clone, Debug, PartialEq)]
+pub struct AnnouncementSnapshot {
+    pub matches_position: usize,
+    pub matches_count: usize,
+    pub search_string: String,
+}
+
+impl AnnouncementSnapshot {
+    pub fn capture(state: &FindState) -> Self {
+        AnnouncementSnapshot { matches_position: state.matches_position, matches_count: state.matches_count, search_string: state.search_string.clone() }
+    }
+}
+
+/// `run_find` announces when the widget is revealed and the reveal, position, count or search string changed.
+pub fn should_announce(revealed_before: bool, state: &FindState, before: Option<&AnnouncementSnapshot>) -> bool {
+    let Some(before) = before else {
+        return false;
+    };
+    state.is_revealed
+        && (!revealed_before || before.matches_position != state.matches_position || before.matches_count != state.matches_count || before.search_string != state.search_string)
+}
+
+/// `toFindMatchIndex`: `parseInt` of the value, 1 to the count or minus the count to -1, as a 0-based index.
+pub fn find_match_index(value: &str, matches_count: usize) -> Option<usize> {
+    let value = value.trim_start();
+    let (negative, digits) = match value.strip_prefix('-') {
+        Some(rest) => (true, rest),
+        None => (false, value.strip_prefix('+').unwrap_or(value)),
+    };
+    let end = digits.find(|c: char| !c.is_ascii_digit()).unwrap_or(digits.len());
+    let number: usize = digits[..end].parse().ok()?;
+    match negative {
+        false if (1..=matches_count).contains(&number) => Some(number - 1),
+        true if (1..=matches_count).contains(&number) => Some(matches_count - number),
+        _ => None,
+    }
+}
+
+/// `GoToMatchFindAction.run`'s placeholder for the quick input.
+pub fn go_to_match_placeholder(matches_count: usize) -> String {
+    crate::nls::localize_args(
+        "vs/editor/contrib/find/browser/findController#findMatchAction.inputPlaceHolder",
+        "Type a number to go to a specific match (between 1 and {0})",
+        &[&matches_count.to_string()],
+    )
+}
+
+/// `GoToMatchFindAction`'s invalid-input message for the quick input.
+pub fn go_to_match_validation(matches_count: usize) -> String {
+    crate::nls::localize_args(
+        "vs/editor/contrib/find/browser/findController#findMatchAction.inputValidationMessage",
+        "Please type a number between 1 and {0}",
+        &[&matches_count.to_string()],
+    )
+}
+
+/// The warning `show_go_to_match` gives instead of opening its input when there are no matches.
+pub fn go_to_match_no_results() -> String {
+    crate::nls::localize_key(
+        Some("vs/editor/contrib/find/browser/findController#findMatchAction.noResults"),
+        "No matches. Try searching for something else.",
+    )
+    .into_owned()
+}
+
+/// A textarea's value: its "\r\n" and "\r" read back as "\n".
+pub fn textarea_value(text: &str) -> String {
+    text.replace("\r\n", "\n").replace('\r', "\n")
+}
+
+/// `find_input_height`: the mirror's lines are 19px each with 2px padding above and below, at most 118.
+pub fn find_input_height(value: &str) -> f32 {
+    (4.0 + FIND_INPUT_LINE_HEIGHT * value.split('\n').count() as f32).min(FIND_INPUT_MAX_HEIGHT)
+}
+
+/// `_getHeight`: the find input and, when shown, the replace input, each with its border and 4px margin.
+pub fn find_widget_height(find_value: &str, replace_value: &str, replace_visible: bool) -> f32 {
+    let replace = match replace_visible {
+        true => 4.0 + find_input_height(replace_value) + 2.0,
+        false => 0.0,
+    };
+    4.0 + find_input_height(find_value) + 2.0 + replace + 4.0
+}
+
+/// The horizontal geometry decisions of `find_widget`'s `_tryUpdateWidgetWidth`.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct FindWidgetWidths {
+    pub base: f32,
+    pub reduced: bool,
+    pub narrow: bool,
+    pub collapsed: bool,
+    pub max_width: f32,
+    pub width: f32,
+    pub actions_width: f32,
+    pub input_width: f32,
+}
+
+/// `_tryUpdateWidgetWidth`: the width is the sash's or the initial 419, capped by what the area leaves;
+/// narrower areas drop the count, the navigation buttons and then the match count.
+pub fn find_widget_widths(area_width: f32, minimap_width: f32, resized_width: Option<f32>) -> FindWidgetWidths {
+    let base = FIND_WIDGET_INITIAL_WIDTH + 28.0 + minimap_width;
+    let reduced = base >= area_width;
+    let narrow = base - MAX_MATCHES_COUNT_WIDTH >= area_width;
+    let collapsed = base - MAX_MATCHES_COUNT_WIDTH >= area_width + 50.0;
+    let max_width = match (collapsed, narrow) {
+        (true, _) => 170.0,
+        (false, true) => 257.0,
+        _ => area_width - 28.0 - minimap_width - 15.0,
+    };
+    let width = resized_width.unwrap_or(FIND_WIDGET_INITIAL_WIDTH).min(max_width);
+    let mut actions_width = 0.0;
+    if !reduced {
+        actions_width += 3.0 + MAX_MATCHES_COUNT_WIDTH;
+    }
+    if !collapsed {
+        actions_width += 50.0;
+    }
+    actions_width += 24.0;
+    // Border 2, padding 9 and 4, find part margins 17 and 25.
+    let input_width = width - 57.0 - actions_width;
+    FindWidgetWidths { base, reduced, narrow, collapsed, max_width, width, actions_width, input_width }
+}
+
+/// `left = area_width - 2 * vertical_scrollbar_width - minimap_width - width` of `find_widget`.
+pub fn find_widget_left(area_width: f32, vertical_scrollbar_width: f32, minimap_width: f32, width: f32) -> f32 {
+    area_width - 2.0 * vertical_scrollbar_width - minimap_width - width
+}
+
+/// Where the widget is while it slides: hidden until the slide is over, and the displayed top.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct FindWidgetSlide {
+    pub top: f32,
+    pub hidden_fraction: f32,
+    pub progress: f32,
+    /// `window.request_animation_frame()` while the 200ms slide is running.
+    pub animating: bool,
+}
+
+/// findWidget.css's show/hide slide; reduced motion shows and hides without it. `None` once hidden.
+pub fn find_widget_slide(is_revealed: bool, elapsed_ms: f32, height: f32, motion_reduced: bool) -> Option<FindWidgetSlide> {
+    let elapsed = if motion_reduced { SLIDE_MILLIS as f32 } else { elapsed_ms };
+    if !is_revealed && elapsed >= SLIDE_MILLIS as f32 {
+        return None;
+    }
+    let progress = (elapsed / SLIDE_MILLIS as f32).min(1.0);
+    let hidden_fraction = if is_revealed { 1.0 - progress } else { progress };
+    let top = FIND_WIDGET_TOP - (height + FIND_WIDGET_SLIDE_GAP) * hidden_fraction;
+    Some(FindWidgetSlide { top, hidden_fraction, progress, animating: elapsed < SLIDE_MILLIS as f32 })
+}
+
+/// Everything `find_widget` computes for one frame: size, position, slide and sash bounds.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct FindWidgetLayout {
+    pub width: f32,
+    pub height: f32,
+    pub find_height: f32,
+    pub replace_height: f32,
+    pub top: f32,
+    pub left: f32,
+    /// The widget's left edge from where the text's column 0 is (`self.find.widget_left`).
+    pub widget_left: f32,
+    pub max_width: f32,
+    pub reduced: bool,
+    pub narrow: bool,
+    pub collapsed: bool,
+    pub actions_width: f32,
+    pub input_width: f32,
+    pub animating: bool,
+    pub hidden_fraction: f32,
+    pub progress: f32,
+    pub sash_height: f32,
+    pub sash_highlight_height: f32,
+    pub replace_toggle_height: f32,
+}
+
+/// The layout `find_widget` computes: widths, heights, slide position and the sash/toggle bounds.
+pub fn layout_find_widget(
+    area_width: f32,
+    content_left: f32,
+    minimap_width: f32,
+    vertical_scrollbar_width: f32,
+    find_value: &str,
+    replace_value: &str,
+    replace_visible: bool,
+    resized_width: Option<f32>,
+    is_revealed: bool,
+    elapsed_ms: f32,
+    motion_reduced: bool,
+) -> Option<FindWidgetLayout> {
+    let widths = find_widget_widths(area_width, minimap_width, resized_width);
+    let find_height = find_input_height(find_value);
+    let replace_height = find_input_height(replace_value);
+    let height = find_widget_height(find_value, replace_value, replace_visible);
+    let slide = find_widget_slide(is_revealed, elapsed_ms, height, motion_reduced)?;
+    let left = find_widget_left(area_width, vertical_scrollbar_width, minimap_width, widths.width);
+    Some(FindWidgetLayout {
+        width: widths.width,
+        height,
+        find_height,
+        replace_height,
+        top: slide.top,
+        left,
+        widget_left: left - content_left,
+        max_width: widths.max_width,
+        reduced: widths.reduced,
+        narrow: widths.narrow,
+        collapsed: widths.collapsed,
+        actions_width: widths.actions_width,
+        input_width: widths.input_width,
+        animating: slide.animating,
+        hidden_fraction: slide.hidden_fraction,
+        progress: slide.progress,
+        sash_height: height - 2.0,
+        sash_highlight_height: height - SASH_HIGHLIGHT_INSET,
+        replace_toggle_height: height - 10.0,
+    })
+}
+
+/// `focusFindInput` / `focusReplaceInput` select the input's whole value; the toggle-kept focus does not.
+pub fn focus_keeps_selection(input: &mut InputBox, select_all: bool) -> (usize, usize) {
+    if select_all {
+        input.select_all();
+    }
+    input.selection
+}
+
+/// The find input's `stopPropagationForMultiLineUpwards/Downwards`: in a multi-line input Up and Down not at
+/// the value's start or end are the textarea's caret moves, not the history keybindings.
+pub fn input_keeps_arrow(input: &InputBox, key: &str, modified: bool) -> bool {
+    let range = input.selected_range();
+    !modified
+        && input.value.contains('\n')
+        && match key {
+            "up" => range.start > 0,
+            "down" => range.end < input.len(),
+            _ => false,
+        }
+}
+
+/// `_onFindInputKeyDown` and `_onReplaceInputKeyDown`: Tab moves between the inputs, Cmd+Down to the editor.
+pub fn find_input_key(id: FindInputId, key: &str, modifiers: FindModifiers, replace_visible: bool) -> Option<FocusRequest> {
+    match key {
+        "down" if modifiers.platform && !modifiers.shift && !modifiers.alt => Some(FocusRequest::Editor),
+        "tab" if id == FindInputId::Find && !modifiers.shift && replace_visible => Some(FocusRequest::ReplaceInput),
+        "tab" if id == FindInputId::Replace && modifiers.shift => Some(FocusRequest::FindInput),
+        _ => None,
+    }
+}
+
+/// `option_toggle`'s HistoryInputBox `addSuffix`: a focused input with history names the Up and Down keys.
+pub fn input_placeholder(id: FindInputId, focused: bool, has_history: bool) -> String {
+    let placeholder = id.placeholder();
+    match focused && has_history {
+        true => format!(
+            "{placeholder}{}",
+            crate::nls::localize_args("vs/base/browser/ui/inputbox/inputBox#history.inputbox.hint.suffix.inparens", " ({0} for history)", &["⇅"])
+        ),
+        false => placeholder,
+    }
+}
+
+/// The matches' line ranges, joined when at most `merge_lines_delta` lines apart; `end` is the last line.
+pub fn merged_match_lines(matches: &[Range<Position>], merge_lines_delta: usize) -> Vec<Range<usize>> {
+    let mut merged: Vec<Range<usize>> = Vec::new();
+    for range in matches {
+        match merged.last_mut() {
+            Some(lines) if lines.end + merge_lines_delta >= range.start.line => lines.end = lines.end.max(range.end.line),
+            _ => merged.push(range.start.line..range.end.line),
+        }
+    }
+    merged
+}
+
+/// A find match's overview ruler mark, also drawn in the minimap unless past 1000 matches.
+#[derive(Clone, Debug, PartialEq)]
+pub struct FindMark {
+    pub range: Range<Position>,
+    pub in_minimap: bool,
+    pub current: bool,
+}
+
+/// findDecorations.ts's overview ruler and minimap marks in z-index order: the matches (10), or past 1000
+/// matches their line ranges merged for the ruler only (0), then the current match (13).
+pub fn compute_find_marks(matches: &[Range<Position>], highlighted: Option<usize>, editor_height: f32, line_count: usize) -> Vec<FindMark> {
+    let mut marks = Vec::new();
+    if matches.len() > MINIMAP_MARKS_LIMIT {
+        let approx_pixels_per_line = editor_height / line_count as f32;
+        let merge_lines_delta = ((3.0 / approx_pixels_per_line).ceil() as usize).max(2);
+        for lines in merged_match_lines(matches, merge_lines_delta) {
+            marks.push(FindMark { range: Position::new(lines.start, 0)..Position::new(lines.end, 0), in_minimap: false, current: false });
+        }
+    } else {
+        for (index, range) in matches.iter().enumerate() {
+            if highlighted == Some(index) {
+                continue;
+            }
+            marks.push(FindMark { range: range.clone(), in_minimap: true, current: false });
+        }
+    }
+    if let Some(current) = highlighted {
+        marks.push(FindMark { range: matches[current].clone(), in_minimap: true, current: true });
+    }
+    marks
+}
+
+/// `save_query_state`'s double-click result: back to 419 when resized, else the widest allowed.
+pub fn toggle_sash_width(resized_width: Option<f32>, max_width: f32) -> f32 {
+    let resized = resized_width.is_some_and(|resized| resized != FIND_WIDGET_INITIAL_WIDTH);
+    if resized { FIND_WIDGET_INITIAL_WIDTH } else { max_width }
+}
+
+/// `drag_find_sash`: the width grows as the sash moves left; below 419 or past the max it stays.
+pub fn drag_sash_width(start_width: f32, start_x: f32, x: f32, max_width: f32) -> Option<f32> {
+    let width = start_width + start_x - x;
+    if width >= FIND_WIDGET_INITIAL_WIDTH && width <= max_width { Some(width) } else { None }
+}
+
+/// `FindWidget`'s portable state: the controller, both inputs, focus, model binding, sash, history and slide.
+pub struct FindWidget {
+    pub controller: FindController,
+    pub find_input: InputBox,
+    pub replace_input: InputBox,
+    pub focus: FindFocus,
+    /// The model the controller is bound to; another active model restarts the find there.
+    pub model_id: Option<u64>,
+    /// The document version the matches were last found or updated in.
+    pub version_id: u64,
+    /// `_ignoreModelContentChanged`: the find's own edits and selections are no outside change.
+    pub ignore_own_change: bool,
+    /// The width the sash set (`_resized`).
+    pub resized_width: Option<f32>,
+    /// The widget width and pointer x when a sash drag started.
+    pub sash_drag: Option<(f32, f32)>,
+    /// The pointer over the sash: the timed hover has not fired yet.
+    pub sash_hover_pending: bool,
+    /// The pointer over the sash after `workbench.sash.hoverDelay`.
+    pub sash_hovered: bool,
+    /// When the widget last showed or hid, for its slide.
+    pub toggled_at_ms: Option<u64>,
+    /// The widget's left edge as last drawn, from where the text's column 0 is.
+    pub widget_left: f32,
+    /// The match Go to Match highlights while its input is open.
+    pub go_to_match_highlight: Option<Range<Position>>,
+    /// The inputs' histories (`FindWidgetSearchHistory`, `ReplaceWidgetHistory`), stored per workspace.
+    pub find_history: HistoryNavigator,
+    pub replace_history: HistoryNavigator,
+    /// `_updateHistoryDelayer`: the histories take the inputs' values 500 ms after the last state change.
+    pub history_update_scheduled: bool,
+}
+
+impl Default for FindWidget {
+    fn default() -> Self {
+        FindWidget::with_options(FindOptions::default(), QueryOptions::default())
+    }
+}
+
+impl FindWidget {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn with_options(options: FindOptions, query: QueryOptions) -> Self {
+        FindWidget {
+            controller: FindController::new(options, query),
+            find_input: InputBox::default(),
+            replace_input: InputBox::default(),
+            focus: FindFocus::default(),
+            model_id: None,
+            version_id: 0,
+            ignore_own_change: false,
+            resized_width: None,
+            sash_drag: None,
+            sash_hover_pending: false,
+            sash_hovered: false,
+            toggled_at_ms: None,
+            widget_left: f32::MAX,
+            go_to_match_highlight: None,
+            find_history: HistoryNavigator::new(Vec::new(), HISTORY_LIMIT),
+            replace_history: HistoryNavigator::new(Vec::new(), HISTORY_LIMIT),
+            history_update_scheduled: false,
+        }
+    }
+
+    fn sync_input_focus(&mut self) {
+        self.controller.find_input_focused = self.focus == FindFocus::FindInput;
+    }
+
+    pub fn focused_input(&self) -> Option<FindInputId> {
+        match self.focus {
+            FindFocus::FindInput => Some(FindInputId::Find),
+            FindFocus::ReplaceInput => Some(FindInputId::Replace),
+            _ => None,
+        }
+    }
+
+    /// `focusFindInput` / `focusReplaceInput`: the value is selected.
+    pub fn focus_input_select_all(&mut self, field: FindInputId) {
+        match field {
+            FindInputId::Find => self.find_input.select_all(),
+            FindInputId::Replace => self.replace_input.select_all(),
+        }
+        self.focus = match field {
+            FindInputId::Find => FindFocus::FindInput,
+            FindInputId::Replace => FindFocus::ReplaceInput,
+        };
+        self.controller.find_input_focused = field == FindInputId::Find;
+    }
+
+    /// `focus_input_keeping_selection`: focus without selecting the value (the option toggles' fixFocus).
+    pub fn focus_input_keeping_selection(&mut self, field: FindInputId) {
+        self.focus = match field {
+            FindInputId::Find => FindFocus::FindInput,
+            FindInputId::Replace => FindFocus::ReplaceInput,
+        };
+        self.controller.find_input_focused = field == FindInputId::Find;
+    }
+
+    /// A mouse down on a focusable button focuses it, even when disabled (`focusable_button`).
+    pub fn focus_button(&mut self, button: FindButton) {
+        self.focus = FindFocus::Button(button);
+        self.controller.find_input_focused = false;
+    }
+
+    pub fn apply_focus_request(&mut self, request: FocusRequest) {
+        match request {
+            FocusRequest::Editor => {
+                self.focus = FindFocus::Editor;
+                self.controller.find_input_focused = false;
+            }
+            FocusRequest::FindInput => self.focus_input_select_all(FindInputId::Find),
+            FocusRequest::ReplaceInput => self.focus_input_select_all(FindInputId::Replace),
+        }
+    }
+
+    /// `_isReplaceVisible`: a read-only editor keeps the replace part hidden and the toggle disabled.
+    pub fn replace_visible(&self, read_only: bool) -> bool {
+        self.controller.state.is_replace_revealed && !read_only
+    }
+
+    /// `_onStateChanged` searchString, replaceString: the inputs show the state's strings, with the line
+    /// breaks a textarea's value setter normalizes to "\n".
+    pub fn sync_find_inputs(&mut self) {
+        let search_string = textarea_value(&self.controller.state.search_string);
+        if self.find_input.value != search_string {
+            self.find_input.set_value(search_string);
+        }
+        let replace_string = textarea_value(&self.controller.state.replace_string);
+        if self.replace_input.value != replace_string {
+            self.replace_input.set_value(replace_string);
+        }
+    }
+
+    fn after_input_value_change(&mut self, editor: &mut Editor, field: FindInputId, find_on_type: bool) -> InputEditResult {
+        // `editor.find.findOnType` off: the search string waits for Enter; the value still resizes the widget.
+        if field == FindInputId::Find && !find_on_type {
+            return InputEditResult::LayoutOnly;
+        }
+        let (new, move_cursor) = match field {
+            FindInputId::Find => (NewFindState { search_string: Some(self.find_input.value.clone()), ..NewFindState::default() }, true),
+            FindInputId::Replace => (NewFindState { replace_string: Some(self.replace_input.value.clone()), ..NewFindState::default() }, false),
+        };
+        let changed = self.controller.change(editor, new, move_cursor);
+        InputEditResult::Searched { changed }
+    }
+
+    /// Typing in an input changes the state: the search string moves the cursor to the nearest match.
+    pub fn edit_find_input(&mut self, editor: &mut Editor, field: FindInputId, find_on_type: bool, edit: impl FnOnce(&mut InputBox)) -> InputEditResult {
+        self.sync_input_focus();
+        let before = match field {
+            FindInputId::Find => self.find_input.value.clone(),
+            FindInputId::Replace => self.replace_input.value.clone(),
+        };
+        match field {
+            FindInputId::Find => edit(&mut self.find_input),
+            FindInputId::Replace => edit(&mut self.replace_input),
+        }
+        let after = match field {
+            FindInputId::Find => &self.find_input.value,
+            FindInputId::Replace => &self.replace_input.value,
+        };
+        if *after == before {
+            return InputEditResult::Unchanged;
+        }
+        self.after_input_value_change(editor, field, find_on_type)
+    }
+
+    /// `find_input_key_down`: with `editor.find.findOnType` off Enter searches the find input's value.
+    pub fn find_input_key_down(&mut self, editor: &mut Editor, key: &str, modifiers: FindModifiers, find_on_type: bool) -> Option<FindStateChanged> {
+        if key != "enter" || modifiers.modified() || self.focus != FindFocus::FindInput || find_on_type {
+            return None;
+        }
+        self.sync_input_focus();
+        let new = NewFindState { search_string: Some(self.find_input.value.clone()), ..NewFindState::default() };
+        self.controller.change(editor, new, true)
+    }
+
+    /// `stopPropagationForMultiLineUpwards/Downwards` for whichever input has the focus.
+    pub fn find_input_keeps_arrow(&self, key: &str, modified: bool) -> bool {
+        let input = match self.focus {
+            FindFocus::FindInput => &self.find_input,
+            FindFocus::ReplaceInput => &self.replace_input,
+            _ => return false,
+        };
+        input_keeps_arrow(input, key, modified)
+    }
+
+    /// The find input's key: applies the Tab and Cmd+Down focus moves and reports whether it handled the key.
+    pub fn input_key(&mut self, id: FindInputId, key: &str, modifiers: FindModifiers, read_only: bool) -> Option<FocusRequest> {
+        let request = find_input_key(id, key, modifiers, self.replace_visible(read_only))?;
+        self.apply_focus_request(request);
+        Some(request)
+    }
+
+    /// The replace chevron: shows or hides the replace input without moving the cursor.
+    pub fn toggle_replace(&mut self, editor: &mut Editor) -> Option<FindStateChanged> {
+        self.sync_input_focus();
+        let reveal = !self.controller.state.is_replace_revealed;
+        self.controller.change(editor, NewFindState { is_replace_revealed: Some(reveal), ..NewFindState::default() }, false)
+    }
+
+    /// An option toggle's click: `change(..., new, true)`, then back to its input unless `focus_input` is off.
+    pub fn toggle_option(&mut self, editor: &mut Editor, toggle: OptionToggle, focus_input: bool) -> Option<FindStateChanged> {
+        self.sync_input_focus();
+        let new = {
+            let state = &self.controller.state;
+            toggle.toggled(state)
+        };
+        let changed = self.controller.change(editor, new, true);
+        if focus_input {
+            self.focus_input_keeping_selection(toggle.focus_input());
+        }
+        changed
+    }
+
+    /// `_updateHistory`: the inputs' values join their histories when the state's search/replace is non-empty.
+    pub fn update_history(&mut self) {
+        if !self.controller.state.search_string.is_empty() {
+            let value = self.find_input.value.clone();
+            self.find_history.add_to_history(&value, false);
+        }
+        if !self.controller.state.replace_string.is_empty() {
+            let value = self.replace_input.value.clone();
+            self.replace_history.add_to_history(&value, false);
+        }
+    }
+
+    /// `save_find_histories`: the JSON arrays for the settings whose value is "workspace".
+    pub fn history_storage_entries(&self, find_scope: Option<&str>, replace_scope: Option<&str>) -> Vec<(&'static str, String)> {
+        let mut entries = Vec::new();
+        if find_scope == Some("workspace") {
+            entries.push((FIND_HISTORY_KEY, history_json(self.find_history.elements())));
+        }
+        if replace_scope == Some("workspace") {
+            entries.push((REPLACE_HISTORY_KEY, history_json(self.replace_history.elements())));
+        }
+        entries
+    }
+
+    /// `schedule_find_history`: the 500ms delayer starts.
+    pub fn schedule_history_update(&mut self) {
+        self.history_update_scheduled = true;
+    }
+
+    /// The delayer fired: adds the current values to the histories; returns whether it was pending.
+    pub fn history_update_delay_elapsed(&mut self) -> bool {
+        if !self.history_update_scheduled {
+            return false;
+        }
+        self.history_update_scheduled = false;
+        self.update_history();
+        true
+    }
+
+    /// `show_history_value` for the find or replace input: the history's value then edits the input.
+    pub fn show_history_value(&mut self, editor: &mut Editor, field: FindInputId, previous: bool, find_on_type: bool) -> HistoryStep {
+        self.sync_input_focus();
+        let current = match field {
+            FindInputId::Find => self.find_input.value.clone(),
+            FindInputId::Replace => self.replace_input.value.clone(),
+        };
+        let value = match field {
+            FindInputId::Find => match previous {
+                true => self.find_history.show_previous_value(&current),
+                false => Some(self.find_history.show_next_value(&current)),
+            },
+            FindInputId::Replace => match previous {
+                true => self.replace_history.show_previous_value(&current),
+                false => Some(self.replace_history.show_next_value(&current)),
+            },
+        };
+        let Some(value) = value else {
+            return HistoryStep { value: None, edit: InputEditResult::Unchanged };
+        };
+        match field {
+            FindInputId::Find => self.find_input.set_value(value.clone()),
+            FindInputId::Replace => self.replace_input.set_value(value.clone()),
+        }
+        let edit = match current == value {
+            true => InputEditResult::Unchanged,
+            false => self.after_input_value_change(editor, field, find_on_type),
+        };
+        HistoryStep { value: Some(value), edit }
+    }
+
+    /// `restore_find_state`: the workspace's stored query and histories replace the controller and histories.
+    pub fn restore_find_state(
+        &mut self,
+        get: impl Fn(&str) -> Option<String>,
+        find_setting: Option<&str>,
+        find_raw: Option<&str>,
+        replace_setting: Option<&str>,
+        replace_raw: Option<&str>,
+    ) {
+        let query = stored_query_options(get, self.controller.query_options());
+        let options = self.controller.options.clone();
+        self.controller = FindController::new(options, query);
+        self.model_id = None;
+        self.find_history = HistoryNavigator::new(parse_stored_history(find_raw, find_setting), HISTORY_LIMIT);
+        self.replace_history = HistoryNavigator::new(parse_stored_history(replace_raw, replace_setting), HISTORY_LIMIT);
+    }
+
+    /// The active code editor's widget comes in, and a newly active model rebinds its controller.
+    pub fn find_editor_changed(&mut self, model_id: u64, editor: &mut Editor, query: QueryOptions) -> EditorBinding {
+        let version = editor.version();
+        if self.model_id == Some(model_id) {
+            if self.version_id != version {
+                self.controller.edited_elsewhere(editor);
+                self.version_id = version;
+                return EditorBinding::EditedElsewhere;
+            }
+            return EditorBinding::Unchanged;
+        }
+        self.model_id = Some(model_id);
+        self.controller.editor_changed(editor, query);
+        self.version_id = version;
+        EditorBinding::ChangedModel
+    }
+
+    /// No active editor: the controller unbinds from its model.
+    pub fn find_editor_unbound(&mut self) {
+        self.controller.model = None;
+        self.model_id = None;
+    }
+
+    /// An edit the find did not make: its matches follow the text and the next search starts at the cursor.
+    /// Returns false when the edit is the find's own (`ignore_own_change`).
+    pub fn find_editor_edited(&mut self, editor: &mut Editor, change: Option<&ContentChanged>, match_mode: &str) -> bool {
+        if self.ignore_own_change {
+            return false;
+        }
+        if let Some(change) = change {
+            self.controller.content_changed(editor, change);
+        }
+        self.controller.cursor_moved(editor);
+        crate::find_multicursor::end_session_if_stale(&mut self.controller, editor, match_mode);
+        self.version_id = editor.version();
+        true
+    }
+
+    /// `go_to_match_event`'s ChangeValue: moves to the parsed index and highlights the new current match.
+    pub fn go_to_match_change(&mut self, editor: &mut Editor, value: &str) -> Option<usize> {
+        let matches_count = self.controller.state.matches_count;
+        let index = find_match_index(value, matches_count);
+        if let Some(index) = index {
+            self.controller.go_to_match(editor, index);
+        }
+        self.go_to_match_highlight = index.and_then(|_| self.controller.state.current_match.clone());
+        index
+    }
+
+    /// `go_to_match_event`'s Accept: an invalid value moves nowhere; a valid one returns its index.
+    pub fn go_to_match_accept(&mut self, editor: &mut Editor, value: &str) -> Option<usize> {
+        let index = find_match_index(value, self.controller.state.matches_count)?;
+        self.controller.go_to_match(editor, index);
+        Some(index)
+    }
+
+    /// `go_to_match_event`'s Hide: the highlight goes.
+    pub fn go_to_match_hidden(&mut self) {
+        self.go_to_match_highlight = None;
+    }
+
+    /// `saveQueryState` against the controller's current query options.
+    pub fn query_state_writes(&self, before: QueryOptions) -> Vec<(&'static str, String)> {
+        query_state_writes(before, self.controller.query_options())
+    }
+
+    /// `run_find`'s non-GPUI decisions for one command: action, focus and input sync. The caller records the
+    /// reveal time with `note_toggle` when `revealed_changed`.
+    pub fn run_command(&mut self, editor: &mut Editor, command: FindCommand) -> FindCommandOutcome {
+        self.sync_input_focus();
+        let was_revealed = self.controller.state.is_revealed;
+        let (focus_action, changed) = command.run(&mut self.controller, editor);
+        let revealed_changed = was_revealed != self.controller.state.is_revealed;
+        if revealed_changed && !self.controller.state.is_revealed {
+            self.focus = FindFocus::Editor;
+            self.controller.find_input_focused = false;
+        }
+        self.sync_find_inputs();
+        match focus_action {
+            FocusAction::NoFocusChange => {}
+            FocusAction::FocusFindInput => self.focus_input_select_all(FindInputId::Find),
+            FocusAction::FocusReplaceInput => self.focus_input_select_all(FindInputId::Replace),
+        }
+        // `CommonFindController.selectAllMatches` focuses the editor after the action.
+        let focus_editor_after = command == FindCommand::SelectAllMatches;
+        if focus_editor_after {
+            self.focus = FindFocus::Editor;
+            self.controller.find_input_focused = false;
+        }
+        FindCommandOutcome { focus_action, changed, focus_editor_after, revealed_changed }
+    }
+
+    /// findDecorations.ts's marks of the model bound to `model_id`, with the filter `find_marks` applies.
+    pub fn find_marks(&self, model_id: u64, editor_height: f32, line_count: usize) -> Vec<FindMark> {
+        let Some(model) = self.controller.model.as_ref().filter(|_| self.model_id == Some(model_id)) else {
+            return Vec::new();
+        };
+        compute_find_marks(&model.matches, model.highlighted, editor_height, line_count)
+    }
+
+    /// `run_find`: when the revealed state changed the caller sets `toggled` to now, for the slide.
+    pub fn note_toggle(&mut self, now_ms: u64) {
+        self.toggled_at_ms = Some(now_ms);
+    }
+
+    /// `find_widget`'s layout for this widget at `now_ms`, updating `widget_left` as the draw does.
+    pub fn layout(
+        &mut self,
+        area_width: f32,
+        content_left: f32,
+        minimap_width: f32,
+        vertical_scrollbar_width: f32,
+        read_only: bool,
+        now_ms: u64,
+        motion_reduced: bool,
+    ) -> Option<FindWidgetLayout> {
+        let elapsed_ms = match self.toggled_at_ms {
+            Some(toggled) if !motion_reduced => now_ms.saturating_sub(toggled) as f32,
+            _ => SLIDE_MILLIS as f32,
+        };
+        let replace_visible = self.replace_visible(read_only);
+        let layout = layout_find_widget(
+            area_width,
+            content_left,
+            minimap_width,
+            vertical_scrollbar_width,
+            &self.find_input.value,
+            &self.replace_input.value,
+            replace_visible,
+            self.resized_width,
+            self.controller.state.is_revealed,
+            elapsed_ms,
+            motion_reduced,
+        )?;
+        self.widget_left = layout.widget_left;
+        Some(layout)
+    }
+
+    /// The controls' snapshot for one frame, without touching GPUI: labels, enablement and layout sizes.
+    pub fn view(&self, read_only: bool, has_selection: bool) -> FindWidgetView {
+        let state = &self.controller.state;
+        let searching = !state.search_string.is_empty();
+        let has_matches = state.matches_count > 0;
+        let selection_checked = state.search_scope.is_some();
+        let replace_visible = self.replace_visible(read_only);
+        let find_focused = self.focus == FindFocus::FindInput;
+        let replace_focused = self.focus == FindFocus::ReplaceInput;
+        let matches_error = searching && !has_matches;
+        FindWidgetView {
+            focus: self.focus,
+            replace_visible,
+            replace_toggle_visible: !read_only,
+            searching,
+            has_matches,
+            matches_label: matches_label(state.matches_position, state.matches_count),
+            matches_error,
+            matches_limit_title: if state.matches_count >= MATCHES_LIMIT { Some(matches_limit_title()) } else { None },
+            prev_enabled: searching && has_matches && state.can_navigate_back(),
+            next_enabled: searching && has_matches && state.can_navigate_forward(),
+            replace_enabled: searching,
+            replace_all_enabled: searching,
+            selection_checked,
+            selection_enabled: selection_checked || has_selection,
+            close_enabled: true,
+            find_focused,
+            replace_focused,
+            find_placeholder: input_placeholder(FindInputId::Find, find_focused, !self.find_history.elements().is_empty()),
+            replace_placeholder: input_placeholder(FindInputId::Replace, replace_focused, !self.replace_history.elements().is_empty()),
+            find_controls_width: FindInputId::Find.controls_width(),
+            replace_controls_width: FindInputId::Replace.controls_width(),
+            find_input_height: find_input_height(&self.find_input.value),
+            replace_input_height: find_input_height(&self.replace_input.value),
+            widget_height: find_widget_height(&self.find_input.value, &self.replace_input.value, replace_visible),
+            sash_highlighted: self.sash_drag.is_some() || self.sash_hovered,
+        }
+    }
+
+    /// `find_sash`'s mouse down: a double click toggles the width, else a drag starts from the pointer.
+    pub fn sash_mouse_down(&mut self, click_count: u32, width: f32, x: f32, max_width: f32) -> Option<f32> {
+        if click_count == 2 {
+            let toggled = toggle_sash_width(self.resized_width, max_width);
+            self.resized_width = Some(toggled);
+            Some(toggled)
+        } else {
+            self.sash_drag = Some((width, x));
+            None
+        }
+    }
+
+    /// `drag_find_sash`: only an in-range width is remembered.
+    pub fn drag_find_sash(&mut self, x: f32, max_width: f32) -> Option<f32> {
+        let (start_width, start_x) = self.sash_drag?;
+        let width = drag_sash_width(start_width, start_x, x, max_width)?;
+        self.resized_width = Some(width);
+        Some(width)
+    }
+
+    /// The mouse up: the sash drag ends.
+    pub fn release_sash(&mut self) {
+        self.sash_drag = None;
+    }
+
+    /// `on_hover`: leaving clears the hovered state; entering starts the delayed hover.
+    pub fn sash_hover_changed(&mut self, hovered: bool) {
+        self.sash_hovered = false;
+        self.sash_hover_pending = hovered;
+    }
+
+    /// `workbench.sash.hoverDelay` passed: the pending hover shows.
+    pub fn sash_hover_delay_elapsed(&mut self) -> bool {
+        if !self.sash_hover_pending {
+            return false;
+        }
+        self.sash_hover_pending = false;
+        self.sash_hovered = true;
+        true
+    }
+}
+
+/// How `find_editor_changed` changed the controller's model.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum EditorBinding {
+    Unchanged,
+    EditedElsewhere,
+    ChangedModel,
+}
+
+/// What `edit_find_input` did after the input's value was edited.
+#[derive(Clone, Debug, PartialEq)]
+pub enum InputEditResult {
+    /// The value did not change (`edit_find_input` returned after notify).
+    Unchanged,
+    /// The find value changed with `editor.find.findOnType` off: the widget resizes, the search waits.
+    LayoutOnly,
+    /// The controller's `change` ran; its event when the state changed.
+    Searched { changed: Option<FindStateChanged> },
+}
+
+/// The value `show_history_value` put in the input, and what the resulting edit did.
+#[derive(Clone, Debug, PartialEq)]
+pub struct HistoryStep {
+    pub value: Option<String>,
+    pub edit: InputEditResult,
+}
+
+/// What `run_command` did: the controller's requested focus, an edit and whether the reveal changed.
+pub struct FindCommandOutcome {
+    pub focus_action: FocusAction,
+    pub changed: Option<ContentChanged>,
+    pub focus_editor_after: bool,
+    pub revealed_changed: bool,
+}
+
+/// The controls' renderer-agnostic snapshot: labels, enablement, placeholders, heights and focus.
+#[derive(Clone, Debug, PartialEq)]
+pub struct FindWidgetView {
+    pub focus: FindFocus,
+    pub replace_visible: bool,
+    pub replace_toggle_visible: bool,
+    pub searching: bool,
+    pub has_matches: bool,
+    pub matches_label: String,
+    pub matches_error: bool,
+    pub matches_limit_title: Option<String>,
+    pub prev_enabled: bool,
+    pub next_enabled: bool,
+    pub replace_enabled: bool,
+    pub replace_all_enabled: bool,
+    pub selection_checked: bool,
+    pub selection_enabled: bool,
+    pub close_enabled: bool,
+    pub find_focused: bool,
+    pub replace_focused: bool,
+    pub find_placeholder: String,
+    pub replace_placeholder: String,
+    pub find_controls_width: f32,
+    pub replace_controls_width: f32,
+    pub find_input_height: f32,
+    pub replace_input_height: f32,
+    pub widget_height: f32,
+    pub sash_highlighted: bool,
+}

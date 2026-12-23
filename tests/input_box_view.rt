@@ -1,0 +1,1279 @@
+use super::*;
+
+fn mods(control: bool, shift: bool, alt: bool, platform: bool) -> Modifiers {
+    Modifiers { control, shift, alt, platform }
+}
+
+fn metrics() -> InputMetrics {
+    InputMetrics::workbench()
+}
+
+fn bounds(width: f32, height: f32) -> InputBounds {
+    InputBounds::new(0.0, 0.0, width, height)
+}
+
+fn at(value: &str, selection: (usize, usize)) -> InputView {
+    let mut view = InputView::new(InputId::Find, value);
+    view.input.selection = selection;
+    view
+}
+
+fn utf16_offsets_round_trip_and_round_surrogates() {
+    let text = "a\u{1f600}b";
+    assert_eq!(chars_to_utf16(text, 0), 0);
+    assert_eq!(chars_to_utf16(text, 1), 1);
+    assert_eq!(chars_to_utf16(text, 2), 3);
+    assert_eq!(chars_to_utf16(text, 3), 4);
+    assert_eq!(chars_to_utf16(text, 99), 4);
+    assert_eq!(utf16_to_chars(text, 0), 0);
+    assert_eq!(utf16_to_chars(text, 1), 1);
+    // An offset inside the surrogate pair rounds up to the char after it.
+    assert_eq!(utf16_to_chars(text, 2), 2);
+    assert_eq!(utf16_to_chars(text, 3), 2);
+    assert_eq!(utf16_to_chars(text, 4), 3);
+    assert_eq!(utf16_to_chars(text, 99), 3);
+    for chars in 0..=3 {
+        let units = chars_to_utf16(text, chars);
+        assert_eq!(utf16_to_chars(text, units), chars, "round trip at char {chars}");
+    }
+    assert_eq!(chars_to_utf16("日本語", 2), 2);
+    assert_eq!(utf16_to_chars("日本語", 2), 2);
+}
+
+fn text_for_range_clamps_and_selected_range_reports_reversal() {
+    let view = at("a\u{1f600}b", (3, 1));
+    let (text, adjusted) = view.text_for_range(1..3);
+    assert_eq!(text, "\u{1f600}");
+    assert_eq!(adjusted, 1..3);
+    let (text, adjusted) = view.text_for_range(0..99);
+    assert_eq!(text, "a\u{1f600}b");
+    assert_eq!(adjusted, 0..4);
+    let (text, adjusted) = view.text_for_range(7..9);
+    assert_eq!(text, "");
+    assert_eq!(adjusted, 4..4);
+    // A range that splits a surrogate pair decodes with the replacement character, as String::from_utf16_lossy does.
+    let (text, adjusted) = view.text_for_range(2..3);
+    assert_eq!(text, String::from_utf16_lossy(&[0xDE00u16]));
+    assert_eq!(adjusted, 2..3);
+
+    let reversed = view.selected_range_utf16();
+    assert_eq!(reversed.range, 1..4);
+    assert!(reversed.reversed);
+    let mut forward = at("a\u{1f600}b", (1, 3));
+    let selection = forward.selected_range_utf16();
+    assert_eq!(selection.range, 1..4);
+    assert!(!selection.reversed);
+    forward.input.selection = (2, 2);
+    let collapsed = forward.selected_range_utf16();
+    assert_eq!(collapsed.range, 3..3);
+    assert!(!collapsed.reversed);
+}
+
+fn input_ids_cover_upstream_registry_and_predicates() {
+    let ids = input_ids(2);
+    assert_eq!(ids.len(), 32 + 4 + 4 + 2);
+    assert_eq!(ids[0], InputId::QuickInput);
+    assert_eq!(ids[31], InputId::TrustedPath);
+    assert_eq!(ids[32], InputId::Search(SearchField::Query));
+    assert_eq!(ids[33], InputId::Search(SearchField::Replace));
+    assert_eq!(ids[34], InputId::Search(SearchField::Include));
+    assert_eq!(ids[35], InputId::Search(SearchField::Exclude));
+    assert_eq!(ids[36], InputId::SearchEditor(SearchField::Query));
+    assert_eq!(ids[37], InputId::SearchEditor(SearchField::ContextLines));
+    assert_eq!(ids[38], InputId::SearchEditor(SearchField::Include));
+    assert_eq!(ids[39], InputId::SearchEditor(SearchField::Exclude));
+    assert_eq!(ids[40], InputId::Dialog(0));
+    assert_eq!(ids[41], InputId::Dialog(1));
+    assert_eq!(input_ids(0).len(), 40);
+    assert_ne!(InputId::Search(SearchField::Query), InputId::Search(SearchField::Replace));
+    assert_ne!(InputId::Dialog(0), InputId::Dialog(1));
+    assert_eq!(InputId::Search(SearchField::Query), InputId::Search(SearchField::Query));
+
+    assert!(InputId::Find.keeps_line_breaks());
+    assert!(InputId::Replace.keeps_line_breaks());
+    assert!(InputId::ScmInput.keeps_line_breaks());
+    assert!(!InputId::QuickInput.keeps_line_breaks());
+    assert!(!InputId::Search(SearchField::Query).keeps_line_breaks());
+    assert!(!InputId::TerminalFind.keeps_line_breaks());
+    assert!(InputId::SettingsSearch.is_code_editor());
+    assert!(InputId::ExtensionsSearch.is_code_editor());
+    assert!(InputId::ScmInput.is_code_editor());
+    assert!(InputId::DebugConsole.is_code_editor());
+    assert!(InputId::BreakpointWidget.is_code_editor());
+    assert!(!InputId::Find.is_code_editor());
+    assert!(!InputId::DebugConsoleFilter.is_code_editor());
+    assert!(!InputId::Search(SearchField::Query).is_code_editor());
+}
+
+fn word_wrap_modes_follow_the_scm_input_and_editor_column() {
+    let m = metrics();
+    assert_eq!(word_wrap_for(InputId::ScmInput, None), WordWrap::On);
+    assert_eq!(word_wrap_for(InputId::ScmInput, Some("on")), WordWrap::On);
+    assert_eq!(word_wrap_for(InputId::ScmInput, Some("off")), WordWrap::Off);
+    assert_eq!(word_wrap_for(InputId::ScmInput, Some("wordWrapColumn")), WordWrap::Column);
+    assert_eq!(word_wrap_for(InputId::ScmInput, Some("bounded")), WordWrap::Bounded);
+    assert_eq!(word_wrap_for(InputId::ScmInput, Some("unknown")), WordWrap::On);
+    assert_eq!(word_wrap_for(InputId::Find, Some("bounded")), WordWrap::Off);
+    assert_eq!(word_wrap_for(InputId::Search(SearchField::Query), None), WordWrap::Off);
+
+    assert!(InputWrap::new(WordWrap::Off, 500.0, &m).is_none());
+    let column = InputWrap::new(WordWrap::Column, 10.0, &m).unwrap();
+    assert_eq!(column.width, 480.0);
+    assert_eq!(column.half_width, 6.0);
+    assert_eq!(column.box_width, 10.0);
+    assert_eq!(column.mode, WordWrap::Column);
+    // 500px: floor((500 + 6 - 14 - 2) / 6) = 81 columns.
+    let on = InputWrap::new(WordWrap::On, 500.0, &m).unwrap();
+    assert_eq!(on.width, 486.0);
+    let bounded = InputWrap::new(WordWrap::Bounded, 500.0, &m).unwrap();
+    assert_eq!(bounded.width, 480.0);
+    // A tiny box still wraps at one character column.
+    let narrow = InputWrap::new(WordWrap::On, 10.0, &m).unwrap();
+    assert_eq!(narrow.width, 6.0);
+    let zero = InputWrap::new(WordWrap::On, 0.0, &m).unwrap();
+    assert_eq!(zero.width, 6.0);
+    assert_eq!(InputView::new(InputId::ScmInput, "").word_wrap, WordWrap::On);
+    assert_eq!(InputView::new(InputId::Find, "").word_wrap, WordWrap::Off);
+}
+
+fn wrapped_rows_break_at_spaces_hyphens_and_inside_long_words() {
+    let m = metrics();
+    // box 40 -> floor((40 + 6 - 14 - 2) / 6) = 5 columns -> 30px.
+    let wrap = InputWrap::new(WordWrap::On, 40.0, &m).unwrap();
+    assert_eq!(wrap.width, 30.0);
+    assert_eq!(wrap.rows("hello world", &m), vec!["hello ", "world"]);
+    assert_eq!(wrap.rows("foo-bar", &m), vec!["foo-", "bar"]);
+    assert_eq!(wrap.rows("abcdefgh", &m), vec!["abcde", "fgh"]);
+    assert_eq!(wrap.rows("", &m), vec![""]);
+    assert_eq!(wrap.rows("short", &m), vec!["short"]);
+    // Trailing whitespace hangs on the row it follows.
+    assert_eq!(wrap.rows("hello   world", &m), vec!["hello   ", "world"]);
+    // A row starts at a char boundary and slicing does not split a multi-byte char.
+    assert_eq!(wrap.rows("日本語ab", &m), vec!["日本語ab"]);
+    assert_eq!(wrap.rows("日本語abc", &m), vec!["日本語ab", "c"]);
+    assert_eq!(wrap.rows("a\u{1f600}bcdef", &m), vec!["a\u{1f600}bcd", "ef"]);
+    let column = InputWrap::new(WordWrap::Column, 40.0, &m).unwrap();
+    assert_eq!(column.rows("hello world", &m), vec!["hello world"]);
+}
+
+fn row_count_and_rows_reuse_the_last_paint() {
+    let t = Instant::now();
+    let mut view = InputView::new(InputId::ScmInput, "hello world");
+    assert_eq!(view.word_wrap, WordWrap::On);
+    // Before the first paint the unwrapped logical lines are all the helpers know.
+    assert_eq!(view.rows(WordWrap::On, "hello world"), vec!["hello world"]);
+    assert_eq!(view.row_count(WordWrap::On, "hello world"), 1);
+    assert_eq!(view.wrap_shape_count(), 0);
+    assert_eq!(view.row_count(WordWrap::Off, "a\nb\nc"), 3);
+    assert_eq!(view.rows(WordWrap::Off, "a\nb\nc"), vec!["a", "b", "c"]);
+
+    view.input.selection = (11, 11);
+    view.paint(bounds(40.0, 100.0), t, false, false);
+    assert_eq!(view.wrap_shape_count(), 1);
+    // The cache key and wrap mode match, so the painted rows answer without reshaping.
+    assert_eq!(view.row_count(WordWrap::On, "hello world"), 2);
+    assert_eq!(view.wrap_shape_count(), 1);
+    assert_eq!(view.rows(WordWrap::On, "hello world"), vec!["hello ", "world"]);
+    assert_eq!(view.wrap_shape_count(), 2);
+    // A different value is wrapped by the same InputWrap, one shape per non-empty logical line.
+    assert_eq!(view.row_count(WordWrap::On, "hello world hello world"), 4);
+    assert_eq!(view.wrap_shape_count(), 3);
+    // An empty value is one row without shaping.
+    assert_eq!(view.row_count(WordWrap::On, ""), 1);
+    assert_eq!(view.wrap_shape_count(), 3);
+}
+
+fn metrics_measure_byte_positions_and_closest_boundaries() {
+    let m = metrics();
+    assert_eq!(m.advance(' '), 4.0);
+    assert_eq!(m.advance('x'), 6.0);
+    assert_eq!(m.advance('\u{1f600}'), 6.0);
+    assert_eq!(m.text_width(""), 0.0);
+    assert_eq!(m.text_width("a b"), 16.0);
+    assert_eq!(m.text_width("hello world"), 64.0);
+    assert_eq!(m.byte_x("a b", 0), 0.0);
+    assert_eq!(m.byte_x("a b", 1), 6.0);
+    assert_eq!(m.byte_x("a b", 2), 10.0);
+    assert_eq!(m.byte_x("a b", 3), 16.0);
+    assert_eq!(m.byte_x("a b", 100), 16.0);
+    assert_eq!(m.closest_byte("ab", -3.0), 0);
+    assert_eq!(m.closest_byte("ab", 2.9), 0);
+    assert_eq!(m.closest_byte("ab", 3.0), 1);
+    assert_eq!(m.closest_byte("ab", 6.1), 1);
+    assert_eq!(m.closest_byte("ab", 9.1), 2);
+    assert_eq!(m.closest_byte("", 5.0), 0);
+    assert_eq!(m.closest_byte("a b", 8.0), 2);
+    assert_eq!(m.glyph_height(), 18.0);
+    let implicit = InputBounds::default();
+    assert_eq!((implicit.x, implicit.y, implicit.width, implicit.height), (0.0, 0.0, 0.0, 0.0));
+}
+
+fn paint_lays_out_a_single_line_and_places_the_caret() {
+    let t = Instant::now();
+    let mut view = InputView::new(InputId::Find, "hello world");
+    view.look.focused = true;
+    view.look.placeholder = Some("placeholder".to_string());
+    view.input.selection = (11, 11);
+    view.blink_caret(t);
+    let paint = view.paint(InputBounds::new(10.0, 20.0, 200.0, 18.0), t, false, false);
+    assert!(!paint.multiline);
+    assert_eq!(paint.display, "hello world");
+    assert_eq!(paint.rows.len(), 1);
+    let row = &paint.rows[0];
+    assert_eq!(row.row, 0);
+    assert_eq!(row.text, "hello world");
+    assert_eq!((row.byte_start, row.char_start), (0, 0));
+    assert_eq!(row.x, 10.0);
+    assert_eq!(row.y, 20.0);
+    assert_eq!(row.width, 64.0);
+    assert_eq!(row.height, 18.0);
+    assert_eq!(row.selection, None);
+    assert_eq!(row.marked, None);
+    assert!(row.placeholders.is_empty());
+    assert_eq!(paint.caret_x, 64.0);
+    let caret = paint.caret.unwrap();
+    assert_eq!((caret.x, caret.y, caret.width, caret.height), (74.0, 20.0, 1.0, 18.0));
+    assert!(paint.caret_on);
+    assert_eq!(paint.caret_row, 0);
+    assert_eq!(paint.caret_byte, 11);
+    assert!(paint.placeholder.is_none());
+    assert_eq!((paint.left, paint.top), (10.0, 20.0));
+    assert_eq!((paint.scroll, paint.scroll_y, paint.max_scroll_y), (0.0, 0.0, 0.0));
+    assert_eq!(paint.content_width, 64.0);
+    assert_eq!(paint.selection, (11, 11));
+    // An input without wrapping goes from "no wrap" to "no wrap": nothing was rewrapped.
+    assert!(!paint.rewrapped);
+    assert_eq!((view.text.left, view.text.top, view.text.line_height), (10.0, 20.0, 18.0));
+    let again = view.paint(InputBounds::new(10.0, 20.0, 200.0, 18.0), t, false, false);
+    assert!(!again.rewrapped);
+    assert_eq!(view.shape_count(), 1);
+}
+
+fn paint_scrolls_horizontally_to_reveal_the_caret() {
+    let t = Instant::now();
+    let mut view = InputView::new(InputId::Find, "hello world");
+    view.input.selection = (11, 11);
+    view.look.focused = true;
+    view.blink_caret(t);
+    let area = InputBounds::new(10.0, 20.0, 30.0, 18.0);
+    let paint = view.paint(area, t, false, false);
+    assert_eq!(paint.scroll, 35.0);
+    assert_eq!(paint.left, -25.0);
+    assert_eq!(paint.rows[0].x, -25.0);
+    assert_eq!(paint.caret.unwrap().x, 39.0);
+    assert_eq!(view.x_of_char("hello world", 11), 64.0 - 35.0);
+    assert_eq!(view.text.scroll, 35.0);
+    // Moving the caret back to the start drops the scroll instead of leaving the value offscreen.
+    view.input.selection = (0, 0);
+    let paint = view.paint(area, t, false, false);
+    assert_eq!(paint.scroll, 0.0);
+    assert_eq!(paint.left, 10.0);
+    assert_eq!(view.x_of_char("hello world", 0), 0.0);
+    assert_eq!(view.x_of_char("hello world", 3), 18.0);
+    // content shorter than the box never scrolls
+    view.input.selection = (11, 11);
+    let wide = view.paint(InputBounds::new(10.0, 20.0, 200.0, 18.0), t, false, false);
+    assert_eq!((wide.scroll, wide.left), (0.0, 10.0));
+}
+
+fn paint_wraps_the_scm_input_without_horizontal_scroll() {
+    let t = Instant::now();
+    let mut view = InputView::new(InputId::ScmInput, "hello world");
+    view.input.selection = (11, 11);
+    view.look.focused = true;
+    view.blink_caret(t);
+    let area = bounds(40.0, 100.0);
+    let paint = view.paint(area, t, false, false);
+    assert_eq!(paint.display, "hello world");
+    assert_eq!(paint.rows.len(), 2);
+    assert_eq!(paint.rows[0].text, "hello ");
+    assert_eq!(paint.rows[1].text, "world");
+    assert_eq!((paint.rows[0].byte_start, paint.rows[0].char_start), (0, 0));
+    assert_eq!((paint.rows[1].byte_start, paint.rows[1].char_start), (6, 6));
+    assert_eq!((paint.rows[0].x, paint.rows[0].y), (0.0, 2.0));
+    assert_eq!((paint.rows[1].x, paint.rows[1].y), (0.0, 21.0));
+    assert_eq!(paint.rows[0].width, 34.0);
+    assert_eq!(paint.rows[1].width, 30.0);
+    assert_eq!(paint.rows[0].height, 19.0);
+    assert_eq!(paint.content_width, 34.0);
+    assert!(paint.multiline);
+    assert_eq!(paint.line_height, 19.0);
+    assert_eq!(paint.caret_row, 1);
+    assert_eq!(paint.caret_x, 30.0);
+    let caret = paint.caret.unwrap();
+    assert_eq!((caret.x, caret.y, caret.height), (30.0, 21.0, 19.0));
+    assert_eq!((paint.top, paint.scroll_y, paint.max_scroll_y), (2.0, 0.0, 0.0));
+    // The wrap forbids horizontal scrolling even though 34px of content is 4px wider than the 30px wrap.
+    assert_eq!((paint.scroll, paint.left), (0.0, 0.0));
+    assert_eq!((view.text.left, view.text.top), (0.0, 2.0));
+    let again = view.paint(area, t, false, false);
+    assert!(!again.rewrapped);
+    // Turning the wrap off restores one row and horizontal scrolling to the caret.
+    view.word_wrap = WordWrap::Off;
+    let plain = view.paint(area, t, false, false);
+    assert!(plain.rewrapped);
+    assert_eq!(plain.rows.len(), 1);
+    assert_eq!(plain.rows[0].text, "hello world");
+    assert_eq!(plain.scroll, 25.0);
+    assert_eq!(plain.left, -25.0);
+    assert_eq!(plain.rows[0].x, -25.0);
+    // The SCM input is top aligned even with one row, so it stays multiline at its own line height.
+    assert!(plain.multiline);
+    assert_eq!(plain.line_height, 19.0);
+    assert_eq!(plain.top, 2.0);
+}
+
+fn wrapped_row_affinity_and_row_edge_home_end() {
+    let t = Instant::now();
+    let mut view = InputView::new(InputId::ScmInput, "hello world");
+    // No wrap has been laid out yet.
+    assert_eq!(view.wrapped_row_edge(6, false), None);
+    view.input.selection = (6, 6);
+    let area = bounds(40.0, 100.0);
+    view.paint(area, t, false, false);
+    assert_eq!(view.text.wraps_at(0), Some(6));
+    assert_eq!(view.text.wraps_at(1), None);
+    assert_eq!(view.text.row_of(6, None), Some(1));
+    assert_eq!(view.text.row_of(6, Some(6)), Some(0));
+    let paint = view.paint(area, t, false, false);
+    assert_eq!(paint.caret_row, 1);
+    // With the row-end affinity the same char offset draws at the end of the previous row.
+    view.row_end = Some(6);
+    let paint = view.paint(area, t, false, false);
+    assert_eq!(paint.caret_row, 0);
+    assert_eq!(paint.caret_x, 34.0);
+    assert_eq!(view.wrapped_row_edge(6, false), Some((0, None)));
+    assert_eq!(view.wrapped_row_edge(6, true), Some((11, None)));
+    // Row edges from the middle of a row go to that row's edges, with the wrap's affinity.
+    assert_eq!(view.text.row_edge(2, None, false), Some((0, None)));
+    assert_eq!(view.text.row_edge(2, None, true), Some((6, Some(6))));
+    assert_eq!(view.text.row_edge(7, None, false), Some((6, None)));
+    assert_eq!(view.text.row_edge(7, None, true), Some((11, None)));
+    assert_eq!(view.text.row_edge(0, None, false), Some((0, None)));
+    assert_eq!(view.text.row_edge(11, None, true), Some((11, None)));
+    // Home and End use the wrapped row edges and move the affinity with the caret.
+    view.input.selection = (6, 6);
+    view.row_end = Some(6);
+    assert_eq!(view.key_down("home", Modifiers::none(), t), KeyOutcome::Handled);
+    assert_eq!(view.input.selection, (0, 0));
+    assert_eq!(view.row_end, None);
+    view.input.selection = (6, 6);
+    view.row_end = Some(6);
+    assert_eq!(view.key_down("end", Modifiers::none(), t), KeyOutcome::Handled);
+    assert_eq!(view.input.selection, (11, 11));
+    assert_eq!(view.row_end, None);
+    // A platform (Cmd) arrow takes the same row edge when the input wraps.
+    view.input.selection = (2, 2);
+    view.row_end = None;
+    assert_eq!(view.key_down("right", Modifiers::platform(), t), KeyOutcome::Handled);
+    assert_eq!(view.input.selection, (6, 6));
+    assert_eq!(view.row_end, Some(6));
+    assert_eq!(view.key_down("right", Modifiers::platform(), t), KeyOutcome::Handled);
+    assert_eq!(view.input.selection, (11, 11));
+    assert_eq!(view.row_end, None);
+    assert_eq!(view.key_down("left", Modifiers::platform(), t), KeyOutcome::Handled);
+    assert_eq!(view.input.selection, (6, 6));
+    assert_eq!(view.row_end, None);
+}
+
+fn key_down_maps_plain_alt_platform_and_shift_motions() {
+    let t = Instant::now();
+    let mut view = InputView::new(InputId::Find, "hello world");
+    view.input.selection = (5, 5);
+    assert_eq!(view.key_down("left", Modifiers::none(), t), KeyOutcome::Handled);
+    assert_eq!(view.input.selection, (4, 4));
+    assert_eq!(view.key_down("right", Modifiers::none(), t), KeyOutcome::Handled);
+    assert_eq!(view.input.selection, (5, 5));
+    view.input.selection = (0, 0);
+    assert_eq!(view.key_down("right", Modifiers::alt(), t), KeyOutcome::Handled);
+    assert_eq!(view.input.selection, (5, 5));
+    assert_eq!(view.key_down("right", Modifiers::alt(), t), KeyOutcome::Handled);
+    assert_eq!(view.input.selection, (11, 11));
+    // Option+Left from the end goes to the start of "world" (6), not across the space.
+    assert_eq!(view.key_down("left", Modifiers::alt(), t), KeyOutcome::Handled);
+    assert_eq!(view.input.selection, (6, 6));
+    assert_eq!(view.key_down("left", Modifiers::alt(), t), KeyOutcome::Handled);
+    assert_eq!(view.input.selection, (0, 0));
+    view.input.selection = (0, 0);
+    assert_eq!(view.key_down("right", Modifiers::shift(), t), KeyOutcome::Handled);
+    assert_eq!(view.input.selection, (0, 1));
+    view.input.selection = (0, 0);
+    assert_eq!(view.key_down("right", Modifiers::platform(), t), KeyOutcome::Handled);
+    assert_eq!(view.input.selection, (11, 11));
+    view.input.selection = (0, 0);
+    assert_eq!(view.key_down("right", mods(false, true, false, true), t), KeyOutcome::Handled);
+    assert_eq!(view.input.selection, (0, 11));
+    view.input.selection = (11, 11);
+    assert_eq!(view.key_down("left", Modifiers::platform(), t), KeyOutcome::Handled);
+    assert_eq!(view.input.selection, (0, 0));
+    view.input.selection = (11, 11);
+    assert_eq!(view.key_down("up", Modifiers::platform(), t), KeyOutcome::Handled);
+    assert_eq!(view.input.selection, (0, 0));
+    view.input.selection = (0, 0);
+    assert_eq!(view.key_down("down", Modifiers::platform(), t), KeyOutcome::Handled);
+    assert_eq!(view.input.selection, (11, 11));
+    assert_eq!(view.key_down("home", Modifiers::none(), t), KeyOutcome::Handled);
+    assert_eq!(view.input.selection, (0, 0));
+    assert_eq!(view.key_down("end", Modifiers::none(), t), KeyOutcome::Handled);
+    assert_eq!(view.input.selection, (11, 11));
+    view.input.selection = (2, 2);
+    assert_eq!(view.key_down("home", Modifiers::shift(), t), KeyOutcome::Handled);
+    assert_eq!(view.input.selection, (2, 0));
+    assert_eq!(view.input.selected_text(), "he");
+    // An unmodified Up/Down in a single-line, single-row input is not ours.
+    view.input.selection = (3, 3);
+    assert_eq!(view.key_down("up", Modifiers::none(), t), KeyOutcome::Unhandled);
+    assert_eq!(view.key_down("down", Modifiers::none(), t), KeyOutcome::Unhandled);
+    assert_eq!(view.input.selection, (3, 3));
+    assert_eq!(view.key_down("escape", Modifiers::none(), t), KeyOutcome::Unhandled);
+    assert_eq!(view.input.value, "hello world");
+}
+
+fn key_down_handles_line_breaks_for_find_replace_and_scm_input() {
+    let t = Instant::now();
+    let mut find = InputView::new(InputId::Find, "abc");
+    find.input.selection = (3, 3);
+    assert_eq!(find.key_down("enter", Modifiers::none(), t), KeyOutcome::Unhandled);
+    assert_eq!(find.input.value, "abc");
+    assert_eq!(find.key_down("enter", Modifiers::control(), t), KeyOutcome::Handled);
+    assert_eq!(find.input.value, "abc\n");
+    assert_eq!(find.input.selection, (4, 4));
+    // Ctrl+Shift+Enter is not the find widget's Ctrl+Enter and no generic key handles it.
+    assert_eq!(find.key_down("enter", mods(true, true, false, false), t), KeyOutcome::Unhandled);
+    assert_eq!(find.input.value, "abc\n");
+
+    let mut replace = InputView::new(InputId::Replace, "x");
+    replace.input.selection = (1, 1);
+    assert_eq!(replace.key_down("enter", Modifiers::control(), t), KeyOutcome::Handled);
+    assert_eq!(replace.input.value, "x\n");
+    assert_eq!(replace.input.selection, (2, 2));
+
+    let mut scm = InputView::new(InputId::ScmInput, "abc");
+    scm.input.selection = (3, 3);
+    assert_eq!(scm.key_down("enter", Modifiers::none(), t), KeyOutcome::Handled);
+    assert_eq!(scm.input.value, "abc\n");
+    assert_eq!(scm.input.selection, (4, 4));
+    // Shift+Enter types a line break too; Alt/Ctrl/Cmd+Enter are not the editor's generic Enter.
+    assert_eq!(scm.key_down("enter", Modifiers::shift(), t), KeyOutcome::Handled);
+    assert_eq!(scm.input.value, "abc\n\n");
+    assert_eq!(scm.key_down("enter", Modifiers::alt(), t), KeyOutcome::Unhandled);
+    assert_eq!(scm.key_down("enter", Modifiers::control(), t), KeyOutcome::Unhandled);
+    assert_eq!(scm.key_down("enter", Modifiers::platform(), t), KeyOutcome::Unhandled);
+    assert_eq!(scm.input.value, "abc\n\n");
+    scm.marked = Some(0..0);
+    assert_eq!(scm.key_down("enter", Modifiers::none(), t), KeyOutcome::Unhandled);
+    assert_eq!(scm.input.value, "abc\n\n");
+
+    // Ctrl+Enter on Find is handled before the IME check: the marked range stays, the line break is inserted.
+    let mut marked = InputView::new(InputId::Find, "ab");
+    marked.input.selection = (2, 2);
+    marked.marked = Some(0..1);
+    assert_eq!(marked.key_down("enter", Modifiers::control(), t), KeyOutcome::Handled);
+    assert_eq!(marked.input.value, "ab\n");
+    assert_eq!(marked.marked, Some(0..1));
+
+    let mut quick = InputView::new(InputId::QuickInput, "q");
+    quick.input.selection = (1, 1);
+    assert_eq!(quick.key_down("enter", Modifiers::control(), t), KeyOutcome::Unhandled);
+    assert_eq!(quick.input.value, "q");
+    let mut query = InputView::new(InputId::Search(SearchField::Query), "s");
+    query.input.selection = (1, 1);
+    assert_eq!(query.key_down("enter", Modifiers::control(), t), KeyOutcome::Unhandled);
+}
+
+fn key_down_ctrl_edits_off_macos_and_ignores_control_on_macos() {
+    let t = Instant::now();
+    assert_eq!(ctrl_edit("left", Modifiers::control(), false), Some(CtrlEdit::Move(Motion::WordLeft, false)));
+    assert_eq!(ctrl_edit("right", Modifiers::control(), false), Some(CtrlEdit::Move(Motion::WordRight, false)));
+    assert_eq!(ctrl_edit("home", Modifiers::control(), false), Some(CtrlEdit::Move(Motion::ValueStart, false)));
+    assert_eq!(ctrl_edit("end", Modifiers::control(), false), Some(CtrlEdit::Move(Motion::ValueEnd, false)));
+    assert_eq!(ctrl_edit("backspace", Modifiers::control(), false), Some(CtrlEdit::Delete(Motion::WordLeft)));
+    assert_eq!(ctrl_edit("delete", Modifiers::control(), false), Some(CtrlEdit::Delete(Motion::WordRight)));
+    assert_eq!(ctrl_edit("left", mods(true, true, false, false), false), Some(CtrlEdit::Move(Motion::WordLeft, true)));
+    assert_eq!(ctrl_edit("backspace", mods(true, true, false, false), false), None);
+    assert_eq!(ctrl_edit("delete", mods(true, true, false, false), false), None);
+    assert_eq!(ctrl_edit("left", Modifiers::control(), true), None);
+    assert_eq!(ctrl_edit("left", mods(true, false, true, false), false), None);
+    assert_eq!(ctrl_edit("left", mods(true, false, false, true), false), None);
+    assert_eq!(ctrl_edit("enter", Modifiers::control(), false), None);
+    assert_eq!(ctrl_edit("a", Modifiers::control(), false), None);
+
+    let mut view = InputView::new(InputId::Find, "foo bar_baz qux");
+    view.input.selection = (0, 0);
+    assert_eq!(view.key_down("right", Modifiers::control(), t), KeyOutcome::Handled);
+    assert_eq!(view.input.selection, (3, 3));
+    assert_eq!(view.key_down("right", Modifiers::control(), t), KeyOutcome::Handled);
+    assert_eq!(view.input.selection, (11, 11));
+    assert_eq!(view.key_down("left", Modifiers::control(), t), KeyOutcome::Handled);
+    assert_eq!(view.input.selection, (4, 4));
+    view.input.selection = (0, 0);
+    assert_eq!(view.key_down("home", Modifiers::control(), t), KeyOutcome::Handled);
+    assert_eq!(view.input.selection, (0, 0));
+    assert_eq!(view.key_down("end", Modifiers::control(), t), KeyOutcome::Handled);
+    assert_eq!(view.input.selection, (15, 15));
+    view.input.selection = (0, 0);
+    assert_eq!(view.key_down("right", mods(true, true, false, false), t), KeyOutcome::Handled);
+    assert_eq!(view.input.selection, (0, 3));
+    // Ctrl with Alt is not the non-macOS Ctrl edit: the control branch returns without falling through.
+    view.input.selection = (0, 0);
+    assert_eq!(view.key_down("right", mods(true, false, true, false), t), KeyOutcome::Unhandled);
+    assert_eq!(view.input.selection, (0, 0));
+
+    let mut del = InputView::new(InputId::Find, "foo bar_baz qux");
+    del.input.selection = (0, 0);
+    assert_eq!(del.key_down("delete", Modifiers::control(), t), KeyOutcome::Handled);
+    assert_eq!(del.input.value, " bar_baz qux");
+    assert_eq!(del.input.selection, (0, 0));
+    assert_eq!(del.key_down("backspace", mods(true, true, false, false), t), KeyOutcome::Unhandled);
+    assert_eq!(del.input.value, " bar_baz qux");
+    del.input.selection = (del.input.len(), del.input.len());
+    assert_eq!(del.key_down("backspace", Modifiers::control(), t), KeyOutcome::Handled);
+    assert_eq!(del.input.value, " bar_baz ");
+    assert_eq!(del.input.selection, (9, 9));
+
+    let mut mac = InputView::new(InputId::Find, "foo bar");
+    mac.macos = true;
+    mac.input.selection = (7, 7);
+    assert_eq!(mac.key_down("left", Modifiers::control(), t), KeyOutcome::Unhandled);
+    assert_eq!(mac.input.selection, (7, 7));
+    // Option+arrow still works on macOS through the generic map.
+    assert_eq!(mac.key_down("left", Modifiers::alt(), t), KeyOutcome::Handled);
+    assert_eq!(mac.input.selection, (4, 4));
+}
+
+fn key_down_stops_when_the_ime_owns_the_keys() {
+    let t = Instant::now();
+    let mut view = InputView::new(InputId::Find, "hello");
+    view.input.selection = (5, 5);
+    view.marked = Some(0..2);
+    for key in ["left", "right", "home", "end", "backspace", "delete", "tab"] {
+        assert_eq!(view.key_down(key, Modifiers::none(), t), KeyOutcome::Unhandled, "{key}");
+    }
+    assert_eq!(view.key_down("right", Modifiers::control(), t), KeyOutcome::Unhandled);
+    assert_eq!(view.key_down("up", Modifiers::platform(), t), KeyOutcome::Unhandled);
+    assert_eq!(view.input.value, "hello");
+    assert_eq!(view.input.selection, (5, 5));
+    assert_eq!(view.marked, Some(0..2));
+    // The line-break rules of Find/Replace run before this check (see the enter test).
+    assert_eq!(view.key_down("enter", Modifiers::control(), t), KeyOutcome::Handled);
+}
+
+fn key_down_deletes_and_tab_consumes_without_editing() {
+    let t = Instant::now();
+    let mut view = InputView::new(InputId::Find, "abc");
+    view.input.selection = (3, 3);
+    view.row_end = Some(3);
+    assert_eq!(view.key_down("backspace", Modifiers::none(), t), KeyOutcome::Handled);
+    assert_eq!(view.input.value, "ab");
+    assert_eq!(view.input.selection, (2, 2));
+    assert_eq!(view.row_end, None);
+    view.input.selection = (0, 0);
+    assert_eq!(view.key_down("delete", Modifiers::none(), t), KeyOutcome::Handled);
+    assert_eq!(view.input.value, "b");
+    assert_eq!(view.input.selection, (0, 0));
+
+    // Shift does not change Backspace/Delete: they still remove one char (not the selection's word).
+    let mut shifted = InputView::new(InputId::Find, "abc");
+    shifted.input.selection = (2, 2);
+    assert_eq!(shifted.key_down("backspace", Modifiers::shift(), t), KeyOutcome::Handled);
+    assert_eq!(shifted.input.value, "ac");
+    assert_eq!(shifted.input.selection, (1, 1));
+
+    let mut word = InputView::new(InputId::Find, "foo bar");
+    word.input.selection = (7, 7);
+    assert_eq!(word.key_down("backspace", Modifiers::alt(), t), KeyOutcome::Handled);
+    assert_eq!(word.input.value, "foo ");
+    assert_eq!(word.input.selection, (4, 4));
+
+    let mut tab = InputView::new(InputId::Find, "abc");
+    tab.input.selection = (1, 1);
+    tab.row_end = Some(1);
+    assert_eq!(tab.key_down("tab", Modifiers::none(), t), KeyOutcome::Handled);
+    assert_eq!(tab.input.selection, (1, 1));
+    assert_eq!(tab.input.value, "abc");
+    assert_eq!(tab.row_end, None);
+    assert_eq!(tab.key_down("tab", Modifiers::shift(), t), KeyOutcome::Handled);
+    // Ctrl+Tab is not consumed by the input: the control branch found no Ctrl edit.
+    assert_eq!(tab.key_down("tab", Modifiers::control(), t), KeyOutcome::Unhandled);
+    assert_eq!(tab.input.value, "abc");
+}
+
+fn undo_and_redo_group_typing_and_wrapped_moves() {
+    let t = Instant::now();
+    let mut view = InputView::new(InputId::QuickInput, "");
+    view.replace(None, "a", false, t);
+    view.replace(None, "b", false, t);
+    view.replace(None, "c", false, t);
+    assert_eq!(view.input.value, "abc");
+    let mut clip = String::new();
+    view.text_command("undo", &mut clip, t);
+    assert_eq!(view.input.value, "");
+    assert_eq!(view.input.selection, (0, 0));
+    view.text_command("redo", &mut clip, t);
+    assert_eq!(view.input.value, "abc");
+    assert_eq!(view.input.selection, (3, 3));
+    // A caret move ends the typing run: InputBox::move_caret sets its typing flag false.
+    assert_eq!(view.key_down("left", Modifiers::none(), t), KeyOutcome::Handled);
+    assert_eq!(view.input.selection, (2, 2));
+    view.replace(None, "X", false, t);
+    assert_eq!(view.input.value, "abXc");
+    view.text_command("undo", &mut clip, t);
+    assert_eq!(view.input.value, "abc");
+    // Undo restores the selection from before the insertion, which was the caret at 2.
+    assert_eq!(view.input.selection, (2, 2));
+
+    // A wrapped-row Home assigns the selection directly (upstream move_input_caret), so it does not end the run:
+    // typing after it is undone together with the typing before it.
+    let mut scm = InputView::new(InputId::ScmInput, "hello world");
+    scm.input.selection = (11, 11);
+    scm.paint(bounds(40.0, 100.0), t, false, false);
+    scm.replace(None, "x", false, t);
+    assert_eq!(scm.input.value, "hello worldx");
+    scm.paint(bounds(40.0, 100.0), t, false, false);
+    // "hello worldx" wraps into three rows ("hello ", "world", "x"); Home goes to the last row's start.
+    assert_eq!(scm.text.rows.len(), 3);
+    assert_eq!(scm.key_down("home", Modifiers::none(), t), KeyOutcome::Handled);
+    assert_eq!(scm.input.selection, (11, 11));
+    scm.replace(None, "Y", false, t);
+    assert_eq!(scm.input.value, "hello worldYx");
+    scm.text_command("undo", &mut clip, t);
+    assert_eq!(scm.input.value, "hello world");
+    assert_eq!(scm.input.selection, (11, 11));
+    scm.text_command("redo", &mut clip, t);
+    assert_eq!(scm.input.value, "hello worldYx");
+    assert_eq!(scm.input.selection, (12, 12));
+}
+
+fn text_commands_copy_cut_and_paste_by_input_kind() {
+    let t = Instant::now();
+    let mut view = InputView::new(InputId::QuickInput, "hello world");
+    view.input.selection = (0, 5);
+    let mut clip = "old".to_string();
+    view.text_command("editor.action.clipboardCopyAction", &mut clip, t);
+    assert_eq!(clip, "hello");
+    assert_eq!(view.input.selection, (0, 5));
+    view.text_command("editor.action.clipboardCutAction", &mut clip, t);
+    assert_eq!(clip, "hello");
+    assert_eq!(view.input.value, " world");
+    assert_eq!(view.input.selection, (0, 0));
+    clip = "a\r\nb\rc".to_string();
+    view.text_command("editor.action.clipboardPasteAction", &mut clip, t);
+    assert_eq!(view.input.value, "abc world");
+    assert_eq!(view.input.selection, (3, 3));
+    view.text_command("editor.action.selectAll", &mut clip, t);
+    assert_eq!(view.input.selection, (0, 9));
+    assert_eq!(view.input.selected_text(), "abc world");
+    // an unknown command still goes through apply_input_edit's view side
+    view.row_end = Some(4);
+    view.text_command("editor.action.formatDocument", &mut clip, t);
+    assert_eq!(view.input.value, "abc world");
+    assert_eq!(view.input.selection, (0, 9));
+    assert_eq!(view.row_end, None);
+
+    // The find widget's textareas and the SCM input keep pasted line breaks, normalized to \n.
+    let mut replace = InputView::new(InputId::Replace, "x");
+    replace.input.selection = (0, 1);
+    clip = "one\r\ntwo\rthree".to_string();
+    replace.text_command("editor.action.clipboardPasteAction", &mut clip, t);
+    assert_eq!(replace.input.value, "one\ntwo\nthree");
+    assert_eq!(replace.input.selection, (13, 13));
+    let mut scm = InputView::new(InputId::ScmInput, "");
+    clip = "a\r\nb".to_string();
+    scm.text_command("editor.action.clipboardPasteAction", &mut clip, t);
+    assert_eq!(scm.input.value, "a\nb");
+    let mut query = InputView::new(InputId::Search(SearchField::Query), "");
+    clip = "a\r\nb".to_string();
+    query.text_command("editor.action.clipboardPasteAction", &mut clip, t);
+    assert_eq!(query.input.value, "ab");
+
+    let mut undo = InputView::new(InputId::Find, "");
+    undo.replace(None, "abc", false, t);
+    let mut other = String::new();
+    undo.text_command("undo", &mut other, t);
+    assert_eq!(undo.input.value, "");
+    undo.text_command("redo", &mut other, t);
+    assert_eq!(undo.input.value, "abc");
+}
+
+fn text_commands_block_copy_and_cut_for_passwords() {
+    let t = Instant::now();
+    let mut view = InputView::new(InputId::QuickInput, "secret");
+    view.look.password = true;
+    view.input.selection = (0, 3);
+    let mut clip = "keep".to_string();
+    view.row_end = Some(2);
+    view.text_command("editor.action.clipboardCopyAction", &mut clip, t);
+    assert_eq!(clip, "keep");
+    assert_eq!(view.input.selection, (0, 3));
+    // The early return leaves the caret/blink state alone too.
+    assert_eq!(view.row_end, Some(2));
+    view.text_command("editor.action.clipboardCutAction", &mut clip, t);
+    assert_eq!(clip, "keep");
+    assert_eq!(view.input.value, "secret");
+    assert_eq!(view.input.selection, (0, 3));
+    assert_eq!(view.row_end, Some(2));
+    // Once the password flag is off the same selection is copied and cut.
+    view.look.password = false;
+    view.text_command("editor.action.clipboardCopyAction", &mut clip, t);
+    assert_eq!(clip, "sec");
+    assert_eq!(view.row_end, None);
+    view.text_command("editor.action.clipboardCutAction", &mut clip, t);
+    assert_eq!(clip, "sec");
+    assert_eq!(view.input.value, "ret");
+    assert_eq!(view.input.selection, (0, 0));
+    // Copy with an empty selection is also a no-op that leaves the clipboard alone.
+    let mut empty = InputView::new(InputId::Find, "abc");
+    empty.input.selection = (2, 2);
+    let mut untouched = "keep".to_string();
+    empty.text_command("editor.action.clipboardCopyAction", &mut untouched, t);
+    assert_eq!(untouched, "keep");
+    empty.text_command("editor.action.clipboardCutAction", &mut untouched, t);
+    assert_eq!(untouched, "keep");
+    assert_eq!(empty.input.value, "abc");
+}
+
+fn ime_replace_tracks_utf16_marked_text_and_replaces_it() {
+    let t = Instant::now();
+    let mut view = InputView::new(InputId::Find, "a\u{1f600}b");
+    view.input.selection = (3, 3);
+    view.replace(None, "日本", true, t);
+    assert_eq!(view.input.value, "a\u{1f600}b日本");
+    assert_eq!(view.input.selection, (5, 5));
+    // The value's first three chars take four UTF-16 units; two CJK chars mark the next two units.
+    assert_eq!(view.marked, Some(4..6));
+    // The next composition replaces the marked UTF-16 range, not the selection.
+    view.replace(None, "語", true, t);
+    assert_eq!(view.input.value, "a\u{1f600}b語");
+    assert_eq!(view.input.selection, (4, 4));
+    assert_eq!(view.marked, Some(4..5));
+    // Empty marked text ends the composition and removes the previous marked text.
+    view.replace(None, "", true, t);
+    assert_eq!(view.input.value, "a\u{1f600}b");
+    assert_eq!(view.input.selection, (3, 3));
+    assert_eq!(view.marked, None);
+    // An explicit UTF-16 range that starts inside the emoji rounds to the char after it.
+    let mut explicit = InputView::new(InputId::Find, "a\u{1f600}b");
+    explicit.replace(Some(1..3), "x", false, t);
+    assert_eq!(explicit.input.value, "axb");
+    assert_eq!(explicit.input.selection, (2, 2));
+    assert_eq!(explicit.marked, None);
+    // A previous mark is still the replacement range when the platform sends no explicit range (range.or(marked)).
+    let mut marked = InputView::new(InputId::Find, "hello");
+    marked.input.selection = (1, 3);
+    marked.marked = Some(0..1);
+    marked.replace(None, "X", false, t);
+    assert_eq!(marked.input.value, "Xello");
+    assert_eq!(marked.input.selection, (1, 1));
+    assert_eq!(marked.marked, None);
+    // Without a mark or range, the selection is replaced.
+    let mut selection = InputView::new(InputId::Find, "hello");
+    selection.input.selection = (1, 3);
+    selection.replace(None, "X", false, t);
+    assert_eq!(selection.input.value, "hXlo");
+    assert_eq!(selection.input.selection, (2, 2));
+    assert_eq!(selection.marked, None);
+}
+
+fn mouse_clicks_select_caret_word_and_all() {
+    let t = Instant::now();
+    let mut view = InputView::new(InputId::Find, "hello world");
+    view.input.selection = (11, 11);
+    view.paint(bounds(200.0, 18.0), t, false, false);
+    view.mouse_down(4.0, 5.0, 1, false, t);
+    assert!(view.selecting);
+    assert_eq!(view.input.selection, (1, 1));
+    assert_eq!(view.row_end, None);
+    // A double press selects the word at the click; a triple press selects all.
+    view.mouse_down(7.0, 5.0, 2, false, t);
+    assert_eq!(view.input.selection, (0, 5));
+    assert_eq!(view.input.selected_text(), "hello");
+    view.mouse_down(7.0, 5.0, 3, false, t);
+    assert_eq!(view.input.selection, (0, 11));
+    view.mouse_up();
+    assert!(!view.selecting);
+    // Shift-click keeps the anchor and moves the selection's head to the clicked char.
+    view.input.selection = (0, 5);
+    view.mouse_down(35.0, 5.0, 1, true, t);
+    assert_eq!(view.input.selection, (0, 6));
+    // A click past the end clamps to the value's end; above/left hits the first row's start.
+    view.mouse_down(1000.0, 5.0, 1, false, t);
+    assert_eq!(view.input.selection, (11, 11));
+    view.mouse_down(-100.0, -100.0, 1, false, t);
+    assert_eq!(view.input.selection, (0, 0));
+    view.mouse_up();
+}
+
+fn mouse_drag_selects_across_wrapped_rows_and_hits_wrapped_row_ends() {
+    let t = Instant::now();
+    let mut view = InputView::new(InputId::ScmInput, "hello world");
+    view.input.selection = (11, 11);
+    let area = bounds(40.0, 100.0);
+    view.paint(area, t, false, false);
+    // Clicking past the end of a wrapped row lands on that row's end, not the next row's start.
+    view.mouse_down(1000.0, 5.0, 1, false, t);
+    assert_eq!(view.input.selection, (6, 6));
+    assert_eq!(view.row_end, Some(6));
+    assert!(view.selecting);
+    let paint = view.paint(area, t, false, false);
+    assert_eq!(paint.caret_row, 0);
+    // A drag without the left button held does nothing.
+    view.mouse_move(12.0, 25.0, false, t);
+    assert_eq!(view.input.selection, (6, 6));
+    // Dragging into the second row extends the selection to the char closest to x.
+    view.mouse_move(12.0, 25.0, true, t);
+    assert_eq!(view.input.selection, (6, 8));
+    assert_eq!(view.input.selected_text(), "wo");
+    assert_eq!(view.row_end, None);
+    view.mouse_up();
+    assert!(!view.selecting);
+    view.mouse_move(12.0, 25.0, true, t);
+    assert_eq!(view.input.selection, (6, 8));
+}
+
+fn vertical_target_moves_by_closest_x_and_clamps_at_ends() {
+    let t = Instant::now();
+    let mut view = InputView::new(InputId::Find, "abc\ndefgh\nij");
+    let area = bounds(200.0, 100.0);
+    view.input.selection = (1, 1);
+    view.paint(area, t, false, false);
+    assert_eq!(view.vertical_target(true), Some((5, None)));
+    assert_eq!(view.vertical_target(false), Some((0, None)));
+    view.input.selection = (5, 5);
+    assert_eq!(view.vertical_target(true), Some((11, None)));
+    assert_eq!(view.vertical_target(false), Some((1, None)));
+    view.input.selection = (11, 11);
+    assert_eq!(view.vertical_target(true), Some((12, None)));
+    assert_eq!(view.vertical_target(false), Some((5, None)));
+    view.input.selection = (0, 0);
+    assert_eq!(view.vertical_target(false), Some((0, None)));
+    assert_eq!(view.vertical_target(true), Some((4, None)));
+    view.input.selection = (12, 12);
+    assert_eq!(view.vertical_target(true), Some((12, None)));
+    assert_eq!(view.vertical_target(false), Some((6, None)));
+    // Up and Down use the vertical target only when the value has a line break or the value has several rows.
+    view.input.selection = (5, 5);
+    assert_eq!(view.key_down("up", Modifiers::none(), t), KeyOutcome::Handled);
+    assert_eq!(view.input.selection, (1, 1));
+    assert_eq!(view.key_down("down", Modifiers::shift(), t), KeyOutcome::Handled);
+    assert_eq!(view.input.selection, (1, 5));
+    assert_eq!(view.input.selected_text(), "bc\nd");
+}
+
+fn key_down_up_down_uses_layout_rows_for_wrapped_scm_input() {
+    let t = Instant::now();
+    let mut view = InputView::new(InputId::ScmInput, "hello world");
+    let area = bounds(40.0, 100.0);
+    view.input.selection = (2, 2);
+    view.paint(area, t, false, false);
+    // Row 0's x=12 finds the second char of "world" on row 1.
+    assert_eq!(view.key_down("down", Modifiers::none(), t), KeyOutcome::Handled);
+    assert_eq!(view.input.selection, (8, 8));
+    assert_eq!(view.row_end, None);
+    assert_eq!(view.key_down("up", Modifiers::none(), t), KeyOutcome::Handled);
+    assert_eq!(view.input.selection, (2, 2));
+    assert_eq!(view.key_down("down", mods(false, true, false, false), t), KeyOutcome::Handled);
+    assert_eq!(view.input.selection, (2, 8));
+    assert_eq!(view.input.selected_text(), "llo wo");
+    // Platform Up/Down go to the value's ends even when the wrapped value has several rows.
+    view.input.selection = (8, 8);
+    assert_eq!(view.key_down("up", Modifiers::platform(), t), KeyOutcome::Handled);
+    assert_eq!(view.input.selection, (0, 0));
+    assert_eq!(view.key_down("down", Modifiers::platform(), t), KeyOutcome::Handled);
+    assert_eq!(view.input.selection, (11, 11));
+}
+
+fn paint_selection_marked_and_snippet_spans() {
+    let t = Instant::now();
+    let mut view = InputView::new(InputId::Find, "hello world");
+    view.input.selection = (6, 11);
+    view.marked = Some(0..5);
+    view.placeholders.push(SnippetPlaceholder { range: 6..11, is_final: false });
+    view.placeholders.push(SnippetPlaceholder { range: 5..5, is_final: false });
+    view.placeholders.push(SnippetPlaceholder { range: 11..11, is_final: true });
+    let paint = view.paint(bounds(200.0, 18.0), t, false, false);
+    assert_eq!(paint.rows.len(), 1);
+    let row = &paint.rows[0];
+    assert_eq!(row.selection, Some((34.0, 64.0)));
+    assert_eq!(row.marked, Some((0.0, 30.0)));
+    assert_eq!(row.placeholders.len(), 3);
+    assert_eq!(row.placeholders[0], (34.0, 64.0, false));
+    // An empty non-final tabstop is at least 2px wide; the final one may have no width at all.
+    assert_eq!(row.placeholders[1], (30.0, 32.0, false));
+    assert_eq!(row.placeholders[2], (64.0, 64.0, true));
+    assert_eq!(paint.selection, (6, 11));
+    assert_eq!(paint.caret, None);
+
+    // Spans are clipped to each row of a wrapped value.
+    let mut scm = InputView::new(InputId::ScmInput, "hello world");
+    scm.input.selection = (3, 8);
+    scm.marked = Some(4..8);
+    scm.placeholders.push(SnippetPlaceholder { range: 5..7, is_final: false });
+    let paint = scm.paint(bounds(40.0, 100.0), t, false, false);
+    assert_eq!(paint.rows.len(), 2);
+    let first = &paint.rows[0];
+    let second = &paint.rows[1];
+    assert_eq!(first.selection, Some((18.0, 34.0)));
+    assert_eq!(second.selection, Some((0.0, 12.0)));
+    assert_eq!(first.marked, Some((24.0, 34.0)));
+    assert_eq!(second.marked, Some((0.0, 12.0)));
+    assert_eq!(first.placeholders, vec![(30.0, 34.0, false)]);
+    assert_eq!(second.placeholders, vec![(0.0, 6.0, false)]);
+}
+
+fn paint_cache_reuses_rows_until_display_marked_or_wrap_changes() {
+    let t = Instant::now();
+    let area = bounds(200.0, 100.0);
+    let mut view = InputView::new(InputId::ScmInput, "hello world");
+    let first = view.paint(area, t, false, false);
+    assert!(first.rewrapped);
+    assert_eq!(view.shape_count(), 1);
+    assert_eq!(view.wrap_shape_count(), 1);
+    let second = view.paint(area, t, false, false);
+    assert!(!second.rewrapped);
+    assert_eq!(view.shape_count(), 1);
+    assert_eq!(view.wrap_shape_count(), 1);
+    // Caret moves, selection and the row affinity do not reshape anything.
+    view.input.selection = (0, 0);
+    view.row_end = Some(3);
+    let third = view.paint(area, t, false, false);
+    assert_eq!(view.shape_count(), 1);
+    assert_eq!(view.wrap_shape_count(), 1);
+    assert_eq!(third.scroll, 0.0);
+    view.row_end = None;
+    // The marked range is part of the shaping key.
+    view.marked = Some(0..5);
+    let fourth = view.paint(area, t, false, false);
+    assert_eq!(view.shape_count(), 2);
+    assert_eq!(view.wrap_shape_count(), 2);
+    assert_eq!(fourth.rows.len(), 1);
+    assert_eq!(fourth.rows[0].marked, Some((0.0, 30.0)));
+    assert!(!fourth.rewrapped);
+    // A narrower box changes the wrap width: both the wrap and the shaped rows are remade.
+    let narrow = bounds(20.0, 100.0);
+    let wide = view.paint(narrow, t, false, false);
+    assert!(wide.rewrapped);
+    assert!(view.shape_count() > 2);
+    assert_eq!(view.wrap_shape_count(), 3);
+    assert_eq!(view.text.wrap.as_ref().unwrap().width, 6.0);
+    assert!(view.text.rows.len() > 1);
+    assert!(wide.rows.len() > 1);
+    let narrow_shapes = view.shape_count();
+    // Wrapping off drops the wrap and lays out logical lines only.
+    view.word_wrap = WordWrap::Off;
+    let plain = view.paint(area, t, false, false);
+    assert!(plain.rewrapped);
+    assert_eq!(plain.rows.len(), 1);
+    assert_eq!(plain.rows[0].text, "hello world");
+    assert_eq!(view.shape_count(), narrow_shapes + 1);
+    assert_eq!(view.wrap_shape_count(), 3);
+    // A value change misses by display.
+    view.input.set_value("bye".to_string());
+    let changed = view.paint(area, t, false, false);
+    assert_eq!(changed.rows[0].text, "bye");
+    assert_eq!(view.shape_count(), narrow_shapes + 2);
+    assert_eq!(view.wrap_shape_count(), 3);
+    view.paint(area, t, false, false);
+    assert_eq!(view.shape_count(), narrow_shapes + 2);
+    // Unwrapped multi-line values shape one row per logical line.
+    let mut find = InputView::new(InputId::Find, "a\nb");
+    let paint = find.paint(bounds(100.0, 100.0), t, false, false);
+    assert_eq!(paint.rows.len(), 2);
+    assert_eq!(find.shape_count(), 2);
+    assert_eq!(find.wrap_shape_count(), 0);
+}
+
+fn wheel_scrolls_clamps_and_marks_the_caret_unrevealed() {
+    let t = Instant::now();
+    let mut view = InputView::new(InputId::Find, "one\ntwo\nthree");
+    view.input.selection = (13, 13);
+    view.look.focused = true;
+    view.blink_caret(t);
+    let area = bounds(100.0, 40.0);
+    let first = view.paint(area, t, false, false);
+    assert_eq!(first.scroll_y, 18.5);
+    assert_eq!(first.max_scroll_y, 21.0);
+    assert_eq!(first.top, -16.5);
+    assert_eq!(first.rows.len(), 3);
+    assert_eq!(first.rows[0].y, -16.5);
+    assert_eq!(first.rows[1].y, 2.5);
+    assert_eq!(first.rows[2].y, 21.5);
+    let caret = first.caret.unwrap();
+    assert_eq!((caret.x, caret.y), (30.0, 21.5));
+    assert!(!view.reveal_caret());
+    // One positive wheel line scrolls 50px towards the start; the clamp stops at the top.
+    assert!(view.wheel(0.0, 1.0, false));
+    assert_eq!(view.text.scroll_y, 0.0);
+    assert!(view.text.wheel_scrolled);
+    // While the wheel flag is set the paint leaves the caret offscreen instead of revealing it.
+    let scrolled = view.paint(area, t, false, false);
+    assert_eq!(scrolled.scroll_y, 0.0);
+    assert_eq!(scrolled.top, 2.0);
+    assert_eq!(scrolled.rows.len(), 2);
+    assert_eq!(scrolled.rows[0].text, "one");
+    assert_eq!(scrolled.rows[1].text, "two");
+    // reveal_caret reports that it had something to reveal and clears the flag.
+    assert!(view.reveal_caret());
+    assert!(!view.reveal_caret());
+    assert!(!view.text.wheel_scrolled);
+    let revealed = view.paint(area, t, false, false);
+    assert_eq!(revealed.scroll_y, 18.5);
+    assert_eq!(revealed.rows.len(), 3);
+    // Scrolling towards the end clamps to max_scroll_y and a no-op wheel reports false.
+    assert!(view.wheel(0.0, -1.0, false));
+    assert_eq!(view.text.scroll_y, 21.0);
+    assert!(!view.wheel(0.0, -1.0, false));
+    assert_eq!(view.text.scroll_y, 21.0);
+    // Alt multiplies the delta by the fast-scroll sensitivity, so one line reaches the top.
+    assert!(view.wheel(0.0, 1.0, true));
+    assert_eq!(view.text.scroll_y, 0.0);
+    // A value that does not scroll vertically ignores the wheel.
+    let mut single = InputView::new(InputId::Find, "single");
+    single.paint(bounds(100.0, 100.0), t, false, false);
+    assert_eq!(single.text.max_scroll_y, 0.0);
+    assert!(!single.wheel(0.0, 1.0, false));
+    assert!(!single.text.wheel_scrolled);
+}
+
+fn caret_blink_decisions_and_paint_caret_visibility() {
+    let t = Instant::now();
+    assert!(native_caret_on(Duration::from_millis(0), false));
+    assert!(native_caret_on(Duration::from_millis(499), false));
+    assert!(!native_caret_on(Duration::from_millis(500), false));
+    assert!(!native_caret_on(Duration::from_millis(999), false));
+    assert!(native_caret_on(Duration::from_millis(1000), false));
+    assert!(!native_caret_on(Duration::from_millis(1500), false));
+    assert!(!native_caret_on(Duration::from_millis(0), true));
+    assert!(!input_caret_on(InputId::Find, Duration::from_millis(500), false, false));
+    assert!(!input_caret_on(InputId::Find, Duration::from_millis(500), true, false));
+    assert!(input_caret_on(InputId::Find, Duration::from_millis(1000), false, true));
+    // Code editors keep a solid caret, and a screenshot hides the native caret but not that solid one.
+    assert!(!input_caret_on(InputId::ScmInput, Duration::from_millis(500), false, false));
+    assert!(input_caret_on(InputId::ScmInput, Duration::from_millis(500), false, true));
+    assert!(input_caret_on(InputId::ScmInput, Duration::from_millis(500), true, false));
+    assert!(input_caret_on(InputId::SettingsSearch, Duration::from_millis(700), false, true));
+    assert!(input_caret_on(InputId::DebugConsole, Duration::from_millis(0), false, false));
+    assert!(!input_caret_on(InputId::DebugConsole, Duration::from_millis(500), false, false));
+
+    let area = bounds(100.0, 18.0);
+    let mut view = InputView::new(InputId::Find, "abc");
+    view.look.focused = true;
+    view.blink_caret(t);
+    assert!(view.caret_on(t, false, false));
+    assert!(!view.caret_on(t + Duration::from_millis(500), false, false));
+    assert!(view.caret_on(t + Duration::from_millis(1000), false, false));
+    let lit = view.paint(area, t + Duration::from_millis(1000), false, false);
+    assert!(lit.caret.is_some());
+    assert!(lit.caret_on);
+    let dark = view.paint(area, t + Duration::from_millis(1500), false, false);
+    assert!(dark.caret.is_none());
+    assert!(!dark.caret_on);
+    assert!(view.paint(area, t + Duration::from_millis(1500), true, false).caret.is_none());
+    // The selection replaces the caret even while the blink is on.
+    let mut selected = InputView::new(InputId::Find, "abc");
+    selected.look.focused = true;
+    selected.blink_caret(t);
+    selected.input.selection = (0, 2);
+    let paint = selected.paint(area, t, false, false);
+    assert!(paint.caret.is_none());
+    assert!(paint.caret_on);
+
+    let mut scm = InputView::new(InputId::ScmInput, "abc");
+    scm.look.focused = true;
+    scm.blink_caret(t);
+    let solid = scm.paint(bounds(100.0, 100.0), t + Duration::from_millis(500), false, true);
+    assert!(solid.caret.is_some());
+    let hidden = scm.paint(bounds(100.0, 100.0), t + Duration::from_millis(500), true, false);
+    assert!(hidden.caret.is_some());
+    let normal = scm.paint(bounds(100.0, 100.0), t + Duration::from_millis(500), false, false);
+    assert!(normal.caret.is_none());
+    // An unfocused input never shows a caret even at the start of its blink.
+    scm.look.focused = false;
+    assert!(scm.paint(bounds(100.0, 100.0), t, false, false).caret.is_none());
+    // reset ends the composition, drag and blink and drops the laid-out rows.
+    scm.marked = Some(0..1);
+    scm.selecting = true;
+    scm.row_end = Some(1);
+    scm.placeholders.push(SnippetPlaceholder { range: 0..1, is_final: false });
+    scm.reset();
+    assert_eq!(scm.marked, None);
+    assert!(!scm.selecting);
+    assert!(!scm.blinking);
+    assert_eq!(scm.row_end, None);
+    assert!(scm.placeholders.is_empty());
+    assert!(scm.text.rows.is_empty());
+    assert_eq!(scm.text.line_height, 0.0);
+    assert_eq!(scm.input.value, "abc");
+}
+
+fn placeholder_ellipsis_and_top_aligned_scm_placeholder() {
+    let m = metrics();
+    assert_eq!(ellipsize_to_width("hello", 100.0, &m), "hello");
+    assert_eq!(ellipsize_to_width("hello world", 40.0, &m), "hello \u{2026}");
+    // The ellipsized text is rebuilt from the remaining chars until it fits.
+    assert_eq!(ellipsize_to_width("abcdef", 12.0, &m), "a\u{2026}");
+    // Even an ellipsis wider than the box is returned once every character was dropped.
+    assert_eq!(ellipsize_to_width("abcdef", 3.0, &m), "\u{2026}");
+    assert_eq!(ellipsize_to_width("", 0.0, &m), "");
+
+    let t = Instant::now();
+    let mut view = InputView::new(InputId::Find, "");
+    view.look.placeholder = Some("hello world".to_string());
+    let paint = view.paint(InputBounds::new(10.0, 30.0, 40.0, 30.0), t, false, false);
+    let placeholder = paint.placeholder.unwrap();
+    assert_eq!(placeholder.text, "hello \u{2026}");
+    // 30px tall box, 18px line: the line is centered at y = 30 + (30 - 18) / 2 = 36.
+    assert_eq!((placeholder.x, placeholder.y, placeholder.height), (10.0, 36.0, 18.0));
+    assert_eq!(paint.rows.len(), 1);
+    assert_eq!(paint.rows[0].text, "");
+    assert_eq!(paint.rows[0].y, 36.0);
+    assert_eq!(paint.caret_byte, 0);
+    // A non-empty value never draws the placeholder.
+    view.replace(None, "x", false, t);
+    let filled = view.paint(InputBounds::new(10.0, 30.0, 40.0, 30.0), t, false, false);
+    assert!(filled.placeholder.is_none());
+    // The SCM input top aligns its placeholder at the 2px padding with its multiline line height.
+    let mut scm = InputView::new(InputId::ScmInput, "");
+    scm.look.placeholder = Some("type".to_string());
+    let paint = scm.paint(InputBounds::new(0.0, 10.0, 80.0, 40.0), t, false, false);
+    let placeholder = paint.placeholder.unwrap();
+    assert_eq!(placeholder.text, "type");
+    assert_eq!((placeholder.x, placeholder.y, placeholder.height), (0.0, 12.0, 19.0));
+    assert!(paint.multiline);
+    assert_eq!(paint.rows[0].y, 12.0);
+}
+
+fn password_display_masks_bullets_and_keeps_char_offsets() {
+    let t = Instant::now();
+    let mut view = InputView::new(InputId::QuickInput, "a\u{1f600}b");
+    view.look.password = true;
+    view.input.selection = (3, 3);
+    let paint = view.paint(bounds(200.0, 18.0), t, false, false);
+    assert_eq!(paint.display, "\u{2022}\u{2022}\u{2022}");
+    assert_eq!(paint.rows[0].text, "\u{2022}\u{2022}\u{2022}");
+    assert_eq!(paint.rows[0].width, 18.0);
+    // Three bullets are nine UTF-8 bytes; the caret still counts value chars through the display.
+    assert_eq!(paint.caret_byte, 9);
+    assert_eq!(paint.caret_x, 18.0);
+    assert_eq!(view.x_of_char("a\u{1f600}b", 3), 18.0);
+    view.input.selection = (1, 2);
+    let paint = view.paint(bounds(200.0, 18.0), t, false, false);
+    assert_eq!(paint.selection, (3, 6));
+    assert_eq!(paint.rows[0].selection, Some((6.0, 12.0)));
+    view.look.password = false;
+    let paint = view.paint(bounds(200.0, 18.0), t, false, false);
+    assert_eq!(paint.display, "a\u{1f600}b");
+    assert_eq!(paint.rows[0].text, "a\u{1f600}b");
+    assert_eq!(paint.rows[0].width, 18.0);
+    // The emoji is four UTF-8 bytes in the unmasked display.
+    assert_eq!(paint.selection, (1, 5));
+}
+
+fn drawn_rows_reports_caret_row_and_window_point() {
+    let t = Instant::now();
+    let mut view = InputView::new(InputId::ScmInput, "hello world");
+    view.input.selection = (6, 6);
+    let area = InputBounds::new(10.0, 20.0, 40.0, 100.0);
+    view.paint(area, t, false, false);
+    let (rows, row, point) = view.drawn_rows();
+    assert_eq!(rows, vec!["hello ".to_string(), "world".to_string()]);
+    assert_eq!(row, 1);
+    // top = 20 + 2 = 22, left = 10; the row's center is top + 1.5 * 19.
+    assert_eq!(point, (10.0, 50.5));
+    view.row_end = Some(6);
+    view.paint(area, t, false, false);
+    let (rows, row, point) = view.drawn_rows();
+    assert_eq!(rows.len(), 2);
+    assert_eq!(row, 0);
+    assert_eq!(point, (10.0, 31.5));
+}
+
+fn x_of_char_uses_the_last_paint_and_wrapped_rows() {
+    let t = Instant::now();
+    let mut view = InputView::new(InputId::ScmInput, "hello world");
+    // Before a paint there are no rows to look the char up in.
+    assert_eq!(view.x_of_char("hello world", 3), 0.0);
+    view.input.selection = (11, 11);
+    view.paint(bounds(40.0, 100.0), t, false, false);
+    assert_eq!(view.x_of_char("hello world", 0), 0.0);
+    assert_eq!(view.x_of_char("hello world", 3), 18.0);
+    // Char 6 is the start of the second wrapped row, so its x is the row's start, not the end of the first.
+    assert_eq!(view.x_of_char("hello world", 6), 0.0);
+    assert_eq!(view.x_of_char("hello world", 8), 12.0);
+    assert_eq!(view.x_of_char("hello world", 99), 30.0);
+    view.row_end = Some(6);
+    assert_eq!(view.x_of_char("hello world", 6), 0.0);
+    // x_of_char is relative to the input's left edge: with horizontal scroll it subtracts the scroll.
+    let mut plain = InputView::new(InputId::Find, "hello world");
+    plain.input.selection = (11, 11);
+    plain.paint(bounds(30.0, 18.0), t, false, false);
+    assert_eq!(plain.text.scroll, 35.0);
+    assert_eq!(plain.x_of_char("hello world", 11), 64.0 - 35.0);
+}
+
+fn multiline_paint_reveals_caret_vertically() {
+    let t = Instant::now();
+    let mut view = InputView::new(InputId::Find, "one\ntwo\nthree");
+    view.input.selection = (13, 13);
+    let area = bounds(100.0, 40.0);
+    let first = view.paint(area, t, false, false);
+    assert_eq!(first.scroll_y, 18.5);
+    assert_eq!(first.top, -16.5);
+    assert_eq!(first.max_scroll_y, 21.0);
+    assert_eq!(first.rows.len(), 3);
+    assert_eq!(first.rows[0].y, -16.5);
+    assert_eq!(first.rows[1].y, 2.5);
+    assert_eq!(first.rows[2].y, 21.5);
+    // Going to the top row scrolls up just enough that its glyph box is inside the viewport.
+    view.input.selection = (0, 0);
+    let top = view.paint(area, t, false, false);
+    assert_eq!(top.scroll_y, 2.5);
+    assert_eq!(top.top, -0.5);
+    assert_eq!(top.rows[0].y, -0.5);
+    assert_eq!(top.rows[2].y, 37.5);
+    // The middle row's caret is already in view: the scroll stays where it was.
+    view.input.selection = (5, 5);
+    let middle = view.paint(area, t, false, false);
+    assert_eq!(middle.scroll_y, 2.5);
+    // Back at the end, the paint scrolls down to reveal the last row again.
+    view.input.selection = (13, 13);
+    let bottom = view.paint(area, t, false, false);
+    assert_eq!(bottom.scroll_y, 18.5);
+    assert_eq!(bottom.top, -16.5);
+    assert_eq!(bottom.max_scroll_y, 21.0);
+}
+
+pub fn run() {
+    utf16_offsets_round_trip_and_round_surrogates();
+    text_for_range_clamps_and_selected_range_reports_reversal();
+    input_ids_cover_upstream_registry_and_predicates();
+    word_wrap_modes_follow_the_scm_input_and_editor_column();
+    wrapped_rows_break_at_spaces_hyphens_and_inside_long_words();
+    row_count_and_rows_reuse_the_last_paint();
+    metrics_measure_byte_positions_and_closest_boundaries();
+    paint_lays_out_a_single_line_and_places_the_caret();
+    paint_scrolls_horizontally_to_reveal_the_caret();
+    paint_wraps_the_scm_input_without_horizontal_scroll();
+    wrapped_row_affinity_and_row_edge_home_end();
+    key_down_maps_plain_alt_platform_and_shift_motions();
+    key_down_handles_line_breaks_for_find_replace_and_scm_input();
+    key_down_ctrl_edits_off_macos_and_ignores_control_on_macos();
+    key_down_stops_when_the_ime_owns_the_keys();
+    key_down_deletes_and_tab_consumes_without_editing();
+    undo_and_redo_group_typing_and_wrapped_moves();
+    text_commands_copy_cut_and_paste_by_input_kind();
+    text_commands_block_copy_and_cut_for_passwords();
+    ime_replace_tracks_utf16_marked_text_and_replaces_it();
+    mouse_clicks_select_caret_word_and_all();
+    mouse_drag_selects_across_wrapped_rows_and_hits_wrapped_row_ends();
+    vertical_target_moves_by_closest_x_and_clamps_at_ends();
+    key_down_up_down_uses_layout_rows_for_wrapped_scm_input();
+    paint_selection_marked_and_snippet_spans();
+    paint_cache_reuses_rows_until_display_marked_or_wrap_changes();
+    wheel_scrolls_clamps_and_marks_the_caret_unrevealed();
+    caret_blink_decisions_and_paint_caret_visibility();
+    placeholder_ellipsis_and_top_aligned_scm_placeholder();
+    password_display_masks_bullets_and_keeps_char_offsets();
+    drawn_rows_reports_caret_row_and_window_point();
+    x_of_char_uses_the_last_paint_and_wrapped_rows();
+    multiline_paint_reveals_caret_vertically();
+}

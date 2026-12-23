@@ -22,6 +22,12 @@ sh tools/run-workbench.sh /path/to/workspace
 
 The run script opens the native window and defaults to the current directory when no workspace argument is given.
 
+In RC-16 the window uses the editor session, find controller, quick-input model
+and command palette, so the workbench scripts assemble the complete module graph.
+`test-workbench.sh` is the full-suite harness with
+`RATTLE_TEST_FILTER=workbench_window`; `build-workbench.sh` compiles the same
+graph into the native executable.
+
 ## Full module suite
 
 ~~~sh
@@ -29,3 +35,7 @@ sh tools/run-all.sh
 ~~~
 
 The full suite compiles the migrated top-level modules and runs their checks. It can require substantially more memory than the focused window check.
+
+RC-16's final suite run passed all 270 groups. On a checkout hosted in a very
+small temporary filesystem, set `TMPDIR` to a larger directory for the run; this
+is an environment concern, not a project requirement.
