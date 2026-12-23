@@ -317,3 +317,4 @@ pub mod editor_hover;
 pub mod outline_breadcrumbs;
 pub mod editor_tabs;
 pub mod output_panel;
+pub mod terminal_buffer;
